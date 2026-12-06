@@ -68,7 +68,7 @@ jobs:
           sudo apt-get remove -y throwbeam
 
       - name: Upload Ubuntu .deb and checksum artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: throwbeam-ubuntu-amd64-deb
           path: |
