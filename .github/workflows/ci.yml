@@ -102,7 +102,7 @@ jobs:
             libxkbcommon-dev
 
       - name: Install Rust 1.89 toolchain (MSRV)
-        uses: dtolnay/rust-toolchain@1.89
+        uses: dtolnay/rust-toolchain@1.120
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
