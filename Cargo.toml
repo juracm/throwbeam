@@ -20,7 +20,7 @@ keywords = ["screen-mirroring", "wireless-display", "wayland", "pipewire", "sans
 categories = ["multimedia", "network-programming", "os::linux-apis"]
 
 [workspace.dependencies]
-aes = "0.8"
+aes = "0.9"
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["std", "alloc"] }
 ctr = "0.9"
 ed25519-dalek = { version = "2.1.1", default-features = false, features = ["std", "fast"] }
