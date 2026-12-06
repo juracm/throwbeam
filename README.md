@@ -8,6 +8,12 @@ Wirelessly mirror or extend your Linux screen and audio to an Apple TV or AirPla
 
 Website: **[throwbeam.com](https://throwbeam.com)**
 
+## Why ThrowBeam?
+
+I built ThrowBeam because I got tired of having to grab my MacBook just to cast to my Apple TV using AirPlay, when all I wanted was to stream straight from my Ubuntu laptop.
+
+Right now it's built around the setup I use every day, and I'd love help testing and expanding support across more operating systems, Linux distros, GPUs, and receivers/hardware. Bug reports, hardware notes, and pull requests are very welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) to get involved.
+
 ## Screenshots
 
 | Streaming | Discovery |

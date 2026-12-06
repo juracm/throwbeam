@@ -392,6 +392,33 @@ pre code {
   flex-shrink: 0;
 }
 
+/* Story callout */
+.story-band {
+  padding: 0 0 1.25rem;
+  scroll-margin-top: 4.5rem;
+}
+
+.story-card {
+  padding: 1.5rem 1.75rem;
+  border-color: var(--teal-border);
+  background:
+    radial-gradient(480px 180px at 0% 0%, rgba(24, 65, 76, 0.45), transparent 72%),
+    linear-gradient(180deg, rgba(30, 36, 50, 0.78) 0%, rgba(22, 27, 38, 0.92) 100%);
+}
+
+.story-card .section-kicker {
+  color: var(--teal-text);
+  margin-bottom: 0.55rem;
+}
+
+.story-text {
+  margin: 0;
+  max-width: 78ch;
+  font-size: 1rem;
+  line-height: 1.7;
+  color: var(--text-secondary);
+}
+
 /* Sections */
 .section {
   padding: 4.5rem 0;
@@ -938,6 +965,10 @@ pre code {
 
   .hero {
     padding: 3rem 0 3.25rem;
+  }
+
+  .story-card {
+    padding: 1.25rem;
   }
 
   .section {
