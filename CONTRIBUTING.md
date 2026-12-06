@@ -65,6 +65,19 @@ sudo pacman -S --needed base-devel clang pkgconf pipewire wayland libxkbcommon t
 
 *(Note: `fonts-dejavu-core` ensures deterministic font metrics in headless `gui/src/render_audit.rs` tests.)*
 
+### 3. Optional: Desktop Launcher for Source Builds
+
+If you install binaries locally via `cargo install --path cli --locked && cargo install --path gui --locked`, you can also install the Wayland desktop entry and scalable icon so your desktop matches `com.throwbeam.ThrowBeam`:
+
+```bash
+install -Dm644 assets/com.throwbeam.ThrowBeam.desktop \
+  ~/.local/share/applications/com.throwbeam.ThrowBeam.desktop
+sed -i "s|^Exec=/usr/bin/throwbeam-gui|Exec=$HOME/.cargo/bin/throwbeam-gui|" \
+  ~/.local/share/applications/com.throwbeam.ThrowBeam.desktop
+install -Dm644 assets/com.throwbeam.ThrowBeam.svg \
+  ~/.local/share/icons/hicolor/scalable/apps/com.throwbeam.ThrowBeam.svg
+```
+
 ## Verification Checklist
 
 Before opening a [pull request](https://github.com/juracm/throwbeam/pulls) (or filing an [issue](https://github.com/juracm/throwbeam/issues)), run the full verification suite:
