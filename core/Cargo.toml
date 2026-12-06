@@ -1,0 +1,50 @@
+[package]
+name = "throwbeam-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "ThrowBeam pure-Rust sans-I/O wireless display protocol engine"
+
+[lib]
+name = "throwbeam_core"
+crate-type = ["rlib"]
+
+[features]
+default = []
+runtime-tokio = ["dep:tokio"]
+
+[dependencies]
+aes.workspace = true
+chacha20poly1305.workspace = true
+ctr.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+hkdf.workspace = true
+num-bigint.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["net", "time", "io-util", "rt", "sync", "macros"], optional = true }
+x25519-dalek.workspace = true
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false }
+
+[[bench]]
+name = "core_benchmarks"
+harness = false
+
+[[example]]
+name = "cast_test_pattern"
+required-features = ["runtime-tokio"]
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

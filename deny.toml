@@ -1,0 +1,84 @@
+# ThrowBeam cargo-deny configuration
+# ThrowBeam itself is licensed under GPL-3.0-or-later (Copyright (c) 2026 juracm).
+# All third-party dependencies are strictly restricted to permissive licenses
+# (MIT / Apache-2.0 / BSD / ISC / MPL-2.0 / etc.; zero external GPL / LGPL / AGPL
+# dependencies) to preserve clean-room independence and sole-author commercial
+# dual-licensing rights.
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+all-features = true
+
+[advisories]
+version = 2
+unmaintained = "workspace"
+ignore = [
+    # curve25519-dalek 4.1.3 AVX-512 backend is nightly-only; ThrowBeam compiles exclusively
+    # on stable Rust (ed25519-dalek 2.2 / x25519-dalek 2.0 constrain curve25519-dalek ^4).
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend in curve25519-dalek 4.1.3 is nightly-only; ThrowBeam builds on stable Rust" },
+]
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+# Version-pinned allowlist for unavoidable older transitive dependency pins in Cargo.lock.
+# Any new duplicate version introduced by a dependency update will fail CI until audited here.
+skip = [
+    { crate = "bitflags@1.3.2", reason = "Required by png 0.17 via tiny-skia 0.11 (iced_tiny_skia/resvg/sctk-adwaita); workspace uses bitflags 2.x" },
+    { crate = "calloop@0.13.0", reason = "Required by winit 0.30 and smithay-client-toolkit 0.19 (iced_winit); smithay-client-toolkit 0.20 pulls calloop 0.14" },
+    { crate = "calloop-wayland-source@0.3.0", reason = "Required by smithay-client-toolkit 0.19 (winit 0.30); smithay-client-toolkit 0.20 pulls 0.4" },
+    { crate = "font-types@0.10.1", reason = "Required by read-fonts 0.35 (harfrust 0.3 / skrifa 0.37 via cosmic-text 0.15); swash 0.2 pulls font-types 0.12" },
+    { crate = "getrandom@0.2.17", reason = "Used directly by throwbeam-core alongside Dalek crypto crates; ahash 0.8 pulls 0.3 and ashpd 0.14 pulls 0.4" },
+    { crate = "getrandom@0.3.4", reason = "Required by ahash 0.8 via winit 0.30 (iced_winit); ashpd 0.14 pulls getrandom 0.4" },
+    { crate = "kurbo@0.10.4", reason = "Required by iced_tiny_skia 0.14; svgtypes 0.15 and usvg 0.45 (resvg) pull kurbo 0.11" },
+    { crate = "linux-raw-sys@0.4.15", reason = "Required by rustix 0.38 via calloop 0.13 and smithay-client-toolkit 0.19 (winit 0.30); rustix 1.1 pulls 0.12" },
+    { crate = "miniz_oxide@0.8.9", reason = "Required directly by png 0.17 (tiny-skia 0.11); flate2 1.1 pulls miniz_oxide 0.9" },
+    { crate = "nom@7.1.3", reason = "Build-only dependency required by cexpr 0.6 via bindgen 0.72 (libspa-sys/pipewire-sys); libspa 0.10 uses nom 8.0" },
+    { crate = "read-fonts@0.35.0", reason = "Required by harfrust 0.3 and skrifa 0.37 (cosmic-text 0.15); swash 0.2 pulls read-fonts 0.41" },
+    { crate = "rustc-hash@1.1.0", reason = "Required by cosmic-text 0.15 (iced_graphics/iced_tiny_skia); iced_core and bindgen 0.72 use rustc-hash 2.1" },
+    { crate = "rustix@0.38.44", reason = "Required by calloop 0.13, smithay-client-toolkit 0.19, and winit 0.30 (iced_winit); pipewire/wayland-backend use rustix 1.1" },
+    { crate = "shlex@1.3.0", reason = "Build-only dependency required by bindgen 0.72 (libspa-sys/pipewire-sys); cc 1.11 uses shlex 2.0" },
+    { crate = "skrifa@0.37.0", reason = "Required by cosmic-text 0.15 (iced_graphics/iced_tiny_skia); swash 0.2 pulls skrifa 0.44" },
+    { crate = "smithay-client-toolkit@0.19.2", reason = "Required by winit 0.30 and sctk-adwaita 0.10 (iced_winit); smithay-clipboard 0.7 pulls 0.20" },
+    { crate = "syn@2.0.119", reason = "Required by bindgen 0.72, curve25519-dalek-derive, enumflags2_derive, thiserror-impl 1, tracing-attributes, and zerocopy-derive; newer proc-macros use syn 3.0" },
+    { crate = "thiserror@1.0.69", reason = "Required by calloop 0.13 and smithay-client-toolkit 0.19 (winit 0.30); workspace and iced 0.14 use thiserror 2.0" },
+    { crate = "thiserror-impl@1.0.69", reason = "Proc-macro companion of thiserror 1.0.69 (calloop 0.13 / smithay-client-toolkit 0.19)" },
+    { crate = "zbus@5.19.0", reason = "Required by ksni 0.3.7 (StatusNotifierItem tray); ashpd 0.14 pulls zbus 6.4" },
+    { crate = "zbus_macros@5.19.0", reason = "Proc-macro companion of zbus 5.19.0 (ksni 0.3.7)" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MPL-2.0",
+    "Unlicense", # Required for ksni (org.kde.StatusNotifierItem tray crate)
+    "Zlib",      # Required for slotmap / tiny-skia dependencies
+    "Unicode-3.0",
+    "0BSD",
+    "CC0-1.0",
+    "BSL-1.0",   # Permissive Boost license (window_clipboard's Windows-target dep)
+]
+
+[licenses.private]
+ignore = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

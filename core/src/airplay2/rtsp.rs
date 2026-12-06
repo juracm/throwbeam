@@ -1,0 +1,3473 @@
+//! AirPlay 2 multi-phase RTSP/1.0 signaling state machine (`OPTIONS`, `SETUP`, `RECORD`, `feedback`,
+//! `EventTcp` plist notifications, and dual `TEARDOWN`).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crate::airplay2::audio::RealtimeAudioFormat;
+use crate::airplay2::hap::{HapCodec, HapStream};
+use crate::airplay2::http::HttpByteDecoder;
+use crate::airplay2::ptp::{
+    pack_ntp_timing_request, pack_ntp_timing_response, NtpTimingResponder, TimingClock,
+    NTP_TIMING_PACKET_LEN, NTP_TIMING_RESP_PAYLOAD_TYPE,
+};
+use crate::airplay2::srp::{generate_uuid_v4, generate_uuid_v4_with_rng, read_http_response_exact};
+use crate::bplist::{encode_bplist, parse_bplist, BplistValue};
+use crate::error::CoreError;
+use crate::hex::encode_hex;
+use crate::sans_io::{
+    ChannelId, ProtocolInput, ProtocolOutput, RngSource, SansIoProtocol, SessionEvent, TimestampNs,
+    TimingProtocolPreference,
+};
+
+/// Default periodic RTSP `POST /feedback` interval (`2.0 s` in nanoseconds).
+pub const FEEDBACK_INTERVAL_NS: TimestampNs = 2_000_000_000;
+/// Default periodic RTSP `OPTIONS *` clock-discipline probe interval (`4.0 s` in nanoseconds)
+/// used on `"PTP"` sessions when `POST /feedback` omits `X-Apple-RequestReceivedTimestamp`.
+pub const OPTIONS_PROBE_INTERVAL_NS: TimestampNs = 4_000_000_000;
+/// Maximum wait time (`6.0 s` in nanoseconds) for a receiver RTSP response during pre-`Streaming`
+/// handshake states (`OptionsSent`, `SetupControlSent`, `SetupAudioSent`, `SetupVideoSent`,
+/// `RecordSent`, `SetParamVol1Sent`, `SetParamVol2Sent`).
+pub const RTSP_HANDSHAKE_STEP_TIMEOUT_NS: TimestampNs = 6_000_000_000;
+
+/// Parsed RTSP/1.0 response.
+#[derive(Debug, Clone)]
+pub struct RtspResponse {
+    pub status_code: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+/// Low-level RTSP/1.0 client operating over any `Read + Write` transport (typically [`HapStream<TcpStream>`]).
+pub struct RtspClient<S> {
+    stream: S,
+    cseq: u32,
+    dacp_id: String,
+    active_remote: String,
+}
+
+impl<S> RtspClient<S> {
+    pub fn new(stream: S) -> Result<Self, CoreError> {
+        let mut dacp_bytes = [0u8; 8];
+        getrandom::getrandom(&mut dacp_bytes)
+            .map_err(|e| CoreError::Crypto(format!("CSPRNG failed for DACP-ID: {e}")))?;
+        let dacp_id = encode_hex(&dacp_bytes).to_ascii_uppercase();
+
+        let mut rem_bytes = [0u8; 4];
+        getrandom::getrandom(&mut rem_bytes)
+            .map_err(|e| CoreError::Crypto(format!("CSPRNG failed for Active-Remote: {e}")))?;
+        let rem_num = 100_000_000u32 + (u32::from_be_bytes(rem_bytes) % 900_000_000u32);
+
+        Ok(Self {
+            stream,
+            cseq: 0,
+            dacp_id,
+            active_remote: rem_num.to_string(),
+        })
+    }
+
+    pub fn into_inner(self) -> S {
+        self.stream
+    }
+
+    pub fn get_ref(&self) -> &S {
+        &self.stream
+    }
+
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.stream
+    }
+}
+
+impl<S: Read + Write> RtspClient<S> {
+    /// Transmits a single RTSP/1.0 request with mandatory AirPlay 2 headers and reads the response.
+    pub fn request(
+        &mut self,
+        method: &str,
+        uri: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<RtspResponse, CoreError> {
+        self.cseq = self.cseq.wrapping_add(1);
+        let mut raw = format!(
+            "{method} {uri} RTSP/1.0\r\n\
+             CSeq: {}\r\n\
+             User-Agent: AirPlay/320.20\r\n\
+             Client-Instance: {}\r\n\
+             DACP-ID: {}\r\n\
+             Active-Remote: {}\r\n",
+            self.cseq, self.dacp_id, self.dacp_id, self.active_remote
+        );
+
+        let mut has_content_len = false;
+        for (k, v) in extra_headers {
+            if k.eq_ignore_ascii_case("content-length") {
+                has_content_len = true;
+            }
+            raw.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !has_content_len && !body.is_empty() {
+            raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        raw.push_str("\r\n");
+
+        self.stream.write_all(raw.as_bytes())?;
+        if !body.is_empty() {
+            self.stream.write_all(body)?;
+        }
+        self.stream.flush()?;
+
+        let (status_code, headers, resp_body) = read_http_response_exact(&mut self.stream)?;
+        Ok(RtspResponse {
+            status_code,
+            headers,
+            body: resp_body,
+        })
+    }
+}
+
+/// Negotiated Phase 2 Realtime Audio (`type = 96`) stream parameters.
+#[derive(Debug)]
+pub struct AudioSessionParams {
+    pub data_port: u16,
+    pub control_port: u16,
+    pub local_control_port: u16,
+    pub audio_key: [u8; 32],
+    pub audio_format: RealtimeAudioFormat,
+    pub local_control_socket: Option<UdpSocket>,
+}
+
+/// Negotiated Phase 3 Screen Mirroring Video (`type = 110`) stream parameters.
+#[derive(Debug, Clone)]
+pub struct VideoSessionParams {
+    pub data_port: u16,
+    pub stream_conn_id: u64,
+    pub session_key: [u8; 32],
+    pub session_iv: [u8; 16],
+}
+
+/// Multi-phase AirPlay 2 RTSP session state machine over an encrypted HAP control channel.
+pub struct RtspSessionManager<S> {
+    client: RtspClient<S>,
+    device_id: String,
+    session_uuid: String,
+    target_host_port: String,
+    target_ip: IpAddr,
+    shared_secret: Vec<u8>,
+    rtsp_session_id: u64,
+    audio_conn_id: u64,
+    video_conn_id: u64,
+    clock: Arc<TimingClock>,
+    timing_preference: TimingProtocolPreference,
+    negotiated_protocol_ptp: bool,
+    timing_responder: Option<NtpTimingResponder>,
+    remote_timing_port: u16,
+    initial_options_obs: Option<(BTreeMap<String, String>, Duration)>,
+    feedback_count: u64,
+    in_session_options_enabled: bool,
+    event_port: u16,
+    skip_record: bool,
+    preferred_audio_format: RealtimeAudioFormat,
+    audio_params: Option<AudioSessionParams>,
+    video_params: Option<VideoSessionParams>,
+    event_stop: Arc<AtomicBool>,
+    event_thread: Option<JoinHandle<()>>,
+    torn_down: bool,
+}
+
+impl<S: Read + Write> RtspSessionManager<S> {
+    pub fn new(
+        stream: S,
+        device_id: impl Into<String>,
+        target_ip: IpAddr,
+        target_port: u16,
+        shared_secret: Vec<u8>,
+    ) -> Result<Self, CoreError> {
+        let client = RtspClient::new(stream)?;
+        let initial_audio_id = random_positive_u64()?;
+        let video_conn_id = random_positive_u64()?;
+        let session_uuid = generate_uuid_v4()?;
+        let clock = Arc::new(TimingClock::new(0, 0));
+        clock.set_sender_master(true);
+
+        Ok(Self {
+            client,
+            device_id: device_id.into(),
+            session_uuid,
+            target_host_port: SocketAddr::new(target_ip, target_port).to_string(),
+            target_ip,
+            shared_secret,
+            rtsp_session_id: initial_audio_id,
+            audio_conn_id: initial_audio_id,
+            video_conn_id,
+            clock,
+            timing_preference: TimingProtocolPreference::NtpWithPtpFallback,
+            negotiated_protocol_ptp: false,
+            timing_responder: None,
+            remote_timing_port: 0,
+            initial_options_obs: None,
+            feedback_count: 0,
+            in_session_options_enabled: true,
+            event_port: 0,
+            skip_record: false,
+            preferred_audio_format: RealtimeAudioFormat::Alac44kHz16BitStereo,
+            audio_params: None,
+            video_params: None,
+            event_stop: Arc::new(AtomicBool::new(false)),
+            event_thread: None,
+            torn_down: false,
+        })
+    }
+
+    /// Configures the Phase 1 Control `SETUP` timing protocol preference (`"NTP"` primary with
+    /// automatic `"PTP"` fallback by default).
+    pub fn set_timing_preference(&mut self, pref: TimingProtocolPreference) {
+        self.timing_preference = pref;
+        let use_ptp = matches!(
+            pref,
+            TimingProtocolPreference::PtpWithNtpFallback | TimingProtocolPreference::PtpOnly
+        );
+        self.negotiated_protocol_ptp = use_ptp;
+        self.clock.set_sender_master(!use_ptp);
+    }
+
+    /// Returns `true` if Phase 1 Control `SETUP` negotiated `"timingProtocol": "PTP"`, or `false`
+    /// if `"timingProtocol": "NTP"` is active.
+    pub fn negotiated_protocol_ptp(&self) -> bool {
+        self.negotiated_protocol_ptp
+    }
+
+    /// Returns the bound local `"timingPort"` for active `"NTP"` sessions (`0` in `"PTP"` mode).
+    pub fn local_timing_port(&self) -> u16 {
+        self.timing_responder
+            .as_ref()
+            .map_or(0, NtpTimingResponder::local_port)
+    }
+
+    /// Returns the receiver's advertised `"timingPort"` from Phase 1 Control `SETUP` `200 OK`
+    /// (`0` if omitted or in `"PTP"` mode).
+    pub fn remote_timing_port(&self) -> u16 {
+        self.remote_timing_port
+    }
+
+    /// Returns the number of `32`-byte `0xD3` NTP timing responses sent on `"timingPort"`.
+    pub fn ntp_timing_responses_sent(&self) -> u64 {
+        self.timing_responder
+            .as_ref()
+            .map_or(0, NtpTimingResponder::responses_sent)
+    }
+
+    /// Returns whether defense-in-depth in-session `OPTIONS *` timing probes remain enabled.
+    pub fn in_session_options_enabled(&self) -> bool {
+        self.in_session_options_enabled
+    }
+
+    /// Sets the preferred lossless `streamType = 96` audio format (`48 kHz` ALAC, `48 kHz` LPCM,
+    /// or `44.1 kHz` ALAC) probed first in [`Self::setup_audio`]. If the receiver rejects `48 kHz`,
+    /// `setup_audio` automatically falls back to `44.1 kHz` ALAC (`0x40000`).
+    pub fn set_preferred_audio_format(&mut self, format: RealtimeAudioFormat) {
+        self.preferred_audio_format = format;
+    }
+
+    /// Returns the negotiated (or pre-negotiation preferred) `streamType = 96` audio format.
+    pub fn negotiated_audio_codec(&self) -> RealtimeAudioFormat {
+        self.audio_params
+            .as_ref()
+            .map_or(self.preferred_audio_format, |a| a.audio_format)
+    }
+
+    /// Returns the negotiated (or pre-negotiation preferred) `streamType = 96` sample rate.
+    pub fn negotiated_audio_sample_rate(&self) -> u32 {
+        self.negotiated_audio_codec().sample_rate()
+    }
+
+    pub fn clock(&self) -> Arc<TimingClock> {
+        Arc::clone(&self.clock)
+    }
+
+    pub fn shared_secret(&self) -> &[u8] {
+        &self.shared_secret
+    }
+
+    pub fn event_port(&self) -> u16 {
+        self.event_port
+    }
+
+    pub fn skip_record(&self) -> bool {
+        self.skip_record
+    }
+
+    pub fn audio_params(&self) -> Option<&AudioSessionParams> {
+        self.audio_params.as_ref()
+    }
+
+    pub fn take_local_audio_control_socket(&mut self) -> Option<UdpSocket> {
+        self.audio_params
+            .as_mut()
+            .and_then(|p| p.local_control_socket.take())
+    }
+
+    pub fn video_params(&self) -> Option<&VideoSessionParams> {
+        self.video_params.as_ref()
+    }
+
+    /// Sends `OPTIONS * RTSP/1.0` to verify HAP channel encryption and receiver readiness.
+    pub fn options(&mut self) -> Result<(), CoreError> {
+        let tx_inst = std::time::Instant::now();
+        let resp = self.client.request("OPTIONS", "*", &[], &[])?;
+        let rtt = tx_inst.elapsed();
+        if resp.status_code != 200 {
+            return Err(CoreError::RtspStatus {
+                status: resp.status_code,
+                message: "OPTIONS * failed".to_string(),
+            });
+        }
+        let initial_ptp = matches!(
+            self.timing_preference,
+            TimingProtocolPreference::PtpWithNtpFallback | TimingProtocolPreference::PtpOnly
+        );
+        if initial_ptp {
+            self.clock.set_sender_master(false);
+            self.clock.observe_rtsp_headers(&resp.headers, Some(rtt));
+        } else {
+            self.clock.set_sender_master(true);
+            self.initial_options_obs = Some((resp.headers, rtt));
+        }
+        Ok(())
+    }
+
+    /// Sends an encrypted `GET /info RTSP/1.0` over the HAP control channel.
+    pub fn get_info(&mut self) -> Result<BplistValue, CoreError> {
+        let resp = self.client.request("GET", "/info", &[], &[])?;
+        if resp.status_code != 200 {
+            return Err(CoreError::RtspStatus {
+                status: resp.status_code,
+                message: "GET /info over HAP failed".to_string(),
+            });
+        }
+        parse_bplist(&resp.body)
+    }
+
+    /// Phase 1: Control & Unprivileged Timing `SETUP` (`"timingProtocol": "NTP"` primary with
+    /// pre-bound `"timingPort"` `0xD2 -> 0xD3` responder and seamless fallback to `"PTP"` on the
+    /// same RTSP session if rejected).
+    pub fn setup_control(&mut self, local_ipv4: Option<Ipv4Addr>) -> Result<(), CoreError> {
+        let local_octets = local_ipv4.map(|ip| ip.octets());
+        let uri = format!("rtsp://{}/{}", self.target_host_port, self.rtsp_session_id);
+        let attempts: &[bool] = match self.timing_preference {
+            TimingProtocolPreference::NtpWithPtpFallback => &[false, true],
+            TimingProtocolPreference::PtpWithNtpFallback => &[true, false],
+            TimingProtocolPreference::NtpOnly => &[false],
+            TimingProtocolPreference::PtpOnly => &[true],
+        };
+
+        let mut negotiated: Option<(bool, RtspResponse, Duration)> = None;
+        let mut last_status = 500u16;
+
+        for &use_ptp in attempts {
+            let local_timing_port = if use_ptp {
+                if let Some(mut responder) = self.timing_responder.take() {
+                    responder.stop();
+                }
+                self.clock.set_sender_master(false);
+                if let Some((opt_hdrs, opt_rtt)) = self.initial_options_obs.take() {
+                    self.clock.observe_rtsp_headers(&opt_hdrs, Some(opt_rtt));
+                }
+                0
+            } else {
+                self.clock.set_sender_master(true);
+                if self.timing_responder.is_none() {
+                    let responder = NtpTimingResponder::bind_and_start(
+                        self.target_ip.is_ipv6(),
+                        Arc::clone(&self.clock),
+                    )?;
+                    self.timing_responder = Some(responder);
+                }
+                self.local_timing_port()
+            };
+
+            let body = encode_control_setup_plist(
+                &self.device_id,
+                &self.session_uuid,
+                local_octets,
+                use_ptp,
+                local_timing_port,
+            );
+            let tx_inst = std::time::Instant::now();
+            let resp = self.client.request(
+                "SETUP",
+                &uri,
+                &[("Content-Type", "application/x-apple-binary-plist")],
+                &body,
+            )?;
+            let rtt = tx_inst.elapsed();
+            last_status = resp.status_code;
+            if resp.status_code == 200 {
+                negotiated = Some((use_ptp, resp, rtt));
+                break;
+            }
+            if use_ptp {
+                // Record any timestamps carried on a non-200 response if we stay in PTP
+            } else if let Some(mut responder) = self.timing_responder.take() {
+                responder.stop();
+            }
+        }
+
+        let Some((use_ptp, resp, rtt)) = negotiated else {
+            return Err(CoreError::RtspStatus {
+                status: last_status,
+                message: "Phase 1 Control SETUP failed".to_string(),
+            });
+        };
+
+        self.negotiated_protocol_ptp = use_ptp;
+        self.remote_timing_port = 0;
+        if use_ptp {
+            self.clock.observe_rtsp_headers(&resp.headers, Some(rtt));
+        }
+
+        if !resp.body.is_empty() {
+            let parsed = parse_bplist(&resp.body)?;
+            if let Some(dict) = parsed.as_dict() {
+                if let Some(ep) = dict.get("eventPort").and_then(BplistValue::as_u64) {
+                    self.event_port = ep as u16;
+                }
+                if let Some(tp) = dict
+                    .get("timingPort")
+                    .and_then(BplistValue::as_u64)
+                    .and_then(|v| u16::try_from(v).ok())
+                {
+                    self.remote_timing_port = tp;
+                }
+                if let Some(sr) = dict.get("skipRecord").and_then(BplistValue::as_bool) {
+                    self.skip_record = sr;
+                }
+                if use_ptp {
+                    let mut clock_id = 0u64;
+                    if let Some(tpi) = dict.get("timingPeerInfo").and_then(BplistValue::as_dict) {
+                        if let Some(cid) = tpi.get("ClockID").and_then(BplistValue::as_u64) {
+                            clock_id = cid;
+                        }
+                    }
+                    if clock_id == 0 {
+                        if let Some(tpl) =
+                            dict.get("timingPeerList").and_then(BplistValue::as_array)
+                        {
+                            for entry in tpl {
+                                if let Some(cid) = entry
+                                    .as_dict()
+                                    .and_then(|d| d.get("ClockID"))
+                                    .and_then(BplistValue::as_u64)
+                                {
+                                    if cid != 0 {
+                                        clock_id = cid;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if clock_id != 0 {
+                        self.clock.set_timeline_id(clock_id);
+                    }
+                }
+            }
+        }
+
+        if !use_ptp && self.remote_timing_port > 0 {
+            if let Some(responder) = self.timing_responder.as_ref() {
+                let _ = responder
+                    .send_hole_punch(SocketAddr::new(self.target_ip, self.remote_timing_port));
+            }
+        }
+
+        // Connect to receiver's HAP-encrypted eventPort if advertised
+        if self.event_port > 0 {
+            let event_addr = SocketAddr::new(self.target_ip, self.event_port);
+            let secret_clone = self.shared_secret.clone();
+            let clock_clone = Arc::clone(&self.clock);
+            let stop_clone = Arc::clone(&self.event_stop);
+
+            let handle = thread::Builder::new()
+                .name("throwbeam-rtsp-events".to_string())
+                .spawn(move || {
+                    serve_event_channel(event_addr, &secret_clone, clock_clone, stop_clone);
+                })
+                .ok();
+            self.event_thread = handle;
+        }
+
+        Ok(())
+    }
+
+    /// Phase 2: Realtime Audio `SETUP` (`type = 96`) with Feature 59 `streamConnections`,
+    /// legacy `controlPort` retry, and seamless automatic `48 kHz -> 44.1 kHz` ALAC fallback
+    /// if a receiver rejects `48,000 Hz`.
+    ///
+    /// Even for video-only test-pattern sessions, negotiating `type = 96` provides the unprivileged
+    /// receiver `audioControlPort` where PTP `TimeAnnounce` (`0xD7`) datagrams are delivered.
+    pub fn setup_audio(&mut self) -> Result<(), CoreError> {
+        let mut audio_key = [0u8; 32];
+        getrandom::getrandom(&mut audio_key)
+            .map_err(|e| CoreError::Crypto(format!("CSPRNG failed for audio shk: {e}")))?;
+
+        let bind_addr = if self.target_ip.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let local_socket = UdpSocket::bind(bind_addr)?;
+        let local_ctrl_port = local_socket.local_addr()?.port();
+
+        let uri = format!("rtsp://{}/{}", self.target_host_port, self.rtsp_session_id);
+
+        let mut attempts = Vec::with_capacity(4);
+        attempts.push((self.preferred_audio_format, true));
+        attempts.push((self.preferred_audio_format, false));
+        if self.preferred_audio_format != RealtimeAudioFormat::Alac44kHz16BitStereo {
+            attempts.push((RealtimeAudioFormat::Alac44kHz16BitStereo, true));
+            attempts.push((RealtimeAudioFormat::Alac44kHz16BitStereo, false));
+        }
+
+        let mut negotiated_opt: Option<(RealtimeAudioFormat, RtspResponse, Duration)> = None;
+        let mut last_status = 500u16;
+        for (attempt_idx, (fmt, use_feature_59)) in attempts.into_iter().enumerate() {
+            if attempt_idx > 0 {
+                // Generate a fresh `streamConnectionID` after any non-200 Phase 2 response while
+                // keeping the RTSP session URI `rtsp://<host>/<rtsp_session_id>` intact, so no
+                // receiver rejects a fallback attempt due to a poisoned failed `streamConnectionID`.
+                self.audio_conn_id = next_distinct_positive_u64(self.audio_conn_id)?;
+            }
+            let body = encode_audio_setup_plist(
+                self.audio_conn_id,
+                &audio_key,
+                local_ctrl_port,
+                fmt,
+                use_feature_59,
+            );
+            let tx_inst = std::time::Instant::now();
+            let resp = self.client.request(
+                "SETUP",
+                &uri,
+                &[("Content-Type", "application/x-apple-binary-plist")],
+                &body,
+            )?;
+            let rtt = tx_inst.elapsed();
+            last_status = resp.status_code;
+            if resp.status_code == 200 {
+                negotiated_opt = Some((fmt, resp, rtt));
+                break;
+            }
+        }
+
+        let Some((negotiated_format, resp, rtt)) = negotiated_opt else {
+            return Err(CoreError::RtspStatus {
+                status: last_status,
+                message: "Phase 2 Audio SETUP failed".to_string(),
+            });
+        };
+
+        if self.negotiated_protocol_ptp {
+            self.clock.observe_rtsp_headers(&resp.headers, Some(rtt));
+        }
+
+        let parsed = parse_bplist(&resp.body)?;
+        let (data_port, control_port) = extract_audio_ports_from_bplist(&parsed)?;
+
+        self.audio_params = Some(AudioSessionParams {
+            data_port,
+            control_port,
+            local_control_port: local_ctrl_port,
+            audio_key,
+            audio_format: negotiated_format,
+            local_control_socket: Some(local_socket),
+        });
+        Ok(())
+    }
+
+    /// Phase 3: Screen Mirroring Video `SETUP` (`type = 110`).
+    ///
+    /// Can be re-invoked with a fresh `videoConnID` if probing an alternate video cipher mode.
+    pub fn setup_video(&mut self) -> Result<VideoSessionParams, CoreError> {
+        if self.video_params.is_some() {
+            self.video_conn_id = random_positive_u64()?;
+        }
+
+        let mut session_key = [0u8; 32];
+        if self.shared_secret.len() >= 32 {
+            session_key.copy_from_slice(&self.shared_secret[..32]);
+        } else {
+            getrandom::getrandom(&mut session_key)
+                .map_err(|e| CoreError::Crypto(format!("CSPRNG failed for video shk: {e}")))?;
+        }
+        let mut session_iv = [0u8; 16];
+        getrandom::getrandom(&mut session_iv)
+            .map_err(|e| CoreError::Crypto(format!("CSPRNG failed for video shiv: {e}")))?;
+
+        let mut stream_dict = BTreeMap::new();
+        stream_dict.insert("type".to_string(), BplistValue::UInt(110));
+        stream_dict.insert(
+            "streamConnectionID".to_string(),
+            BplistValue::UInt(self.video_conn_id),
+        );
+        stream_dict.insert("latencyMs".to_string(), BplistValue::UInt(16));
+        stream_dict.insert("shk".to_string(), BplistValue::Data(session_key.to_vec()));
+        stream_dict.insert("shiv".to_string(), BplistValue::Data(session_iv.to_vec()));
+
+        let ts_names = ["SubSu", "BePxT", "AfPxT", "BefEn", "EmEnc"];
+        let ts_items: Vec<BplistValue> = ts_names
+            .iter()
+            .map(|name| {
+                let mut d = BTreeMap::new();
+                d.insert("name".to_string(), BplistValue::String((*name).to_string()));
+                BplistValue::Dict(d)
+            })
+            .collect();
+        stream_dict.insert("timestampInfo".to_string(), BplistValue::Array(ts_items));
+
+        let mut root = BTreeMap::new();
+        root.insert(
+            "streams".to_string(),
+            BplistValue::Array(vec![BplistValue::Dict(stream_dict)]),
+        );
+
+        let body = encode_bplist(&BplistValue::Dict(root));
+        let uri = format!("rtsp://{}/{}", self.target_host_port, self.video_conn_id);
+        let tx_inst = std::time::Instant::now();
+        let resp = self.client.request(
+            "SETUP",
+            &uri,
+            &[("Content-Type", "application/x-apple-binary-plist")],
+            &body,
+        )?;
+        let rtt = tx_inst.elapsed();
+        if resp.status_code != 200 {
+            return Err(CoreError::RtspStatus {
+                status: resp.status_code,
+                message: "Phase 3 Video SETUP failed".to_string(),
+            });
+        }
+
+        if self.negotiated_protocol_ptp {
+            self.clock.observe_rtsp_headers(&resp.headers, Some(rtt));
+        }
+
+        let parsed = parse_bplist(&resp.body)?;
+        let data_port = extract_video_data_port(&parsed)?;
+
+        let params = VideoSessionParams {
+            data_port,
+            stream_conn_id: self.video_conn_id,
+            session_key,
+            session_iv,
+        };
+        self.video_params = Some(params.clone());
+        Ok(params)
+    }
+
+    /// Sends `RECORD` (when `!skipRecord`) and dual `SET_PARAMETER` volume calibration.
+    pub fn start_streaming(&mut self) -> Result<(), CoreError> {
+        let uri = format!("rtsp://{}/{}", self.target_host_port, self.rtsp_session_id);
+
+        if !self.skip_record {
+            let rtp_info = format!("seq=1;rtptime={}", self.negotiated_audio_sample_rate());
+            let tx_inst = std::time::Instant::now();
+            let resp = self.client.request(
+                "RECORD",
+                &uri,
+                &[("Range", "npt=0-"), ("RTP-Info", rtp_info.as_str())],
+                &[],
+            )?;
+            let rtt = tx_inst.elapsed();
+            if resp.status_code != 200 {
+                return Err(CoreError::RtspStatus {
+                    status: resp.status_code,
+                    message: "RECORD failed".to_string(),
+                });
+            }
+            if self.negotiated_protocol_ptp {
+                self.clock.observe_rtsp_headers(&resp.headers, Some(rtt));
+            }
+        }
+
+        // Calibrate volume (double-send volume: 0.000000 per hardware-verified wire spec)
+        let vol_body = b"volume: 0.000000\r\n";
+        for _ in 0..2 {
+            let tx_inst = std::time::Instant::now();
+            if let Ok(resp) = self.client.request(
+                "SET_PARAMETER",
+                &uri,
+                &[("Content-Type", "text/parameters")],
+                vol_body,
+            ) {
+                if resp.status_code == 200 && self.negotiated_protocol_ptp {
+                    self.clock
+                        .observe_rtsp_headers(&resp.headers, Some(tx_inst.elapsed()));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Transmits periodic `POST /feedback RTSP/1.0` keepalive over the encrypted HAP control channel.
+    ///
+    /// In `"PTP"` mode, feeds receiver timing headers (`X-Apple-RequestReceivedTimestamp` +
+    /// `X-Apple-ProcessingTime`) into [`TimingClock`]'s smooth PI frequency/phase servo, and emits
+    /// a non-fatal defense-in-depth `OPTIONS * RTSP/1.0` timing probe every `4.0 s` if the receiver
+    /// omits `X-Apple-RequestReceivedTimestamp` on `POST /feedback` (e.g., `tvOS 27.2.1+`).
+    pub fn send_feedback(&mut self) -> Result<(), CoreError> {
+        let tx_inst = std::time::Instant::now();
+        let resp = self.client.request("POST", "/feedback", &[], &[])?;
+        let rtt = tx_inst.elapsed();
+        if resp.status_code != 200 {
+            return Err(CoreError::RtspStatus {
+                status: resp.status_code,
+                message: "POST /feedback returned non-200".to_string(),
+            });
+        }
+        self.feedback_count = self.feedback_count.saturating_add(1);
+        if self.negotiated_protocol_ptp {
+            let had_ts = self.clock.observe_rtsp_headers(&resp.headers, Some(rtt));
+            if !had_ts && self.in_session_options_enabled && self.feedback_count.is_multiple_of(2) {
+                let opt_tx = std::time::Instant::now();
+                if let Ok(opt_resp) = self.client.request("OPTIONS", "*", &[], &[]) {
+                    let opt_rtt = opt_tx.elapsed();
+                    if opt_resp.status_code == 200 {
+                        self.clock
+                            .observe_rtsp_headers(&opt_resp.headers, Some(opt_rtt));
+                    } else {
+                        self.in_session_options_enabled = false;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes clean Dual `TEARDOWN` (stream-level `type = 96`/`110` + empty-dict session-level
+    /// `TEARDOWN`) so `tvOS` immediately dismisses the mirroring screen and returns home.
+    pub fn teardown(&mut self) -> Result<(), CoreError> {
+        if self.torn_down {
+            return Ok(());
+        }
+        self.torn_down = true;
+        self.event_stop.store(true, Ordering::Release);
+        if let Some(mut responder) = self.timing_responder.take() {
+            responder.stop();
+        }
+
+        let uri = format!("rtsp://{}/{}", self.target_host_port, self.rtsp_session_id);
+
+        // 1. Stream-level TEARDOWN
+        let mut streams = Vec::new();
+        let mut audio_td = BTreeMap::new();
+        audio_td.insert("streamID".to_string(), BplistValue::UInt(0));
+        audio_td.insert(
+            "streamConnectionID".to_string(),
+            BplistValue::UInt(self.audio_conn_id),
+        );
+        audio_td.insert("type".to_string(), BplistValue::UInt(96));
+        streams.push(BplistValue::Dict(audio_td));
+
+        let mut video_td = BTreeMap::new();
+        video_td.insert("streamID".to_string(), BplistValue::UInt(0));
+        video_td.insert(
+            "streamConnectionID".to_string(),
+            BplistValue::UInt(self.video_conn_id),
+        );
+        video_td.insert("type".to_string(), BplistValue::UInt(110));
+        streams.push(BplistValue::Dict(video_td));
+
+        let mut td_root = BTreeMap::new();
+        td_root.insert("streams".to_string(), BplistValue::Array(streams));
+        let td1_body = encode_bplist(&BplistValue::Dict(td_root));
+        let _ = self.client.request(
+            "TEARDOWN",
+            &uri,
+            &[("Content-Type", "application/x-apple-binary-plist")],
+            &td1_body,
+        );
+
+        // 2. Session-level TEARDOWN (empty binary plist dict {})
+        let empty_body = encode_bplist(&BplistValue::Dict(BTreeMap::new()));
+        let _ = self.client.request(
+            "TEARDOWN",
+            &uri,
+            &[("Content-Type", "application/x-apple-binary-plist")],
+            &empty_body,
+        );
+
+        if let Some(handle) = self.event_thread.take() {
+            let _ = handle.join();
+        }
+        Ok(())
+    }
+}
+
+impl<S> Drop for RtspSessionManager<S> {
+    fn drop(&mut self) {
+        self.event_stop.store(true, Ordering::Release);
+        if let Some(mut responder) = self.timing_responder.take() {
+            responder.stop();
+        }
+    }
+}
+
+/// Encodes the Phase 2 Realtime Audio (`type = 96`) `SETUP` binary plist.
+///
+/// Note on `"asc"`: AirPlay 2's `"asc"` key carries an ISO/IEC 14496-3 MPEG-4 `AudioSpecificConfig`
+/// descriptor exclusively for compressed AAC/AAC-ELD streams (`ct = 4` / `ct = 8`). For lossless
+/// ALAC (`ct = 2`: `0x100000` `48 kHz` / `0x40000` `44.1 kHz`) and RFC 3551 `L16` LPCM (`ct = 1`:
+/// `0x8000` `48 kHz` / `0x800` `44.1 kHz`), `"asc"` MUST be omitted; receivers configure their
+/// decoder directly from `audioFormat`, `ct`, `sr`, and `spf = 352`.
+fn encode_audio_setup_plist(
+    audio_conn_id: u64,
+    audio_key: &[u8; 32],
+    local_ctrl_port: u16,
+    audio_format: RealtimeAudioFormat,
+    use_feature_59: bool,
+) -> Vec<u8> {
+    let mut item = BTreeMap::new();
+    item.insert("type".to_string(), BplistValue::UInt(96));
+    item.insert(
+        "streamConnectionID".to_string(),
+        BplistValue::UInt(audio_conn_id),
+    );
+    item.insert(
+        "ct".to_string(),
+        BplistValue::UInt(u64::from(audio_format.compression_type())),
+    );
+    item.insert(
+        "spf".to_string(),
+        BplistValue::UInt(u64::from(audio_format.samples_per_frame())),
+    );
+    item.insert(
+        "sr".to_string(),
+        BplistValue::UInt(u64::from(audio_format.sample_rate())),
+    );
+    item.insert(
+        "audioFormat".to_string(),
+        BplistValue::UInt(audio_format.audio_format_mask()),
+    );
+    item.insert(
+        "audioMode".to_string(),
+        BplistValue::String("default".to_string()),
+    );
+    item.insert("usingScreen".to_string(), BplistValue::Bool(true));
+    item.insert("redundantAudio".to_string(), BplistValue::UInt(2));
+    item.insert("shk".to_string(), BplistValue::Data(audio_key.to_vec()));
+
+    if use_feature_59 {
+        item.insert("isMedia".to_string(), BplistValue::Bool(false));
+        item.insert(
+            "supportsDynamicStreamID".to_string(),
+            BplistValue::Bool(true),
+        );
+        item.insert("latencyMin".to_string(), BplistValue::UInt(0));
+        item.insert(
+            "latencyMax".to_string(),
+            BplistValue::UInt(u64::from(audio_format.latency_max_feature59())),
+        );
+
+        let mut rtp_conn = BTreeMap::new();
+        rtp_conn.insert(
+            "streamConnectionKeyUseStreamEncryptionKey".to_string(),
+            BplistValue::Bool(true),
+        );
+        let mut rtcp_conn = BTreeMap::new();
+        rtcp_conn.insert(
+            "streamConnectionKeyPort".to_string(),
+            BplistValue::UInt(local_ctrl_port as u64),
+        );
+
+        let mut stream_conns = BTreeMap::new();
+        stream_conns.insert(
+            "streamConnectionTypeRTP".to_string(),
+            BplistValue::Dict(rtp_conn),
+        );
+        stream_conns.insert(
+            "streamConnectionTypeRTCP".to_string(),
+            BplistValue::Dict(rtcp_conn),
+        );
+        item.insert(
+            "streamConnections".to_string(),
+            BplistValue::Dict(stream_conns),
+        );
+    } else {
+        item.insert(
+            "latencyMin".to_string(),
+            BplistValue::UInt(u64::from(audio_format.latency_min_legacy())),
+        );
+        item.insert(
+            "latencyMax".to_string(),
+            BplistValue::UInt(u64::from(audio_format.latency_max_legacy())),
+        );
+        item.insert(
+            "controlPort".to_string(),
+            BplistValue::UInt(local_ctrl_port as u64),
+        );
+    }
+
+    let mut root = BTreeMap::new();
+    root.insert(
+        "streams".to_string(),
+        BplistValue::Array(vec![BplistValue::Dict(item)]),
+    );
+    encode_bplist(&BplistValue::Dict(root))
+}
+
+fn extract_audio_ports_from_bplist(plist: &BplistValue) -> Result<(u16, u16), CoreError> {
+    let root = plist.as_dict().ok_or_else(|| {
+        CoreError::BinaryPlist("Phase 2 Audio SETUP response is not a dictionary".to_string())
+    })?;
+    let streams = root
+        .get("streams")
+        .and_then(BplistValue::as_array)
+        .ok_or_else(|| {
+            CoreError::BinaryPlist("Phase 2 Audio SETUP response missing streams array".to_string())
+        })?;
+    let first = streams
+        .first()
+        .and_then(BplistValue::as_dict)
+        .ok_or_else(|| {
+            CoreError::BinaryPlist("Phase 2 Audio SETUP streams array is empty".to_string())
+        })?;
+
+    let mut data_port = first
+        .get("dataPort")
+        .and_then(BplistValue::as_u64)
+        .unwrap_or(0) as u16;
+    let mut ctrl_port = first
+        .get("controlPort")
+        .and_then(BplistValue::as_u64)
+        .unwrap_or(0) as u16;
+
+    if let Some(conns) = first
+        .get("streamConnections")
+        .and_then(BplistValue::as_dict)
+    {
+        if data_port == 0 {
+            if let Some(rtp) = conns
+                .get("streamConnectionTypeRTP")
+                .and_then(BplistValue::as_dict)
+            {
+                if let Some(p) = rtp
+                    .get("streamConnectionKeyPort")
+                    .and_then(BplistValue::as_u64)
+                {
+                    data_port = p as u16;
+                }
+            }
+        }
+        if ctrl_port == 0 {
+            if let Some(rtcp) = conns
+                .get("streamConnectionTypeRTCP")
+                .and_then(BplistValue::as_dict)
+            {
+                if let Some(p) = rtcp
+                    .get("streamConnectionKeyPort")
+                    .and_then(BplistValue::as_u64)
+                {
+                    ctrl_port = p as u16;
+                }
+            }
+        }
+    }
+
+    Ok((data_port, ctrl_port))
+}
+
+fn extract_video_data_port(plist: &BplistValue) -> Result<u16, CoreError> {
+    let root = plist.as_dict().ok_or_else(|| {
+        CoreError::BinaryPlist("Phase 3 Video SETUP response is not a dictionary".to_string())
+    })?;
+    let streams = root
+        .get("streams")
+        .and_then(BplistValue::as_array)
+        .ok_or_else(|| {
+            CoreError::BinaryPlist("Phase 3 Video SETUP response missing streams array".to_string())
+        })?;
+    let first = streams
+        .first()
+        .and_then(BplistValue::as_dict)
+        .ok_or_else(|| {
+            CoreError::BinaryPlist("Phase 3 Video SETUP streams array is empty".to_string())
+        })?;
+    let port = first
+        .get("dataPort")
+        .and_then(BplistValue::as_u64)
+        .unwrap_or(0) as u16;
+    if port == 0 {
+        return Err(CoreError::ProtocolParse(
+            "Phase 3 Video SETUP response missing non-zero dataPort".to_string(),
+        ));
+    }
+    Ok(port)
+}
+
+fn random_positive_u64() -> Result<u64, CoreError> {
+    let mut b = [0u8; 8];
+    getrandom::getrandom(&mut b)
+        .map_err(|e| CoreError::Crypto(format!("CSPRNG failed for streamConnectionID: {e}")))?;
+    let v = u64::from_be_bytes(b) & 0x7FFF_FFFF_FFFF_FFFF;
+    Ok(if v == 0 { 1 } else { v })
+}
+
+fn next_distinct_positive_u64(prev: u64) -> Result<u64, CoreError> {
+    let mut next = random_positive_u64()?;
+    if next == prev {
+        next = (prev.wrapping_add(1)) & 0x7FFF_FFFF_FFFF_FFFF;
+        if next == 0 {
+            next = 1;
+        }
+    }
+    Ok(next)
+}
+
+/// Connects to the receiver's `eventPort`, wraps with HAP `Events-Salt` encryption when a shared
+/// secret is present, updates `TimingClock::timeline_id` on `updateTimingPeerInfo`, and replies
+/// `RTSP/1.0 200 OK`.
+fn serve_event_channel(
+    event_addr: SocketAddr,
+    shared_secret: &[u8],
+    clock: Arc<TimingClock>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let Ok(raw) = TcpStream::connect_timeout(&event_addr, Duration::from_secs(3)) else {
+        return;
+    };
+    let _ = raw.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = raw.set_write_timeout(Some(Duration::from_secs(2)));
+
+    if shared_secret.len() >= 32 {
+        if let Ok(mut hap) = HapStream::from_event_secret(raw, shared_secret) {
+            run_event_read_loop(&mut hap, &clock, &stop_flag);
+        }
+    } else {
+        let mut plain = raw;
+        run_event_read_loop(&mut plain, &clock, &stop_flag);
+    }
+}
+
+fn run_event_read_loop<S: Read + Write>(
+    stream: &mut S,
+    clock: &Arc<TimingClock>,
+    stop_flag: &Arc<AtomicBool>,
+) {
+    while !stop_flag.load(Ordering::Acquire) {
+        let mut header_bytes = Vec::with_capacity(256);
+        let mut one = [0u8; 1];
+
+        let mut got_header = false;
+        while !stop_flag.load(Ordering::Acquire) {
+            match stream.read(&mut one) {
+                Ok(0) => return,
+                Ok(_) => {
+                    header_bytes.push(one[0]);
+                    if header_bytes.len() >= 4
+                        && &header_bytes[header_bytes.len() - 4..] == b"\r\n\r\n"
+                    {
+                        got_header = true;
+                        break;
+                    }
+                    if header_bytes.len() > 32 * 1024 {
+                        return;
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(_) => return,
+            }
+        }
+        if !got_header {
+            return;
+        }
+
+        let hdr_str = String::from_utf8_lossy(&header_bytes[..header_bytes.len() - 4]);
+        let mut cseq = "1".to_string();
+        let mut content_len = 0usize;
+        for line in hdr_str.split("\r\n").skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("cseq") {
+                    cseq = v.trim().to_string();
+                } else if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                }
+            }
+        }
+
+        let mut body = vec![0u8; content_len.min(4 * 1024 * 1024)];
+        if !body.is_empty() && stream.read_exact(&mut body).is_err() {
+            return;
+        }
+
+        if !body.is_empty() && !clock.is_sender_master() {
+            if let Ok(plist) = parse_bplist(&body) {
+                if let Some(root) = plist.as_dict() {
+                    if root.get("type").and_then(BplistValue::as_str)
+                        == Some("updateTimingPeerInfo")
+                    {
+                        let cid = root
+                            .get("value")
+                            .and_then(BplistValue::as_dict)
+                            .and_then(|val| val.get("ClockID"))
+                            .and_then(BplistValue::as_u64)
+                            .or_else(|| root.get("ClockID").and_then(BplistValue::as_u64));
+                        if let Some(clock_id) = cid {
+                            if clock_id != 0 {
+                                clock.set_timeline_id(clock_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let reply = format!(
+            "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nServer: AirTunes/320.20\r\nContent-Length: 0\r\n\r\n"
+        );
+        if stream.write_all(reply.as_bytes()).is_err() {
+            return;
+        }
+        let _ = stream.flush();
+    }
+}
+
+// ============================================================================
+// Pure sans-I/O Multi-Phase RTSP Signaling Machine
+// ============================================================================
+
+/// Socketless Phase 2 Realtime Audio (`type = 96`) stream parameters negotiated by [`RtspSignalingMachine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SansIoAudioParams {
+    pub data_port: u16,
+    pub control_port: u16,
+    pub local_control_port: u16,
+    pub audio_key: [u8; 32],
+    pub audio_format: RealtimeAudioFormat,
+}
+
+/// Phase state of [`RtspSignalingMachine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RtspSignalingState {
+    Init,
+    OptionsSent,
+    WaitingTimingUdpBind {
+        is_fallback: bool,
+    },
+    SetupControlSent {
+        protocol_ptp: bool,
+    },
+    WaitingAudioControlUdpBind,
+    SetupAudioSent {
+        audio_format: RealtimeAudioFormat,
+        used_feature_59: bool,
+        local_ctrl_port: u16,
+        audio_key: [u8; 32],
+    },
+    SetupVideoSent {
+        is_cipher_reprobe: bool,
+    },
+    RecordSent,
+    SetParamVol1Sent,
+    SetParamVol2Sent,
+    Streaming {
+        next_feedback_ns: TimestampNs,
+    },
+    TeardownStreamsSent,
+    TeardownSessionSent,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingRtspKind {
+    Standard,
+    Feedback,
+    InSessionOptionsProbe,
+}
+
+/// Pure `sans-I/O` AirPlay 2 multi-phase RTSP signaling state machine over HAP-encrypted
+/// `ControlTcp` and `EventTcp` channels.
+pub struct RtspSignalingMachine {
+    hap_control: HapCodec,
+    http_control: HttpByteDecoder,
+    hap_event: Option<HapCodec>,
+    http_event: HttpByteDecoder,
+    cseq: u32,
+    dacp_id: String,
+    active_remote: String,
+    device_id: String,
+    session_uuid: String,
+    target_host_port: String,
+    shared_secret: Vec<u8>,
+    supports_ptp: bool,
+    timing_preference: TimingProtocolPreference,
+    local_timing_port: u16,
+    remote_timing_port: u16,
+    phase1_fallback_attempted: bool,
+    initial_options_obs: Option<(BTreeMap<String, String>, Option<TimestampNs>, TimestampNs)>,
+    local_ipv4: Option<[u8; 4]>,
+    rtsp_session_id: u64,
+    audio_conn_id: u64,
+    video_conn_id: u64,
+    clock: Arc<TimingClock>,
+    event_port: u16,
+    skip_record: bool,
+    negotiated_protocol_ptp: bool,
+    ptp_clock_list_empty: bool,
+    preferred_audio_format: RealtimeAudioFormat,
+    audio_params: Option<SansIoAudioParams>,
+    video_params: Option<VideoSessionParams>,
+    state: RtspSignalingState,
+    out_queue: VecDeque<ProtocolOutput>,
+    updated_clock_id: Option<u64>,
+    signaling_ready_notified: bool,
+    feedback_count: u64,
+    next_options_probe_ns: Option<TimestampNs>,
+    in_session_options_enabled: bool,
+    options_probe_count: u64,
+    ntp_timing_responses_sent: u64,
+    keep_alive_send_stats_as_body: bool,
+    feedback_video_frames: u64,
+    feedback_audio_packets: u64,
+    last_now_ns: Option<TimestampNs>,
+    step_deadline_ns: Option<TimestampNs>,
+    pending_req_tx: VecDeque<(u32, Option<TimestampNs>, PendingRtspKind)>,
+}
+
+impl RtspSignalingMachine {
+    /// Creates a new `RtspSignalingMachine` using the derived HAP control keys and shared secret.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        hap_control: HapCodec,
+        shared_secret: Vec<u8>,
+        device_id: impl Into<String>,
+        target_host_port: impl Into<String>,
+        supports_ptp: bool,
+        local_ipv4: Option<[u8; 4]>,
+        clock: Arc<TimingClock>,
+        rng: &mut dyn RngSource,
+    ) -> Result<Self, CoreError> {
+        let mut dacp_bytes = [0u8; 8];
+        rng.fill_bytes(&mut dacp_bytes)?;
+        let dacp_id = encode_hex(&dacp_bytes).to_ascii_uppercase();
+
+        let mut rem_bytes = [0u8; 4];
+        rng.fill_bytes(&mut rem_bytes)?;
+        let rem_num = 100_000_000u32 + (u32::from_be_bytes(rem_bytes) % 900_000_000u32);
+
+        let initial_audio_id = random_positive_u64_with_rng(rng)?;
+        let video_conn_id = random_positive_u64_with_rng(rng)?;
+        let session_uuid = generate_uuid_v4_with_rng(rng)?;
+
+        let hap_event = if shared_secret.len() >= 32 {
+            Some(HapCodec::from_event_secret(&shared_secret)?)
+        } else {
+            None
+        };
+
+        let timing_preference = if supports_ptp {
+            TimingProtocolPreference::PtpWithNtpFallback
+        } else {
+            TimingProtocolPreference::NtpOnly
+        };
+        clock.set_sender_master(!supports_ptp);
+
+        Ok(Self {
+            hap_control,
+            http_control: HttpByteDecoder::new(),
+            hap_event,
+            http_event: HttpByteDecoder::new(),
+            cseq: 0,
+            dacp_id,
+            active_remote: rem_num.to_string(),
+            device_id: device_id.into(),
+            session_uuid,
+            target_host_port: target_host_port.into(),
+            shared_secret,
+            supports_ptp,
+            timing_preference,
+            local_timing_port: 0,
+            remote_timing_port: 0,
+            phase1_fallback_attempted: false,
+            initial_options_obs: None,
+            local_ipv4,
+            rtsp_session_id: initial_audio_id,
+            audio_conn_id: initial_audio_id,
+            video_conn_id,
+            clock,
+            event_port: 0,
+            skip_record: false,
+            negotiated_protocol_ptp: supports_ptp,
+            ptp_clock_list_empty: false,
+            preferred_audio_format: RealtimeAudioFormat::Alac44kHz16BitStereo,
+            audio_params: None,
+            video_params: None,
+            state: RtspSignalingState::Init,
+            out_queue: VecDeque::new(),
+            updated_clock_id: None,
+            signaling_ready_notified: false,
+            feedback_count: 0,
+            next_options_probe_ns: None,
+            in_session_options_enabled: true,
+            options_probe_count: 0,
+            ntp_timing_responses_sent: 0,
+            keep_alive_send_stats_as_body: false,
+            feedback_video_frames: 0,
+            feedback_audio_packets: 0,
+            last_now_ns: None,
+            step_deadline_ns: None,
+            pending_req_tx: VecDeque::with_capacity(8),
+        })
+    }
+
+    /// Configures the Phase 1 Control `SETUP` timing protocol preference (`"NTP"` primary with
+    /// dedicated `ChannelId::TimingUdp` `"timingPort"` bind and automatic `"PTP"` fallback).
+    pub fn set_timing_preference(&mut self, pref: TimingProtocolPreference) {
+        self.timing_preference = pref;
+        let initial_ptp = self.initial_use_ptp();
+        self.negotiated_protocol_ptp = initial_ptp;
+        self.clock.set_sender_master(!initial_ptp);
+    }
+
+    /// Returns the configured [`TimingProtocolPreference`].
+    pub fn timing_preference(&self) -> TimingProtocolPreference {
+        self.timing_preference
+    }
+
+    /// Returns the bound local `"timingPort"` on `ChannelId::TimingUdp` (`0` in `"PTP"` mode).
+    pub fn local_timing_port(&self) -> u16 {
+        self.local_timing_port
+    }
+
+    /// Returns the receiver's advertised UDP `"timingPort"` from Phase 1 Control `SETUP` `200 OK`
+    /// (`0` if omitted or in `"PTP"` mode).
+    pub fn remote_timing_port(&self) -> u16 {
+        self.remote_timing_port
+    }
+
+    /// Returns the number of in-session `OPTIONS *` clock-discipline probes sent during `Streaming`.
+    pub fn options_probe_count(&self) -> u64 {
+        self.options_probe_count
+    }
+
+    /// Returns whether defense-in-depth in-session `OPTIONS *` timing probes remain enabled.
+    pub fn in_session_options_enabled(&self) -> bool {
+        self.in_session_options_enabled
+    }
+
+    /// Returns the number of `32`-byte `0xD3` NTP timing responses emitted on `ChannelId::TimingUdp`.
+    pub fn ntp_timing_responses_sent(&self) -> u64 {
+        self.ntp_timing_responses_sent
+    }
+
+    #[inline]
+    fn initial_use_ptp(&self) -> bool {
+        match self.timing_preference {
+            TimingProtocolPreference::NtpWithPtpFallback | TimingProtocolPreference::NtpOnly => {
+                false
+            }
+            TimingProtocolPreference::PtpWithNtpFallback => self.supports_ptp,
+            TimingProtocolPreference::PtpOnly => true,
+        }
+    }
+
+    /// Configures whether periodic `POST /feedback` heartbeats attach a binary-plist stats body
+    /// (required when the receiver advertises `keepAliveSendStatsAsBody = true`, e.g., `tvOS 27.2`).
+    pub fn set_keep_alive_send_stats_as_body(&mut self, enabled: bool) {
+        self.keep_alive_send_stats_as_body = enabled;
+    }
+
+    /// Configures the preferred lossless `streamType = 96` audio format (`48 kHz` ALAC `0x100000`,
+    /// `48 kHz` LPCM `0x8000`, or `44.1 kHz` ALAC `0x40000`). If the receiver returns non-`200` on
+    /// Phase 2 `SETUP` at `48 kHz`, `RtspSignalingMachine` automatically falls back to `44.1 kHz` ALAC.
+    pub fn set_preferred_audio_format(&mut self, format: RealtimeAudioFormat) {
+        self.preferred_audio_format = format;
+    }
+
+    /// Returns the negotiated (or pre-negotiation preferred) `streamType = 96` audio format.
+    pub fn negotiated_audio_codec(&self) -> RealtimeAudioFormat {
+        self.audio_params
+            .as_ref()
+            .map_or(self.preferred_audio_format, |a| a.audio_format)
+    }
+
+    /// Returns the negotiated (or pre-negotiation preferred) `streamType = 96` sample rate.
+    pub fn negotiated_audio_sample_rate(&self) -> u32 {
+        self.negotiated_audio_codec().sample_rate()
+    }
+
+    /// Updates stream counters included in binary-plist `POST /feedback` bodies.
+    pub fn update_feedback_stats(&mut self, video_frames: u64, audio_packets: u64) {
+        self.feedback_video_frames = video_frames;
+        self.feedback_audio_packets = audio_packets;
+    }
+
+    pub fn state(&self) -> &RtspSignalingState {
+        &self.state
+    }
+
+    pub fn is_streaming(&self) -> bool {
+        matches!(self.state, RtspSignalingState::Streaming { .. })
+    }
+
+    pub fn is_closed(&self) -> bool {
+        matches!(self.state, RtspSignalingState::Closed)
+    }
+
+    pub fn clock(&self) -> Arc<TimingClock> {
+        Arc::clone(&self.clock)
+    }
+
+    pub fn event_port(&self) -> u16 {
+        self.event_port
+    }
+
+    pub fn skip_record(&self) -> bool {
+        self.skip_record
+    }
+
+    pub fn audio_params(&self) -> Option<&SansIoAudioParams> {
+        self.audio_params.as_ref()
+    }
+
+    pub fn video_params(&self) -> Option<&VideoSessionParams> {
+        self.video_params.as_ref()
+    }
+
+    pub fn feedback_count(&self) -> u64 {
+        self.feedback_count
+    }
+
+    /// Returns `(negotiated_protocol_ptp, clock_id, ptp_clock_list_empty)` from Phase 1 Control `SETUP`.
+    pub fn ptp_negotiation_info(&self) -> (bool, u64, bool) {
+        (
+            self.negotiated_protocol_ptp,
+            self.clock.timeline_id(),
+            self.ptp_clock_list_empty,
+        )
+    }
+
+    /// Takes any new `ClockID` received asynchronously on `EventTcp` via `updateTimingPeerInfo`.
+    pub fn take_updated_clock_id(&mut self) -> Option<u64> {
+        self.updated_clock_id.take()
+    }
+
+    /// Takes a one-shot notification when Phase 1-3 + `RECORD` + `SET_PARAMETER` first reach `Streaming`,
+    /// or when a cipher-reprobe Phase 3 Video `SETUP` completes.
+    pub fn take_video_setup_ready(&mut self) -> bool {
+        if self.signaling_ready_notified {
+            self.signaling_ready_notified = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates the local IPv4 address advertised in Phase 1 `timingPeerInfo.Addresses`.
+    pub fn set_local_ipv4(&mut self, local_ipv4: Option<[u8; 4]>) {
+        self.local_ipv4 = local_ipv4;
+    }
+
+    #[inline]
+    fn record_now_ns(&mut self, now_ns: TimestampNs) {
+        self.last_now_ns = Some(self.last_now_ns.map_or(now_ns, |prev| prev.max(now_ns)));
+    }
+
+    #[inline]
+    fn is_awaiting_handshake_response(&self) -> bool {
+        matches!(
+            self.state,
+            RtspSignalingState::OptionsSent
+                | RtspSignalingState::SetupControlSent { .. }
+                | RtspSignalingState::SetupAudioSent { .. }
+                | RtspSignalingState::SetupVideoSent { .. }
+                | RtspSignalingState::RecordSent
+                | RtspSignalingState::SetParamVol1Sent
+                | RtspSignalingState::SetParamVol2Sent
+        )
+    }
+
+    #[inline]
+    fn arm_handshake_deadline(&mut self) {
+        self.step_deadline_ns = self
+            .last_now_ns
+            .map(|t| t.saturating_add(RTSP_HANDSHAKE_STEP_TIMEOUT_NS));
+    }
+
+    #[inline]
+    fn arm_handshake_deadline_at(&mut self, now_ns: TimestampNs) {
+        self.record_now_ns(now_ns);
+        self.arm_handshake_deadline();
+    }
+
+    #[inline]
+    fn clear_handshake_deadline(&mut self) {
+        self.step_deadline_ns = None;
+    }
+
+    /// Advances the recorded monotonic timestamp before calling direct signaling methods
+    /// (such as [`Self::request_video_reprobe`] or [`Self::start_teardown`]).
+    pub fn advance_now_ns(&mut self, now_ns: TimestampNs) {
+        self.record_now_ns(now_ns);
+        if self.is_awaiting_handshake_response() && self.step_deadline_ns.is_none() {
+            self.arm_handshake_deadline();
+        }
+    }
+
+    /// Feeds trailing HAP-encrypted bytes left over after Pair-Verify V4 or Pair-Setup M4.
+    pub fn feed_initial_control_ciphertext(
+        &mut self,
+        now_ns: TimestampNs,
+        bytes: &[u8],
+        rng: &mut dyn RngSource,
+    ) -> Result<(), CoreError> {
+        self.record_now_ns(now_ns);
+        if !bytes.is_empty() {
+            self.on_control_tcp_bytes(now_ns, bytes, rng)?;
+        }
+        Ok(())
+    }
+
+    /// Records `now_ns` and starts the RTSP signaling state sequence by emitting encrypted
+    /// `OPTIONS * RTSP/1.0` (`CSeq: 1`) with an accurate request transmit timestamp.
+    pub fn start_at(&mut self, now_ns: TimestampNs) -> Result<(), CoreError> {
+        self.record_now_ns(now_ns);
+        self.start()
+    }
+
+    /// Starts the RTSP signaling state sequence by emitting encrypted `OPTIONS * RTSP/1.0`.
+    pub fn start(&mut self) -> Result<(), CoreError> {
+        if self.state != RtspSignalingState::Init {
+            return Ok(());
+        }
+        self.send_rtsp_request("OPTIONS", "*", &[], &[])?;
+        self.state = RtspSignalingState::OptionsSent;
+        self.arm_handshake_deadline();
+        Ok(())
+    }
+
+    /// Requests a fresh Phase 3 Video `SETUP` (`type = 110`) with a new `videoConnID` after a
+    /// rejected video cipher probe closes `VideoTcp`.
+    pub fn request_video_reprobe(&mut self, rng: &mut dyn RngSource) -> Result<(), CoreError> {
+        self.video_conn_id = random_positive_u64_with_rng(rng)?;
+        self.send_video_setup(rng)?;
+        self.state = RtspSignalingState::SetupVideoSent {
+            is_cipher_reprobe: true,
+        };
+        self.arm_handshake_deadline();
+        Ok(())
+    }
+
+    /// Initiates graceful Dual `TEARDOWN` (stream-level `type = 96/110` followed by session-level `{}`).
+    pub fn start_teardown(&mut self) -> Result<(), CoreError> {
+        if matches!(
+            self.state,
+            RtspSignalingState::TeardownStreamsSent
+                | RtspSignalingState::TeardownSessionSent
+                | RtspSignalingState::Closed
+        ) {
+            return Ok(());
+        }
+        self.next_options_probe_ns = None;
+        self.clear_handshake_deadline();
+        let uri = format!("rtsp://{}/{}", self.target_host_port, self.rtsp_session_id);
+        let td1_body = encode_stream_teardown_plist(self.audio_conn_id, self.video_conn_id);
+        self.send_rtsp_request(
+            "TEARDOWN",
+            &uri,
+            &[("Content-Type", "application/x-apple-binary-plist")],
+            &td1_body,
+        )?;
+        self.state = RtspSignalingState::TeardownStreamsSent;
+        Ok(())
+    }
+
+    fn send_rtsp_request(
+        &mut self,
+        method: &str,
+        uri: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<(), CoreError> {
+        self.send_rtsp_request_with_kind(
+            method,
+            uri,
+            extra_headers,
+            body,
+            PendingRtspKind::Standard,
+        )
+    }
+
+    fn send_rtsp_request_with_kind(
+        &mut self,
+        method: &str,
+        uri: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+        kind: PendingRtspKind,
+    ) -> Result<(), CoreError> {
+        self.cseq = self.cseq.wrapping_add(1);
+        if self.pending_req_tx.len() >= 16 {
+            self.pending_req_tx.pop_front();
+        }
+        self.pending_req_tx
+            .push_back((self.cseq, self.last_now_ns, kind));
+        let mut raw = format!(
+            "{method} {uri} RTSP/1.0\r\n\
+             CSeq: {}\r\n\
+             User-Agent: AirPlay/320.20\r\n\
+             Client-Instance: {}\r\n\
+             DACP-ID: {}\r\n\
+             Active-Remote: {}\r\n",
+            self.cseq, self.dacp_id, self.dacp_id, self.active_remote
+        );
+
+        let mut has_content_len = false;
+        for (k, v) in extra_headers {
+            if k.eq_ignore_ascii_case("content-length") {
+                has_content_len = true;
+            }
+            raw.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !has_content_len && !body.is_empty() {
+            raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        raw.push_str("\r\n");
+
+        let mut plain = Vec::with_capacity(raw.len() + body.len());
+        plain.extend_from_slice(raw.as_bytes());
+        plain.extend_from_slice(body);
+
+        let encrypted = self.hap_control.encrypt_bytes(&plain)?;
+        self.out_queue.push_back(ProtocolOutput::SendTcp {
+            channel: ChannelId::ControlTcp,
+            bytes: encrypted,
+        });
+        Ok(())
+    }
+
+    fn send_control_setup(&mut self, use_ptp: bool) -> Result<(), CoreError> {
+        let timing_port = if use_ptp { 0 } else { self.local_timing_port };
+        let body = encode_control_setup_plist(
+            &self.device_id,
+            &self.session_uuid,
+            self.local_ipv4,
+            use_ptp,
+            timing_port,
+        );
+        let uri = format!("rtsp://{}/{}", self.target_host_port, self.rtsp_session_id);
+        self.send_rtsp_request(
+            "SETUP",
+            &uri,
+            &[("Content-Type", "application/x-apple-binary-plist")],
+            &body,
+        )
+    }
+
+    fn send_audio_setup(
+        &mut self,
+        audio_key: &[u8; 32],
+        local_ctrl_port: u16,
+        audio_format: RealtimeAudioFormat,
+        use_feature_59: bool,
+    ) -> Result<(), CoreError> {
+        let body = encode_audio_setup_plist(
+            self.audio_conn_id,
+            audio_key,
+            local_ctrl_port,
+            audio_format,
+            use_feature_59,
+        );
+        let uri = format!("rtsp://{}/{}", self.target_host_port, self.rtsp_session_id);
+        self.send_rtsp_request(
+            "SETUP",
+            &uri,
+            &[("Content-Type", "application/x-apple-binary-plist")],
+            &body,
+        )
+    }
+
+    fn send_video_setup(&mut self, rng: &mut dyn RngSource) -> Result<(), CoreError> {
+        let mut session_key = [0u8; 32];
+        if self.shared_secret.len() >= 32 {
+            session_key.copy_from_slice(&self.shared_secret[..32]);
+        } else {
+            rng.fill_bytes(&mut session_key)?;
+        }
+        let mut session_iv = [0u8; 16];
+        rng.fill_bytes(&mut session_iv)?;
+
+        let body = encode_video_setup_plist(self.video_conn_id, &session_key, &session_iv);
+        let uri = format!("rtsp://{}/{}", self.target_host_port, self.video_conn_id);
+        self.send_rtsp_request(
+            "SETUP",
+            &uri,
+            &[("Content-Type", "application/x-apple-binary-plist")],
+            &body,
+        )?;
+        self.video_params = Some(VideoSessionParams {
+            data_port: 0,
+            stream_conn_id: self.video_conn_id,
+            session_key,
+            session_iv,
+        });
+        Ok(())
+    }
+
+    fn send_volume_set_parameter(&mut self) -> Result<(), CoreError> {
+        let uri = format!("rtsp://{}/{}", self.target_host_port, self.rtsp_session_id);
+        self.send_rtsp_request(
+            "SET_PARAMETER",
+            &uri,
+            &[("Content-Type", "text/parameters")],
+            b"volume: 0.000000\r\n",
+        )
+    }
+
+    fn on_control_tcp_bytes(
+        &mut self,
+        now_ns: TimestampNs,
+        data: &[u8],
+        rng: &mut dyn RngSource,
+    ) -> Result<(), CoreError> {
+        self.record_now_ns(now_ns);
+        self.hap_control.feed_ciphertext(data);
+        while let Some(plaintext) = self.hap_control.poll_plaintext()? {
+            self.http_control.feed(&plaintext);
+            while let Some(msg) = self.http_control.next_message()? {
+                let status_code = msg.status_code.ok_or_else(|| {
+                    CoreError::ProtocolParse(
+                        "RTSP control response missing status code".to_string(),
+                    )
+                })?;
+                self.handle_control_response(
+                    now_ns,
+                    RtspResponse {
+                        status_code,
+                        headers: msg.headers,
+                        body: msg.body,
+                    },
+                    rng,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_control_response(
+        &mut self,
+        now_ns: TimestampNs,
+        resp: RtspResponse,
+        rng: &mut dyn RngSource,
+    ) -> Result<(), CoreError> {
+        let (req_tx_ns, req_kind) = resp
+            .headers
+            .get("cseq")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .and_then(|resp_cseq| {
+                let pos = self
+                    .pending_req_tx
+                    .iter()
+                    .position(|&(seq, _, _)| seq == resp_cseq)?;
+                let (_, tx_ns, kind) = self.pending_req_tx.remove(pos)?;
+                while self.pending_req_tx.front().is_some_and(|&(seq, _, _)| {
+                    resp_cseq.wrapping_sub(seq) < (1u32 << 31) && seq != resp_cseq
+                }) {
+                    self.pending_req_tx.pop_front();
+                }
+                Some((tx_ns, kind))
+            })
+            .unwrap_or((None, PendingRtspKind::Standard));
+
+        // Drain pipelined in-session `OPTIONS *` or `POST /feedback` replies that were already
+        // in flight when `request_video_reprobe` or `start_teardown` transitioned `self.state`
+        // out of `Streaming`, preventing them from being misinterpreted as `SETUP` / `TEARDOWN` replies.
+        if !matches!(self.state, RtspSignalingState::Streaming { .. }) {
+            match req_kind {
+                PendingRtspKind::InSessionOptionsProbe => {
+                    if resp.status_code != 200 {
+                        self.in_session_options_enabled = false;
+                        self.next_options_probe_ns = None;
+                    } else if self.negotiated_protocol_ptp {
+                        self.clock
+                            .observe_rtsp_headers_at(&resp.headers, req_tx_ns, now_ns);
+                    }
+                    return Ok(());
+                }
+                PendingRtspKind::Feedback => {
+                    let tearing_down = matches!(
+                        self.state,
+                        RtspSignalingState::TeardownStreamsSent
+                            | RtspSignalingState::TeardownSessionSent
+                            | RtspSignalingState::Closed
+                    );
+                    if resp.status_code != 200 {
+                        if !tearing_down {
+                            return Err(CoreError::RtspStatus {
+                                status: resp.status_code,
+                                message: "POST /feedback returned non-200".to_string(),
+                            });
+                        }
+                        return Ok(());
+                    }
+                    if self.negotiated_protocol_ptp {
+                        self.clock
+                            .observe_rtsp_headers_at(&resp.headers, req_tx_ns, now_ns);
+                    }
+                    return Ok(());
+                }
+                PendingRtspKind::Standard => {}
+            }
+        }
+
+        match self.state.clone() {
+            RtspSignalingState::OptionsSent => {
+                if resp.status_code != 200 {
+                    self.clear_handshake_deadline();
+                    return Err(CoreError::RtspStatus {
+                        status: resp.status_code,
+                        message: "OPTIONS * failed".to_string(),
+                    });
+                }
+                let use_ptp = self.initial_use_ptp();
+                self.negotiated_protocol_ptp = use_ptp;
+                self.clock.set_sender_master(!use_ptp);
+                if use_ptp {
+                    self.clock
+                        .observe_rtsp_headers_at(&resp.headers, req_tx_ns, now_ns);
+                    self.send_control_setup(true)?;
+                    self.state = RtspSignalingState::SetupControlSent { protocol_ptp: true };
+                    self.arm_handshake_deadline_at(now_ns);
+                } else {
+                    self.initial_options_obs = Some((resp.headers, req_tx_ns, now_ns));
+                    if self.local_timing_port == 0 {
+                        self.out_queue.push_back(ProtocolOutput::BindUdp {
+                            channel: ChannelId::TimingUdp,
+                        });
+                        self.state =
+                            RtspSignalingState::WaitingTimingUdpBind { is_fallback: false };
+                        self.clear_handshake_deadline();
+                    } else {
+                        self.send_control_setup(false)?;
+                        self.state = RtspSignalingState::SetupControlSent {
+                            protocol_ptp: false,
+                        };
+                        self.arm_handshake_deadline_at(now_ns);
+                    }
+                }
+            }
+            RtspSignalingState::SetupControlSent { protocol_ptp } => {
+                if resp.status_code != 200 {
+                    if !self.phase1_fallback_attempted {
+                        if !protocol_ptp
+                            && self.timing_preference
+                                == TimingProtocolPreference::NtpWithPtpFallback
+                        {
+                            // Receiver rejected Phase 1 `"NTP"` -> close `TimingUdp`, switch clock
+                            // to `"PTP"` disciplined mode, and retry Phase 1 with `"PTP"` on the
+                            // exact same RTSP session URI.
+                            self.phase1_fallback_attempted = true;
+                            if self.local_timing_port > 0 {
+                                self.out_queue.push_back(ProtocolOutput::CloseChannel {
+                                    channel: ChannelId::TimingUdp,
+                                });
+                                self.local_timing_port = 0;
+                            }
+                            self.negotiated_protocol_ptp = true;
+                            self.clock.set_sender_master(false);
+                            if let Some((opt_hdrs, opt_tx_ns, opt_rx_ns)) =
+                                self.initial_options_obs.take()
+                            {
+                                self.clock
+                                    .observe_rtsp_headers_at(&opt_hdrs, opt_tx_ns, opt_rx_ns);
+                            }
+                            self.clock
+                                .observe_rtsp_headers_at(&resp.headers, req_tx_ns, now_ns);
+                            self.send_control_setup(true)?;
+                            self.state =
+                                RtspSignalingState::SetupControlSent { protocol_ptp: true };
+                            self.arm_handshake_deadline_at(now_ns);
+                            return Ok(());
+                        }
+                        if protocol_ptp
+                            && self.timing_preference
+                                == TimingProtocolPreference::PtpWithNtpFallback
+                        {
+                            // Receiver rejected Phase 1 `"PTP"` -> switch clock to sender-master
+                            // `"NTP"` mode, pre-bind `TimingUdp` `"timingPort"`, and retry Phase 1 `"NTP"`.
+                            self.phase1_fallback_attempted = true;
+                            self.negotiated_protocol_ptp = false;
+                            self.clock.set_sender_master(true);
+                            if self.local_timing_port == 0 {
+                                self.out_queue.push_back(ProtocolOutput::BindUdp {
+                                    channel: ChannelId::TimingUdp,
+                                });
+                                self.state =
+                                    RtspSignalingState::WaitingTimingUdpBind { is_fallback: true };
+                                self.clear_handshake_deadline();
+                            } else {
+                                self.send_control_setup(false)?;
+                                self.state = RtspSignalingState::SetupControlSent {
+                                    protocol_ptp: false,
+                                };
+                                self.arm_handshake_deadline_at(now_ns);
+                            }
+                            return Ok(());
+                        }
+                    }
+                    if self.local_timing_port > 0 {
+                        self.out_queue.push_back(ProtocolOutput::CloseChannel {
+                            channel: ChannelId::TimingUdp,
+                        });
+                        self.local_timing_port = 0;
+                    }
+                    self.clear_handshake_deadline();
+                    return Err(CoreError::RtspStatus {
+                        status: resp.status_code,
+                        message: "Phase 1 Control SETUP failed".to_string(),
+                    });
+                }
+
+                self.negotiated_protocol_ptp = protocol_ptp;
+                self.remote_timing_port = 0;
+                self.clock.set_sender_master(!protocol_ptp);
+                if protocol_ptp {
+                    self.clock
+                        .observe_rtsp_headers_at(&resp.headers, req_tx_ns, now_ns);
+                }
+
+                let mut clock_id = 0u64;
+                let mut peer_list_non_empty = false;
+                if !resp.body.is_empty() {
+                    let parsed = parse_bplist(&resp.body)?;
+                    if let Some(dict) = parsed.as_dict() {
+                        if let Some(ep) = dict.get("eventPort").and_then(BplistValue::as_u64) {
+                            self.event_port = ep as u16;
+                        }
+                        if let Some(tp) = dict
+                            .get("timingPort")
+                            .and_then(BplistValue::as_u64)
+                            .and_then(|v| u16::try_from(v).ok())
+                        {
+                            self.remote_timing_port = tp;
+                        }
+                        if let Some(sr) = dict.get("skipRecord").and_then(BplistValue::as_bool) {
+                            self.skip_record = sr;
+                        }
+                        if protocol_ptp {
+                            if let Some(tpi) =
+                                dict.get("timingPeerInfo").and_then(BplistValue::as_dict)
+                            {
+                                if let Some(cid) = tpi.get("ClockID").and_then(BplistValue::as_u64)
+                                {
+                                    clock_id = cid;
+                                }
+                            }
+                            if let Some(tpl) =
+                                dict.get("timingPeerList").and_then(BplistValue::as_array)
+                            {
+                                peer_list_non_empty = !tpl.is_empty();
+                                if clock_id == 0 {
+                                    for entry in tpl {
+                                        if let Some(cid) = entry
+                                            .as_dict()
+                                            .and_then(|d| d.get("ClockID"))
+                                            .and_then(BplistValue::as_u64)
+                                        {
+                                            if cid != 0 {
+                                                clock_id = cid;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if protocol_ptp && clock_id != 0 {
+                    self.clock.set_timeline_id(clock_id);
+                }
+                self.ptp_clock_list_empty = protocol_ptp && clock_id == 0 && !peer_list_non_empty;
+
+                if !self.negotiated_protocol_ptp && self.remote_timing_port > 0 {
+                    let tx_now_ns = self.last_now_ns.unwrap_or(now_ns);
+                    let punch = pack_ntp_timing_request(self.clock.now_ntp_compact_at(tx_now_ns));
+                    self.out_queue.push_back(ProtocolOutput::SendUdp {
+                        channel: ChannelId::TimingUdp,
+                        port: self.remote_timing_port,
+                        bytes: punch.to_vec(),
+                    });
+                }
+
+                if self.event_port > 0 {
+                    self.out_queue.push_back(ProtocolOutput::ConnectTcp {
+                        channel: ChannelId::EventTcp,
+                        port: self.event_port,
+                    });
+                }
+                self.out_queue.push_back(ProtocolOutput::BindUdp {
+                    channel: ChannelId::AudioControlUdp,
+                });
+                self.state = RtspSignalingState::WaitingAudioControlUdpBind;
+                self.clear_handshake_deadline();
+            }
+            RtspSignalingState::SetupAudioSent {
+                audio_format,
+                used_feature_59,
+                local_ctrl_port,
+                audio_key,
+            } => {
+                if resp.status_code != 200 {
+                    if used_feature_59 {
+                        // Step 1: Retry same audio format with legacy top-level controlPort and a
+                        // fresh `streamConnectionID` (preserving RTSP session URI `rtsp_session_id`).
+                        self.audio_conn_id =
+                            next_distinct_positive_u64_with_rng(rng, self.audio_conn_id)?;
+                        self.send_audio_setup(&audio_key, local_ctrl_port, audio_format, false)?;
+                        self.state = RtspSignalingState::SetupAudioSent {
+                            audio_format,
+                            used_feature_59: false,
+                            local_ctrl_port,
+                            audio_key,
+                        };
+                        self.arm_handshake_deadline_at(now_ns);
+                        return Ok(());
+                    }
+                    if audio_format != RealtimeAudioFormat::Alac44kHz16BitStereo {
+                        // Step 2: Receiver rejected 48,000 Hz -> automatically fall back to
+                        // universal 44,100 Hz ALAC (0x40000), starting with Feature 59 and a
+                        // fresh `streamConnectionID` (preserving RTSP session URI `rtsp_session_id`)!
+                        self.audio_conn_id =
+                            next_distinct_positive_u64_with_rng(rng, self.audio_conn_id)?;
+                        let fallback_fmt = RealtimeAudioFormat::Alac44kHz16BitStereo;
+                        self.send_audio_setup(&audio_key, local_ctrl_port, fallback_fmt, true)?;
+                        self.state = RtspSignalingState::SetupAudioSent {
+                            audio_format: fallback_fmt,
+                            used_feature_59: true,
+                            local_ctrl_port,
+                            audio_key,
+                        };
+                        self.arm_handshake_deadline_at(now_ns);
+                        return Ok(());
+                    }
+                    self.clear_handshake_deadline();
+                    return Err(CoreError::RtspStatus {
+                        status: resp.status_code,
+                        message: "Phase 2 Audio SETUP failed".to_string(),
+                    });
+                }
+
+                if self.negotiated_protocol_ptp {
+                    self.clock
+                        .observe_rtsp_headers_at(&resp.headers, req_tx_ns, now_ns);
+                }
+                let parsed = parse_bplist(&resp.body)?;
+                let (data_port, control_port) = extract_audio_ports_from_bplist(&parsed)?;
+                self.audio_params = Some(SansIoAudioParams {
+                    data_port,
+                    control_port,
+                    local_control_port: local_ctrl_port,
+                    audio_key,
+                    audio_format,
+                });
+
+                self.send_video_setup(rng)?;
+                self.state = RtspSignalingState::SetupVideoSent {
+                    is_cipher_reprobe: false,
+                };
+                self.arm_handshake_deadline_at(now_ns);
+            }
+            RtspSignalingState::SetupVideoSent { is_cipher_reprobe } => {
+                if resp.status_code != 200 {
+                    self.clear_handshake_deadline();
+                    return Err(CoreError::RtspStatus {
+                        status: resp.status_code,
+                        message: "Phase 3 Video SETUP failed".to_string(),
+                    });
+                }
+
+                if self.negotiated_protocol_ptp {
+                    self.clock
+                        .observe_rtsp_headers_at(&resp.headers, req_tx_ns, now_ns);
+                }
+                let parsed = parse_bplist(&resp.body)?;
+                let data_port = extract_video_data_port(&parsed)?;
+                if let Some(vp) = self.video_params.as_mut() {
+                    vp.data_port = data_port;
+                }
+
+                if is_cipher_reprobe {
+                    self.signaling_ready_notified = true;
+                    self.next_options_probe_ns = None;
+                    self.clear_handshake_deadline();
+                    self.state = RtspSignalingState::Streaming {
+                        next_feedback_ns: now_ns + FEEDBACK_INTERVAL_NS,
+                    };
+                } else if !self.skip_record {
+                    let uri = format!("rtsp://{}/{}", self.target_host_port, self.rtsp_session_id);
+                    let rtp_info = format!("seq=1;rtptime={}", self.negotiated_audio_sample_rate());
+                    self.send_rtsp_request(
+                        "RECORD",
+                        &uri,
+                        &[("Range", "npt=0-"), ("RTP-Info", rtp_info.as_str())],
+                        &[],
+                    )?;
+                    self.state = RtspSignalingState::RecordSent;
+                    self.arm_handshake_deadline_at(now_ns);
+                } else {
+                    self.send_volume_set_parameter()?;
+                    self.state = RtspSignalingState::SetParamVol1Sent;
+                    self.arm_handshake_deadline_at(now_ns);
+                }
+            }
+            RtspSignalingState::RecordSent => {
+                if resp.status_code != 200 {
+                    self.clear_handshake_deadline();
+                    return Err(CoreError::RtspStatus {
+                        status: resp.status_code,
+                        message: "RECORD failed".to_string(),
+                    });
+                }
+                if self.negotiated_protocol_ptp {
+                    self.clock
+                        .observe_rtsp_headers_at(&resp.headers, req_tx_ns, now_ns);
+                }
+                self.send_volume_set_parameter()?;
+                self.state = RtspSignalingState::SetParamVol1Sent;
+                self.arm_handshake_deadline_at(now_ns);
+            }
+            RtspSignalingState::SetParamVol1Sent => {
+                if resp.status_code == 200 && self.negotiated_protocol_ptp {
+                    self.clock
+                        .observe_rtsp_headers_at(&resp.headers, req_tx_ns, now_ns);
+                }
+                self.send_volume_set_parameter()?;
+                self.state = RtspSignalingState::SetParamVol2Sent;
+                self.arm_handshake_deadline_at(now_ns);
+            }
+            RtspSignalingState::SetParamVol2Sent => {
+                if resp.status_code == 200 && self.negotiated_protocol_ptp {
+                    self.clock
+                        .observe_rtsp_headers_at(&resp.headers, req_tx_ns, now_ns);
+                }
+                self.signaling_ready_notified = true;
+                self.next_options_probe_ns = None;
+                self.clear_handshake_deadline();
+                self.state = RtspSignalingState::Streaming {
+                    next_feedback_ns: now_ns + FEEDBACK_INTERVAL_NS,
+                };
+            }
+            RtspSignalingState::Streaming { .. } => {
+                if req_kind == PendingRtspKind::InSessionOptionsProbe {
+                    if resp.status_code != 200 {
+                        // Receiver rejected in-session `OPTIONS *` -> disable further `OPTIONS *`
+                        // probes gracefully without terminating the active cast stream.
+                        self.in_session_options_enabled = false;
+                        self.next_options_probe_ns = None;
+                        return Ok(());
+                    }
+                    if self.negotiated_protocol_ptp {
+                        self.clock
+                            .observe_rtsp_headers_at(&resp.headers, req_tx_ns, now_ns);
+                    }
+                    return Ok(());
+                }
+
+                if resp.status_code != 200 {
+                    return Err(CoreError::RtspStatus {
+                        status: resp.status_code,
+                        message: "POST /feedback returned non-200".to_string(),
+                    });
+                }
+                if self.negotiated_protocol_ptp {
+                    let had_ts =
+                        self.clock
+                            .observe_rtsp_headers_at(&resp.headers, req_tx_ns, now_ns);
+                    if !had_ts && self.in_session_options_enabled {
+                        if self.next_options_probe_ns.is_none() {
+                            self.next_options_probe_ns =
+                                Some(now_ns.saturating_add(FEEDBACK_INTERVAL_NS / 2));
+                        }
+                    } else if had_ts {
+                        self.next_options_probe_ns = None;
+                    }
+                }
+            }
+            RtspSignalingState::TeardownStreamsSent => {
+                let uri = format!("rtsp://{}/{}", self.target_host_port, self.rtsp_session_id);
+                let empty_body = encode_bplist(&BplistValue::Dict(BTreeMap::new()));
+                self.send_rtsp_request(
+                    "TEARDOWN",
+                    &uri,
+                    &[("Content-Type", "application/x-apple-binary-plist")],
+                    &empty_body,
+                )?;
+                self.state = RtspSignalingState::TeardownSessionSent;
+            }
+            RtspSignalingState::TeardownSessionSent => {
+                if self.local_timing_port > 0 {
+                    self.out_queue.push_back(ProtocolOutput::CloseChannel {
+                        channel: ChannelId::TimingUdp,
+                    });
+                    self.local_timing_port = 0;
+                }
+                if self.event_port > 0 {
+                    self.out_queue.push_back(ProtocolOutput::CloseChannel {
+                        channel: ChannelId::EventTcp,
+                    });
+                }
+                self.out_queue.push_back(ProtocolOutput::CloseChannel {
+                    channel: ChannelId::ControlTcp,
+                });
+                self.out_queue
+                    .push_back(ProtocolOutput::Event(SessionEvent::Torndown));
+                self.state = RtspSignalingState::Closed;
+            }
+            RtspSignalingState::Init
+            | RtspSignalingState::WaitingTimingUdpBind { .. }
+            | RtspSignalingState::WaitingAudioControlUdpBind
+            | RtspSignalingState::Closed => {}
+        }
+        Ok(())
+    }
+
+    fn on_event_tcp_bytes(&mut self, data: &[u8]) -> Result<(), CoreError> {
+        if let Some(hap_ev) = self.hap_event.as_mut() {
+            hap_ev.feed_ciphertext(data);
+            while let Some(plaintext) = hap_ev.poll_plaintext()? {
+                self.http_event.feed(&plaintext);
+            }
+        } else {
+            self.http_event.feed(data);
+        }
+
+        while let Some(msg) = self.http_event.next_message()? {
+            let cseq = msg
+                .header("cseq")
+                .map(str::to_string)
+                .unwrap_or_else(|| "1".to_string());
+
+            if !msg.body.is_empty()
+                && self.negotiated_protocol_ptp
+                && !self.clock.is_sender_master()
+            {
+                if let Ok(plist) = parse_bplist(&msg.body) {
+                    if let Some(root) = plist.as_dict() {
+                        if root.get("type").and_then(BplistValue::as_str)
+                            == Some("updateTimingPeerInfo")
+                        {
+                            let cid = root
+                                .get("value")
+                                .and_then(BplistValue::as_dict)
+                                .and_then(|v| v.get("ClockID"))
+                                .and_then(BplistValue::as_u64)
+                                .or_else(|| root.get("ClockID").and_then(BplistValue::as_u64));
+                            if let Some(clock_id) = cid {
+                                if clock_id != 0 {
+                                    self.clock.set_timeline_id(clock_id);
+                                    self.updated_clock_id = Some(clock_id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let reply = format!(
+                "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nServer: AirTunes/320.20\r\nContent-Length: 0\r\n\r\n"
+            );
+            let out_bytes = if let Some(hap_ev) = self.hap_event.as_mut() {
+                hap_ev.encrypt_bytes(reply.as_bytes())?
+            } else {
+                reply.into_bytes()
+            };
+            self.out_queue.push_back(ProtocolOutput::SendTcp {
+                channel: ChannelId::EventTcp,
+                bytes: out_bytes,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl SansIoProtocol for RtspSignalingMachine {
+    fn handle_input(
+        &mut self,
+        now_ns: TimestampNs,
+        input: ProtocolInput<'_>,
+        rng: &mut dyn RngSource,
+    ) -> Result<(), CoreError> {
+        self.record_now_ns(now_ns);
+        if self.is_awaiting_handshake_response() && self.step_deadline_ns.is_none() {
+            self.arm_handshake_deadline();
+        }
+        match input {
+            ProtocolInput::TcpConnected {
+                channel: ChannelId::ControlTcp,
+                local_ip,
+            } => {
+                if local_ip.is_some() {
+                    self.local_ipv4 = local_ip;
+                }
+                if self.state == RtspSignalingState::Init {
+                    self.start()?;
+                }
+            }
+            ProtocolInput::TcpBytes {
+                channel: ChannelId::ControlTcp,
+                data,
+            } => {
+                self.on_control_tcp_bytes(now_ns, data, rng)?;
+            }
+            ProtocolInput::TcpBytes {
+                channel: ChannelId::EventTcp,
+                data,
+            } => {
+                self.on_event_tcp_bytes(data)?;
+            }
+            ProtocolInput::UdpBound {
+                channel: ChannelId::TimingUdp,
+                local_port,
+            } => {
+                self.local_timing_port = local_port;
+                if matches!(self.state, RtspSignalingState::WaitingTimingUdpBind { .. }) {
+                    self.negotiated_protocol_ptp = false;
+                    self.clock.set_sender_master(true);
+                    self.send_control_setup(false)?;
+                    self.state = RtspSignalingState::SetupControlSent {
+                        protocol_ptp: false,
+                    };
+                    self.arm_handshake_deadline_at(now_ns);
+                }
+            }
+            ProtocolInput::UdpDatagram {
+                channel: ChannelId::TimingUdp,
+                src_port,
+                data,
+            } => {
+                if data.len() >= 2 && matches!(data[1], NTP_TIMING_RESP_PAYLOAD_TYPE | 0x53) {
+                    // Inbound `0xD3` reply to our outbound `0xD2` conntrack hole-punch:
+                    // safely ignore without bumping `last_ntp` or `ntp_timing_responses_sent`.
+                } else if data.len() >= NTP_TIMING_PACKET_LEN && matches!(data[1], 0xD2 | 0x52) {
+                    let rx_ntp = self.clock.now_ntp_compact_at(now_ns);
+                    let tx_ntp = self
+                        .clock
+                        .now_ntp_compact_at(now_ns)
+                        .max(rx_ntp.saturating_add(1));
+                    if let Some(reply) = pack_ntp_timing_response(data, rx_ntp, tx_ntp) {
+                        if src_port > 0 {
+                            self.ntp_timing_responses_sent =
+                                self.ntp_timing_responses_sent.saturating_add(1);
+                            self.out_queue.push_back(ProtocolOutput::SendUdp {
+                                channel: ChannelId::TimingUdp,
+                                port: src_port,
+                                bytes: reply.to_vec(),
+                            });
+                        }
+                    }
+                }
+            }
+            ProtocolInput::UdpBound {
+                channel: ChannelId::AudioControlUdp,
+                local_port,
+            } => {
+                if self.state == RtspSignalingState::WaitingAudioControlUdpBind {
+                    let mut audio_key = [0u8; 32];
+                    rng.fill_bytes(&mut audio_key)?;
+                    let audio_format = self.preferred_audio_format;
+                    self.send_audio_setup(&audio_key, local_port, audio_format, true)?;
+                    self.state = RtspSignalingState::SetupAudioSent {
+                        audio_format,
+                        used_feature_59: true,
+                        local_ctrl_port: local_port,
+                        audio_key,
+                    };
+                    self.arm_handshake_deadline_at(now_ns);
+                }
+            }
+            ProtocolInput::RequestTeardown => {
+                self.start_teardown()?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn poll_output(&mut self) -> Option<ProtocolOutput> {
+        self.out_queue.pop_front()
+    }
+
+    fn poll_timeout(&self) -> Option<TimestampNs> {
+        match self.state {
+            RtspSignalingState::Streaming { next_feedback_ns } => {
+                match self.next_options_probe_ns {
+                    Some(opt_ns)
+                        if self.negotiated_protocol_ptp && self.in_session_options_enabled =>
+                    {
+                        Some(next_feedback_ns.min(opt_ns))
+                    }
+                    _ => Some(next_feedback_ns),
+                }
+            }
+            RtspSignalingState::OptionsSent
+            | RtspSignalingState::SetupControlSent { .. }
+            | RtspSignalingState::SetupAudioSent { .. }
+            | RtspSignalingState::SetupVideoSent { .. }
+            | RtspSignalingState::RecordSent
+            | RtspSignalingState::SetParamVol1Sent
+            | RtspSignalingState::SetParamVol2Sent => self.step_deadline_ns,
+            _ => None,
+        }
+    }
+
+    fn handle_timeout(
+        &mut self,
+        now_ns: TimestampNs,
+        _rng: &mut dyn RngSource,
+    ) -> Result<(), CoreError> {
+        self.record_now_ns(now_ns);
+        if self.is_awaiting_handshake_response() {
+            match self.step_deadline_ns {
+                Some(deadline_ns) => {
+                    if now_ns >= deadline_ns {
+                        self.clear_handshake_deadline();
+                        return Err(CoreError::Network(
+                            "RTSP handshake timed out waiting for receiver response".to_string(),
+                        ));
+                    }
+                }
+                None => {
+                    self.arm_handshake_deadline_at(now_ns);
+                }
+            }
+            return Ok(());
+        }
+        if let RtspSignalingState::Streaming { next_feedback_ns } = self.state {
+            if now_ns >= next_feedback_ns {
+                if self.keep_alive_send_stats_as_body {
+                    let body = encode_feedback_stats_plist(
+                        self.feedback_video_frames,
+                        self.feedback_audio_packets,
+                    );
+                    self.send_rtsp_request_with_kind(
+                        "POST",
+                        "/feedback",
+                        &[("Content-Type", "application/x-apple-binary-plist")],
+                        &body,
+                        PendingRtspKind::Feedback,
+                    )?;
+                } else {
+                    self.send_rtsp_request_with_kind(
+                        "POST",
+                        "/feedback",
+                        &[],
+                        &[],
+                        PendingRtspKind::Feedback,
+                    )?;
+                }
+                self.feedback_count += 1;
+                let next_grid = if now_ns.saturating_sub(next_feedback_ns) < FEEDBACK_INTERVAL_NS {
+                    next_feedback_ns.saturating_add(FEEDBACK_INTERVAL_NS)
+                } else {
+                    now_ns.saturating_add(FEEDBACK_INTERVAL_NS)
+                };
+                self.state = RtspSignalingState::Streaming {
+                    next_feedback_ns: next_grid,
+                };
+                if let Some(opt_ns) = self.next_options_probe_ns {
+                    if opt_ns <= now_ns.saturating_add(250_000_000) {
+                        self.next_options_probe_ns = Some(now_ns.saturating_add(250_000_000));
+                    }
+                }
+            } else if self.negotiated_protocol_ptp && self.in_session_options_enabled {
+                if let Some(opt_ns) = self.next_options_probe_ns {
+                    if now_ns >= opt_ns {
+                        self.send_rtsp_request_with_kind(
+                            "OPTIONS",
+                            "*",
+                            &[],
+                            &[],
+                            PendingRtspKind::InSessionOptionsProbe,
+                        )?;
+                        self.options_probe_count = self.options_probe_count.saturating_add(1);
+                        // Probe #1 fires at `~3.0 s` (`< 4.0 s` `MIN_SERVO_FREQ_BASELINE_NS`).
+                        // Step probe #2 by `+2.0 s` (`~5.0 s`, staggered `1.0 s` halfway between
+                        // `2.0 s` `/feedback` ticks) so `freq_ppb` begins integrating immediately
+                        // past the `4.0 s` baseline, then maintain steady `4.0 s` spacing.
+                        let step_ns = if self.options_probe_count == 1 {
+                            FEEDBACK_INTERVAL_NS
+                        } else {
+                            OPTIONS_PROBE_INTERVAL_NS
+                        };
+                        let next_opt = if now_ns.saturating_sub(opt_ns) < step_ns {
+                            opt_ns.saturating_add(step_ns)
+                        } else {
+                            now_ns.saturating_add(step_ns)
+                        };
+                        let adjusted_opt = if next_opt.abs_diff(next_feedback_ns) < 250_000_000 {
+                            next_feedback_ns.saturating_add(FEEDBACK_INTERVAL_NS / 2)
+                        } else {
+                            next_opt
+                        };
+                        self.next_options_probe_ns = Some(adjusted_opt);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn encode_feedback_stats_plist(video_frames: u64, audio_packets: u64) -> Vec<u8> {
+    let mut dict = BTreeMap::new();
+    dict.insert(
+        "streams".to_string(),
+        BplistValue::Array(vec![
+            BplistValue::Dict(BTreeMap::from([
+                ("type".to_string(), BplistValue::UInt(110)),
+                ("framesSent".to_string(), BplistValue::UInt(video_frames)),
+            ])),
+            BplistValue::Dict(BTreeMap::from([
+                ("type".to_string(), BplistValue::UInt(96)),
+                ("packetsSent".to_string(), BplistValue::UInt(audio_packets)),
+            ])),
+        ]),
+    );
+    encode_bplist(&BplistValue::Dict(dict))
+}
+
+fn random_positive_u64_with_rng(rng: &mut dyn RngSource) -> Result<u64, CoreError> {
+    let mut b = [0u8; 8];
+    rng.fill_bytes(&mut b)?;
+    let v = u64::from_be_bytes(b) & 0x7FFF_FFFF_FFFF_FFFF;
+    Ok(if v == 0 { 1 } else { v })
+}
+
+fn next_distinct_positive_u64_with_rng(
+    rng: &mut dyn RngSource,
+    prev: u64,
+) -> Result<u64, CoreError> {
+    let mut next = random_positive_u64_with_rng(rng)?;
+    if next == prev {
+        next = (prev.wrapping_add(1)) & 0x7FFF_FFFF_FFFF_FFFF;
+        if next == 0 {
+            next = 1;
+        }
+    }
+    Ok(next)
+}
+
+fn encode_control_setup_plist(
+    device_id: &str,
+    session_uuid: &str,
+    local_ipv4: Option<[u8; 4]>,
+    use_ptp: bool,
+    local_timing_port: u16,
+) -> Vec<u8> {
+    let mut root = BTreeMap::new();
+    root.insert(
+        "deviceID".to_string(),
+        BplistValue::String(device_id.to_string()),
+    );
+    root.insert(
+        "macAddress".to_string(),
+        BplistValue::String(device_id.to_string()),
+    );
+    root.insert(
+        "sessionUUID".to_string(),
+        BplistValue::String(session_uuid.to_string()),
+    );
+    root.insert(
+        "sourceVersion".to_string(),
+        BplistValue::String("320.20".to_string()),
+    );
+    root.insert(
+        "timingProtocol".to_string(),
+        BplistValue::String(if use_ptp { "PTP" } else { "NTP" }.to_string()),
+    );
+    root.insert(
+        "name".to_string(),
+        BplistValue::String("ThrowBeam".to_string()),
+    );
+    root.insert(
+        "model".to_string(),
+        BplistValue::String("Linux".to_string()),
+    );
+    root.insert(
+        "osBuildVersion".to_string(),
+        BplistValue::String("13F69".to_string()),
+    );
+    root.insert(
+        "isScreenMirroringSession".to_string(),
+        BplistValue::Bool(true),
+    );
+    root.insert("updateSessionRequest".to_string(), BplistValue::Bool(false));
+    root.insert(
+        "combinedGetInfoWithControlSetup".to_string(),
+        BplistValue::Bool(true),
+    );
+
+    if use_ptp {
+        let mut addresses = Vec::new();
+        if let Some(octets) = local_ipv4 {
+            let ip = Ipv4Addr::from(octets);
+            if !ip.is_loopback() && !ip.is_unspecified() {
+                addresses.push(BplistValue::String(ip.to_string()));
+            }
+        }
+
+        let mut peer_info = BTreeMap::new();
+        peer_info.insert("Addresses".to_string(), BplistValue::Array(addresses));
+        peer_info.insert("ID".to_string(), BplistValue::String(device_id.to_string()));
+        peer_info.insert(
+            "SupportsClockPortMatchingOverride".to_string(),
+            BplistValue::Bool(true),
+        );
+        root.insert(
+            "timingPeerInfo".to_string(),
+            BplistValue::Dict(peer_info.clone()),
+        );
+        root.insert(
+            "timingPeerList".to_string(),
+            BplistValue::Array(vec![BplistValue::Dict(peer_info)]),
+        );
+    } else if local_timing_port > 0 {
+        root.insert(
+            "timingPort".to_string(),
+            BplistValue::UInt(u64::from(local_timing_port)),
+        );
+    }
+
+    encode_bplist(&BplistValue::Dict(root))
+}
+
+fn encode_video_setup_plist(
+    video_conn_id: u64,
+    session_key: &[u8; 32],
+    session_iv: &[u8; 16],
+) -> Vec<u8> {
+    let mut stream_dict = BTreeMap::new();
+    stream_dict.insert("type".to_string(), BplistValue::UInt(110));
+    stream_dict.insert(
+        "streamConnectionID".to_string(),
+        BplistValue::UInt(video_conn_id),
+    );
+    stream_dict.insert("latencyMs".to_string(), BplistValue::UInt(16));
+    stream_dict.insert("shk".to_string(), BplistValue::Data(session_key.to_vec()));
+    stream_dict.insert("shiv".to_string(), BplistValue::Data(session_iv.to_vec()));
+
+    let ts_names = ["SubSu", "BePxT", "AfPxT", "BefEn", "EmEnc"];
+    let ts_items: Vec<BplistValue> = ts_names
+        .iter()
+        .map(|name| {
+            let mut d = BTreeMap::new();
+            d.insert("name".to_string(), BplistValue::String((*name).to_string()));
+            BplistValue::Dict(d)
+        })
+        .collect();
+    stream_dict.insert("timestampInfo".to_string(), BplistValue::Array(ts_items));
+
+    let mut root = BTreeMap::new();
+    root.insert(
+        "streams".to_string(),
+        BplistValue::Array(vec![BplistValue::Dict(stream_dict)]),
+    );
+    encode_bplist(&BplistValue::Dict(root))
+}
+
+fn encode_stream_teardown_plist(audio_conn_id: u64, video_conn_id: u64) -> Vec<u8> {
+    let mut streams = Vec::new();
+    let mut audio_td = BTreeMap::new();
+    audio_td.insert("streamID".to_string(), BplistValue::UInt(0));
+    audio_td.insert(
+        "streamConnectionID".to_string(),
+        BplistValue::UInt(audio_conn_id),
+    );
+    audio_td.insert("type".to_string(), BplistValue::UInt(96));
+    streams.push(BplistValue::Dict(audio_td));
+
+    let mut video_td = BTreeMap::new();
+    video_td.insert("streamID".to_string(), BplistValue::UInt(0));
+    video_td.insert(
+        "streamConnectionID".to_string(),
+        BplistValue::UInt(video_conn_id),
+    );
+    video_td.insert("type".to_string(), BplistValue::UInt(110));
+    streams.push(BplistValue::Dict(video_td));
+
+    let mut td_root = BTreeMap::new();
+    td_root.insert("streams".to_string(), BplistValue::Array(streams));
+    encode_bplist(&BplistValue::Dict(td_root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn test_audio_setup_omits_asc_and_rotates_stream_conn_id_while_preserving_session_uri() {
+        // 1. Verify `asc` (MPEG-4 AudioSpecificConfig for AAC) is omitted on all lossless formats
+        for fmt in [
+            RealtimeAudioFormat::Alac48kHz16BitStereo,
+            RealtimeAudioFormat::Pcm48kHz16BitStereo,
+            RealtimeAudioFormat::Alac44kHz16BitStereo,
+        ] {
+            for use_f59 in [true, false] {
+                let raw = encode_audio_setup_plist(777, &[0x11; 32], 54000, fmt, use_f59);
+                let parsed = parse_bplist(&raw).expect("valid setup bplist");
+                let sd = parsed
+                    .as_dict()
+                    .and_then(|d| d.get("streams"))
+                    .and_then(BplistValue::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(BplistValue::as_dict)
+                    .expect("stream dict");
+                assert!(
+                    !sd.contains_key("asc"),
+                    "lossless ALAC/LPCM SETUP must never include MPEG-4 AAC `asc`: {fmt:?}"
+                );
+            }
+        }
+
+        // 2. Verify sync `RtspSessionManager` rotates `streamConnectionID` on every non-200 Phase 2
+        //    retry while keeping `rtsp://<host>/<rtsp_session_id>` identical from Phase 1 -> TEARDOWN!
+        struct MockRtspPipe {
+            rx: Cursor<Vec<u8>>,
+            tx: Vec<u8>,
+        }
+        impl Read for MockRtspPipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.rx.read(buf)
+            }
+        }
+        impl Write for MockRtspPipe {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.tx.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let ok_audio_body = encode_bplist(&BplistValue::Dict(BTreeMap::from([(
+            "streams".to_string(),
+            BplistValue::Array(vec![BplistValue::Dict(BTreeMap::from([
+                ("type".to_string(), BplistValue::UInt(96)),
+                ("dataPort".to_string(), BplistValue::UInt(57002)),
+                ("controlPort".to_string(), BplistValue::UInt(53466)),
+            ]))]),
+        )])));
+        let mut canned = Vec::new();
+        // CSeq 1: Phase 1 Control SETUP -> 200 OK
+        canned.extend_from_slice(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n");
+        // CSeq 2: Phase 2 Audio SETUP (48k ALAC, F59) -> 461
+        canned.extend_from_slice(
+            b"RTSP/1.0 461 Unsupported Transport\r\nCSeq: 2\r\nContent-Length: 0\r\n\r\n",
+        );
+        // CSeq 3: Phase 2 Audio SETUP (48k ALAC, legacy) -> 400
+        canned
+            .extend_from_slice(b"RTSP/1.0 400 Bad Request\r\nCSeq: 3\r\nContent-Length: 0\r\n\r\n");
+        // CSeq 4: Phase 2 Audio SETUP (44.1k ALAC, F59) -> 200 OK
+        canned.extend_from_slice(
+            format!(
+                "RTSP/1.0 200 OK\r\nCSeq: 4\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+                ok_audio_body.len()
+            )
+            .as_bytes(),
+        );
+        canned.extend_from_slice(&ok_audio_body);
+        // CSeq 5 & 6: Dual TEARDOWN -> 200 OK
+        canned.extend_from_slice(b"RTSP/1.0 200 OK\r\nCSeq: 5\r\nContent-Length: 0\r\n\r\n");
+        canned.extend_from_slice(b"RTSP/1.0 200 OK\r\nCSeq: 6\r\nContent-Length: 0\r\n\r\n");
+
+        let pipe = MockRtspPipe {
+            rx: Cursor::new(canned),
+            tx: Vec::new(),
+        };
+        let mut mgr = RtspSessionManager::new(
+            pipe,
+            "02:AA:BB:CC:DD:01",
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55)),
+            7000,
+            vec![0x42; 32],
+        )
+        .expect("new RtspSessionManager");
+        mgr.set_preferred_audio_format(RealtimeAudioFormat::Alac48kHz16BitStereo);
+        mgr.setup_control(Some(Ipv4Addr::new(192, 0, 2, 70)))
+            .expect("Phase 1 control");
+        mgr.setup_audio()
+            .expect("Phase 2 audio fallback to 44.1 kHz");
+        assert_eq!(
+            mgr.negotiated_audio_codec(),
+            RealtimeAudioFormat::Alac44kHz16BitStereo
+        );
+        mgr.teardown().expect("dual teardown");
+
+        let mut dec = HttpByteDecoder::new();
+        dec.feed(&mgr.client.get_ref().tx);
+        let mut reqs = Vec::new();
+        while let Some(m) = dec.next_message().expect("decode req") {
+            reqs.push(m);
+        }
+        assert_eq!(reqs.len(), 6);
+        let session_uri = reqs[0].uri.clone().expect("Phase 1 URI");
+        for (idx, r) in reqs.iter().enumerate() {
+            assert_eq!(
+                r.uri.as_deref(),
+                Some(session_uri.as_str()),
+                "request #{idx} must keep original RTSP session URI intact"
+            );
+        }
+
+        let conn_id_of = |body: &[u8]| -> u64 {
+            parse_bplist(body)
+                .expect("bplist")
+                .as_dict()
+                .and_then(|d| d.get("streams"))
+                .and_then(BplistValue::as_array)
+                .and_then(|a| a.first())
+                .and_then(BplistValue::as_dict)
+                .and_then(|s| s.get("streamConnectionID"))
+                .and_then(BplistValue::as_u64)
+                .expect("streamConnectionID")
+        };
+        let id1 = conn_id_of(&reqs[1].body);
+        let id2 = conn_id_of(&reqs[2].body);
+        let id3 = conn_id_of(&reqs[3].body);
+        let td_id = conn_id_of(&reqs[4].body);
+        assert_ne!(id1, id2, "retry #1 must rotate streamConnectionID");
+        assert_ne!(id2, id3, "retry #2 must rotate streamConnectionID");
+        assert_ne!(
+            id1, id3,
+            "all Phase 2 attempt streamConnectionIDs must be distinct"
+        );
+        assert_eq!(
+            td_id, id3,
+            "TEARDOWN #1 must reference the final negotiated streamConnectionID"
+        );
+
+        let phase1_name = parse_bplist(&reqs[0].body)
+            .expect("Phase 1 bplist")
+            .as_dict()
+            .and_then(|d| d.get("name"))
+            .and_then(BplistValue::as_str)
+            .expect("Phase 1 sender name")
+            .to_string();
+        assert_eq!(phase1_name, "ThrowBeam");
+
+        let sans_io_phase1 = encode_control_setup_plist(
+            "02:AA:BB:CC:DD:01",
+            "00000000-1111-2222-3333-444444444444",
+            Some([192, 0, 2, 70]),
+            true,
+            0,
+        );
+        let sans_io_dict = parse_bplist(&sans_io_phase1)
+            .expect("sans-I/O Phase 1 bplist")
+            .as_dict()
+            .expect("dict")
+            .clone();
+        assert_eq!(
+            sans_io_dict.get("name").and_then(BplistValue::as_str),
+            Some("ThrowBeam")
+        );
+        assert_eq!(
+            sans_io_dict
+                .get("timingProtocol")
+                .and_then(BplistValue::as_str),
+            Some("PTP")
+        );
+        assert!(sans_io_dict.contains_key("timingPeerInfo"));
+        assert!(sans_io_dict.contains_key("timingPeerList"));
+        assert!(!sans_io_dict.contains_key("timingPort"));
+
+        let sans_io_ntp_phase1 = encode_control_setup_plist(
+            "02:AA:BB:CC:DD:01",
+            "00000000-1111-2222-3333-444444444444",
+            Some([192, 0, 2, 70]),
+            false,
+            54321,
+        );
+        let ntp_dict = parse_bplist(&sans_io_ntp_phase1)
+            .expect("sans-I/O NTP Phase 1 bplist")
+            .as_dict()
+            .expect("dict")
+            .clone();
+        assert_eq!(
+            ntp_dict.get("timingProtocol").and_then(BplistValue::as_str),
+            Some("NTP")
+        );
+        assert_eq!(
+            ntp_dict.get("timingPort").and_then(BplistValue::as_u64),
+            Some(54321)
+        );
+        assert!(!ntp_dict.contains_key("timingPeerInfo"));
+        assert!(!ntp_dict.contains_key("timingPeerList"));
+    }
+
+    #[test]
+    fn test_sync_rtsp_session_manager_ntp_phase1_probe_and_ptp_fallback_options_guard() {
+        use std::net::TcpListener;
+
+        // Part 1: Real TCP+UDP loopback verifying sync `RtspSessionManager` answers `0xD2 -> 0xD3`
+        // DURING Phase 1 Control `SETUP` before Phase 1 `200 OK` returns!
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let port = listener.local_addr().expect("addr").port();
+
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut dec = HttpByteDecoder::new();
+            let mut buf = [0u8; 4096];
+
+            // CSeq 1: OPTIONS *
+            loop {
+                let n = sock.read(&mut buf).expect("read opt");
+                dec.feed(&buf[..n]);
+                if let Some(m) = dec.next_message().expect("parse opt") {
+                    assert_eq!(m.method.as_deref(), Some("OPTIONS"));
+                    sock.write_all(
+                        b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nX-Apple-RequestReceivedTimestamp: 800000\r\nX-Apple-ProcessingTime: 1\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .expect("write opt 200");
+                    break;
+                }
+            }
+
+            // CSeq 2: Phase 1 Control SETUP ("NTP") -> probe client `timingPort` BEFORE replying 200 OK!
+            loop {
+                let n = sock.read(&mut buf).expect("read p1");
+                dec.feed(&buf[..n]);
+                if let Some(m) = dec.next_message().expect("parse p1") {
+                    assert_eq!(m.method.as_deref(), Some("SETUP"));
+                    let p1 = parse_bplist(&m.body).expect("p1 bplist");
+                    let d = p1.as_dict().expect("p1 dict");
+                    assert_eq!(
+                        d.get("timingProtocol").and_then(BplistValue::as_str),
+                        Some("NTP")
+                    );
+                    assert!(!d.contains_key("timingPeerInfo"));
+                    assert!(!d.contains_key("timingPeerList"));
+                    let tport = d
+                        .get("timingPort")
+                        .and_then(BplistValue::as_u64)
+                        .expect("timingPort") as u16;
+                    assert!(tport > 0);
+
+                    let probe_udp = UdpSocket::bind("127.0.0.1:0").expect("bind probe udp");
+                    probe_udp
+                        .set_read_timeout(Some(Duration::from_millis(500)))
+                        .expect("timeout");
+                    let mut req = [0u8; 32];
+                    req[0] = 0x80;
+                    req[1] = 0xD2;
+                    req[24..32].copy_from_slice(&0x83AA_7E80_9988_7766u64.to_be_bytes());
+                    probe_udp
+                        .send_to(&req, ("127.0.0.1", tport))
+                        .expect("send phase1 0xD2");
+                    let mut resp = [0u8; 64];
+                    let (rn, _) = probe_udp.recv_from(&mut resp).expect("recv phase1 0xD3");
+                    assert_eq!(rn, 32);
+                    assert_eq!(resp[1], 0xD3);
+                    assert_eq!(&resp[8..16], &req[24..32]);
+
+                    sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Length: 0\r\n\r\n")
+                        .expect("write p1 200");
+                    break;
+                }
+            }
+        });
+
+        let cli_sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let mut mgr = RtspSessionManager::new(
+            cli_sock,
+            "02:AA:BB:CC:DD:01",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+            vec![0x11; 32],
+        )
+        .expect("new mgr");
+        mgr.options().expect("options");
+        mgr.setup_control(Some(Ipv4Addr::LOCALHOST))
+            .expect("setup_control NTP");
+        assert!(!mgr.negotiated_protocol_ptp());
+        assert!(mgr.local_timing_port() > 0);
+        assert!(mgr.ntp_timing_responses_sent() >= 1);
+        assert!(mgr.clock().is_sender_master());
+        srv.join().expect("join srv");
+        drop(mgr);
+
+        // Part 2: Phase 1 `"NTP"` rejected (`461`) -> falls back to `"PTP"` on same RTSP session URI,
+        // and non-200 (`405`) on in-session `OPTIONS *` disables further probes without failing `/feedback`.
+        struct CannedPipe {
+            rx: Cursor<Vec<u8>>,
+            tx: Vec<u8>,
+        }
+        impl Read for CannedPipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.rx.read(buf)
+            }
+        }
+        impl Write for CannedPipe {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.tx.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut canned = Vec::new();
+        // CSeq 1: OPTIONS * -> 200 OK
+        canned.extend_from_slice(
+            b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nX-Apple-RequestReceivedTimestamp: 900000\r\nX-Apple-ProcessingTime: 1\r\nContent-Length: 0\r\n\r\n",
+        );
+        // CSeq 2: Phase 1 SETUP ("NTP") -> 461 Unsupported Transport
+        canned.extend_from_slice(
+            b"RTSP/1.0 461 Unsupported Transport\r\nCSeq: 2\r\nContent-Length: 0\r\n\r\n",
+        );
+        // CSeq 3: Phase 1 SETUP ("PTP" retry) -> 200 OK
+        canned.extend_from_slice(
+            b"RTSP/1.0 200 OK\r\nCSeq: 3\r\nX-Apple-RequestReceivedTimestamp: 900010\r\nX-Apple-ProcessingTime: 1\r\nContent-Length: 0\r\n\r\n",
+        );
+        // CSeq 4: POST /feedback #1 (no timestamp) -> 200 OK
+        canned.extend_from_slice(b"RTSP/1.0 200 OK\r\nCSeq: 4\r\nContent-Length: 0\r\n\r\n");
+        // CSeq 5: POST /feedback #2 (no timestamp) -> 200 OK, triggers CSeq 6 in-session OPTIONS *
+        canned.extend_from_slice(b"RTSP/1.0 200 OK\r\nCSeq: 5\r\nContent-Length: 0\r\n\r\n");
+        // CSeq 6: In-session OPTIONS * -> 405 Method Not Allowed (MUST NOT kill session!)
+        canned.extend_from_slice(
+            b"RTSP/1.0 405 Method Not Allowed\r\nCSeq: 6\r\nContent-Length: 0\r\n\r\n",
+        );
+        // CSeq 7 & 8: Subsequent POST /feedback #3 and #4 -> 200 OK (no more OPTIONS * sent!)
+        canned.extend_from_slice(b"RTSP/1.0 200 OK\r\nCSeq: 7\r\nContent-Length: 0\r\n\r\n");
+        canned.extend_from_slice(b"RTSP/1.0 200 OK\r\nCSeq: 8\r\nContent-Length: 0\r\n\r\n");
+
+        let pipe = CannedPipe {
+            rx: Cursor::new(canned),
+            tx: Vec::new(),
+        };
+        let mut fb_mgr = RtspSessionManager::new(
+            pipe,
+            "02:AA:BB:CC:DD:01",
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50)),
+            7000,
+            vec![0x22; 32],
+        )
+        .expect("new fb_mgr");
+        fb_mgr.options().expect("options");
+        fb_mgr
+            .setup_control(Some(Ipv4Addr::new(192, 0, 2, 70)))
+            .expect("Phase 1 NTP->PTP fallback");
+        assert!(fb_mgr.negotiated_protocol_ptp());
+        assert_eq!(fb_mgr.local_timing_port(), 0);
+        assert!(!fb_mgr.clock().is_sender_master());
+        assert!(fb_mgr.clock().is_anchored());
+        assert!(fb_mgr.in_session_options_enabled());
+
+        fb_mgr.send_feedback().expect("feedback 1");
+        assert!(fb_mgr.in_session_options_enabled());
+        fb_mgr
+            .send_feedback()
+            .expect("feedback 2 + non-fatal 405 OPTIONS *");
+        assert!(
+            !fb_mgr.in_session_options_enabled(),
+            "non-200 on in-session OPTIONS * must disable further probes without failing send_feedback"
+        );
+        fb_mgr.send_feedback().expect("feedback 3");
+        fb_mgr.send_feedback().expect("feedback 4");
+
+        let mut dec = HttpByteDecoder::new();
+        dec.feed(&fb_mgr.client.get_ref().tx);
+        let mut sent = Vec::new();
+        while let Some(m) = dec.next_message().expect("decode") {
+            sent.push(m);
+        }
+        assert_eq!(sent.len(), 8);
+        assert_eq!(
+            sent[1].uri, sent[2].uri,
+            "PTP fallback must keep same RTSP session URI"
+        );
+        assert_eq!(sent[5].method.as_deref(), Some("OPTIONS"));
+        assert_eq!(sent[6].method.as_deref(), Some("POST"));
+        assert_eq!(sent[7].method.as_deref(), Some("POST"));
+    }
+
+    #[test]
+    fn test_pipelined_in_flight_options_and_feedback_never_corrupt_reprobe_or_dual_teardown() {
+        use crate::airplay2::hap::derive_hap_control_keys;
+
+        struct SeqRng(u64);
+        impl RngSource for SeqRng {
+            fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), CoreError> {
+                for b in dest.iter_mut() {
+                    self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *b = (self.0 >> 32) as u8;
+                }
+                Ok(())
+            }
+        }
+
+        let secret = [0x5Au8; 32];
+        let (c2s, s2c) = derive_hap_control_keys(&secret).expect("keys");
+        let client_hap = HapCodec::new(&c2s, &s2c);
+        let mut srv_hap = HapCodec::new(&s2c, &c2s);
+        let mut srv_http = HttpByteDecoder::new();
+        let clock = Arc::new(TimingClock::new(0, 0));
+        let mut rng = SeqRng(1);
+
+        let mut rtsp = RtspSignalingMachine::new(
+            client_hap,
+            secret.to_vec(),
+            "AA:BB:CC:DD:EE:FF",
+            "192.0.2.50:7000",
+            true,
+            Some([192, 0, 2, 70]),
+            Arc::clone(&clock),
+            &mut rng,
+        )
+        .expect("new rtsp");
+        rtsp.set_timing_preference(TimingProtocolPreference::PtpOnly);
+
+        fn decode_next_req(
+            rtsp: &mut RtspSignalingMachine,
+            srv_hap: &mut HapCodec,
+            srv_http: &mut HttpByteDecoder,
+            rng: &mut dyn RngSource,
+        ) -> (String, u32) {
+            while let Some(out) = rtsp.poll_output() {
+                if let ProtocolOutput::SendTcp {
+                    channel: ChannelId::ControlTcp,
+                    bytes,
+                } = out
+                {
+                    srv_hap.feed_ciphertext(&bytes);
+                    while let Some(plain) = srv_hap.poll_plaintext().expect("dec") {
+                        srv_http.feed(&plain);
+                    }
+                    if let Some(msg) = srv_http.next_message().expect("http") {
+                        let cseq: u32 = msg.header("cseq").expect("cseq").parse().expect("u32");
+                        let method = msg.method.expect("method");
+                        return (method, cseq);
+                    }
+                } else if let ProtocolOutput::BindUdp { channel } = out {
+                    rtsp.handle_input(
+                        100_000_000,
+                        ProtocolInput::UdpBound {
+                            channel,
+                            local_port: 61234,
+                        },
+                        rng,
+                    )
+                    .expect("udp bound");
+                }
+            }
+            panic!("expected outbound ControlTcp request");
+        }
+
+        fn send_resp(
+            rtsp: &mut RtspSignalingMachine,
+            srv_hap: &mut HapCodec,
+            rng: &mut dyn RngSource,
+            now_ns: TimestampNs,
+            raw: &[u8],
+        ) {
+            let enc = srv_hap.encrypt_bytes(raw).expect("enc");
+            rtsp.handle_input(
+                now_ns,
+                ProtocolInput::TcpBytes {
+                    channel: ChannelId::ControlTcp,
+                    data: &enc,
+                },
+                rng,
+            )
+            .expect("feed resp");
+        }
+
+        // Drive through handshake into Streaming
+        rtsp.start_at(0).expect("start");
+        let (_, cseq1) = decode_next_req(&mut rtsp, &mut srv_hap, &mut srv_http, &mut rng);
+        send_resp(
+            &mut rtsp,
+            &mut srv_hap,
+            &mut rng,
+            2_000_000,
+            format!("RTSP/1.0 200 OK\r\nCSeq: {cseq1}\r\nX-Apple-RequestReceivedTimestamp: 500000\r\nX-Apple-ProcessingTime: 1\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+        );
+        let (_, cseq2) = decode_next_req(&mut rtsp, &mut srv_hap, &mut srv_http, &mut rng);
+        let s1_body = encode_bplist(&BplistValue::Dict(BTreeMap::from([
+            ("eventPort".to_string(), BplistValue::UInt(50001)),
+            ("skipRecord".to_string(), BplistValue::Bool(true)),
+        ])));
+        let mut s1_resp = format!(
+            "RTSP/1.0 200 OK\r\nCSeq: {cseq2}\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+            s1_body.len()
+        )
+        .into_bytes();
+        s1_resp.extend_from_slice(&s1_body);
+        send_resp(&mut rtsp, &mut srv_hap, &mut rng, 5_000_000, &s1_resp);
+
+        let (_, cseq3) = decode_next_req(&mut rtsp, &mut srv_hap, &mut srv_http, &mut rng);
+        let s2_body = encode_bplist(&BplistValue::Dict(BTreeMap::from([(
+            "streams".to_string(),
+            BplistValue::Array(vec![BplistValue::Dict(BTreeMap::from([
+                ("type".to_string(), BplistValue::UInt(96)),
+                ("dataPort".to_string(), BplistValue::UInt(57000)),
+                ("controlPort".to_string(), BplistValue::UInt(57001)),
+            ]))]),
+        )])));
+        let mut s2_resp = format!(
+            "RTSP/1.0 200 OK\r\nCSeq: {cseq3}\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+            s2_body.len()
+        )
+        .into_bytes();
+        s2_resp.extend_from_slice(&s2_body);
+        send_resp(&mut rtsp, &mut srv_hap, &mut rng, 8_000_000, &s2_resp);
+
+        let (_, cseq4) = decode_next_req(&mut rtsp, &mut srv_hap, &mut srv_http, &mut rng);
+        let make_s3_resp = |cseq: u32, port: u64| -> Vec<u8> {
+            let body = encode_bplist(&BplistValue::Dict(BTreeMap::from([(
+                "streams".to_string(),
+                BplistValue::Array(vec![BplistValue::Dict(BTreeMap::from([
+                    ("type".to_string(), BplistValue::UInt(110)),
+                    ("dataPort".to_string(), BplistValue::UInt(port)),
+                ]))]),
+            )])));
+            let mut r = format!(
+                "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            r.extend_from_slice(&body);
+            r
+        };
+        send_resp(
+            &mut rtsp,
+            &mut srv_hap,
+            &mut rng,
+            10_000_000,
+            &make_s3_resp(cseq4, 50015),
+        );
+
+        let (_, cseq5) = decode_next_req(&mut rtsp, &mut srv_hap, &mut srv_http, &mut rng);
+        send_resp(
+            &mut rtsp,
+            &mut srv_hap,
+            &mut rng,
+            12_000_000,
+            format!("RTSP/1.0 200 OK\r\nCSeq: {cseq5}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+        );
+        let (_, cseq6) = decode_next_req(&mut rtsp, &mut srv_hap, &mut srv_http, &mut rng);
+        send_resp(
+            &mut rtsp,
+            &mut srv_hap,
+            &mut rng,
+            14_000_000,
+            format!("RTSP/1.0 200 OK\r\nCSeq: {cseq6}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+        );
+        assert!(rtsp.is_streaming());
+
+        // 1. Trigger POST /feedback #1 (untimestamped -> schedules OPTIONS * probe), then leave
+        //    OPTIONS * AND POST /feedback #2 in flight while `request_video_reprobe` sends SETUP!
+        rtsp.handle_timeout(2_014_000_000, &mut rng).expect("fb1");
+        let (m_fb1, cseq_fb1) = decode_next_req(&mut rtsp, &mut srv_hap, &mut srv_http, &mut rng);
+        assert_eq!(m_fb1, "POST");
+        send_resp(
+            &mut rtsp,
+            &mut srv_hap,
+            &mut rng,
+            2_016_000_000,
+            format!("RTSP/1.0 200 OK\r\nCSeq: {cseq_fb1}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+        );
+
+        rtsp.handle_timeout(3_016_000_000, &mut rng).expect("opt1");
+        let (m_opt1, cseq_opt1) = decode_next_req(&mut rtsp, &mut srv_hap, &mut srv_http, &mut rng);
+        assert_eq!(m_opt1, "OPTIONS");
+
+        rtsp.handle_timeout(4_014_000_000, &mut rng).expect("fb2");
+        let (m_fb2, cseq_fb2) = decode_next_req(&mut rtsp, &mut srv_hap, &mut srv_http, &mut rng);
+        assert_eq!(m_fb2, "POST");
+
+        // Now cipher reprobe happens while BOTH `cseq_opt1` and `cseq_fb2` are still in flight!
+        rtsp.advance_now_ns(4_020_000_000);
+        rtsp.request_video_reprobe(&mut rng).expect("reprobe");
+        let (m_reprobe, cseq_reprobe) =
+            decode_next_req(&mut rtsp, &mut srv_hap, &mut srv_http, &mut rng);
+        assert_eq!(m_reprobe, "SETUP");
+
+        // Deliver the 0-byte `OPTIONS *` and `POST /feedback` replies FIRST: MUST NOT fail `parse_bplist`!
+        send_resp(
+            &mut rtsp,
+            &mut srv_hap,
+            &mut rng,
+            4_022_000_000,
+            format!("RTSP/1.0 200 OK\r\nCSeq: {cseq_opt1}\r\nX-Apple-RequestReceivedTimestamp: 504020\r\nX-Apple-ProcessingTime: 1\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+        );
+        send_resp(
+            &mut rtsp,
+            &mut srv_hap,
+            &mut rng,
+            4_024_000_000,
+            format!("RTSP/1.0 200 OK\r\nCSeq: {cseq_fb2}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+        );
+        assert!(
+            !rtsp.is_streaming(),
+            "must still be waiting for actual SETUP reply"
+        );
+
+        // Now deliver the actual SETUP reply -> enters Streaming cleanly!
+        send_resp(
+            &mut rtsp,
+            &mut srv_hap,
+            &mut rng,
+            4_026_000_000,
+            &make_s3_resp(cseq_reprobe, 50016),
+        );
+        assert!(rtsp.is_streaming());
+        assert_eq!(rtsp.video_params().expect("vp").data_port, 50016);
+
+        // 2. Now leave a `POST /feedback` in flight when `start_teardown()` sends `TEARDOWN` #1:
+        //    the `/feedback` reply MUST NOT prematurely advance `TeardownStreamsSent` or close `ControlTcp`!
+        rtsp.handle_timeout(6_026_000_000, &mut rng).expect("fb3");
+        let (m_fb3, cseq_fb3) = decode_next_req(&mut rtsp, &mut srv_hap, &mut srv_http, &mut rng);
+        assert_eq!(m_fb3, "POST");
+
+        rtsp.advance_now_ns(6_030_000_000);
+        rtsp.start_teardown().expect("start teardown");
+        let (m_td1, cseq_td1) = decode_next_req(&mut rtsp, &mut srv_hap, &mut srv_http, &mut rng);
+        assert_eq!(m_td1, "TEARDOWN");
+
+        // Deliver in-flight `/feedback` 200 OK first -> must stay in `TeardownStreamsSent`!
+        send_resp(
+            &mut rtsp,
+            &mut srv_hap,
+            &mut rng,
+            6_032_000_000,
+            format!("RTSP/1.0 200 OK\r\nCSeq: {cseq_fb3}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(rtsp.state(), &RtspSignalingState::TeardownStreamsSent);
+        assert!(
+            rtsp.poll_output().is_none(),
+            "must NOT emit TEARDOWN #2 yet"
+        );
+
+        // Deliver `TEARDOWN` #1 200 OK -> sends `TEARDOWN` #2 and enters `TeardownSessionSent`!
+        send_resp(
+            &mut rtsp,
+            &mut srv_hap,
+            &mut rng,
+            6_035_000_000,
+            format!("RTSP/1.0 200 OK\r\nCSeq: {cseq_td1}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(rtsp.state(), &RtspSignalingState::TeardownSessionSent);
+        let (m_td2, cseq_td2) = decode_next_req(&mut rtsp, &mut srv_hap, &mut srv_http, &mut rng);
+        assert_eq!(m_td2, "TEARDOWN");
+        assert!(
+            !rtsp.is_closed(),
+            "ControlTcp must stay open until TEARDOWN #2 is acknowledged"
+        );
+
+        // Deliver `TEARDOWN` #2 200 OK -> closes ControlTcp and emits Torndown!
+        send_resp(
+            &mut rtsp,
+            &mut srv_hap,
+            &mut rng,
+            6_038_000_000,
+            format!("RTSP/1.0 200 OK\r\nCSeq: {cseq_td2}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+        );
+        assert!(rtsp.is_closed());
+    }
+
+    #[test]
+    fn test_sync_rtsp_setup_control_parses_remote_timing_port_and_sends_hole_punch() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let tcp_port = listener.local_addr().expect("tcp addr").port();
+
+        let receiver_timing_udp = UdpSocket::bind("127.0.0.1:0").expect("bind receiver timingPort");
+        receiver_timing_udp
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("read timeout");
+        let receiver_timing_port = receiver_timing_udp.local_addr().expect("udp addr").port();
+
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut dec = HttpByteDecoder::new();
+            let mut buf = [0u8; 4096];
+
+            // CSeq 1: OPTIONS *
+            loop {
+                let n = sock.read(&mut buf).expect("read opt");
+                dec.feed(&buf[..n]);
+                if dec.next_message().expect("parse opt").is_some() {
+                    sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n")
+                        .expect("write opt 200");
+                    break;
+                }
+            }
+
+            // CSeq 2: Phase 1 Control SETUP ("NTP") -> reply 200 OK advertising `timingPort`
+            loop {
+                let n = sock.read(&mut buf).expect("read p1");
+                dec.feed(&buf[..n]);
+                if dec.next_message().expect("parse p1").is_some() {
+                    let body = encode_bplist(&BplistValue::Dict(BTreeMap::from([
+                        (
+                            "timingPort".to_string(),
+                            BplistValue::UInt(u64::from(receiver_timing_port)),
+                        ),
+                        ("skipRecord".to_string(), BplistValue::Bool(false)),
+                    ])));
+                    let hdr = format!(
+                        "RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    sock.write_all(hdr.as_bytes()).expect("write hdr");
+                    sock.write_all(&body).expect("write body");
+                    break;
+                }
+            }
+        });
+
+        let cli = TcpStream::connect(("127.0.0.1", tcp_port)).expect("connect");
+        let mut mgr = RtspSessionManager::new(
+            cli,
+            "02:AA:BB:CC:DD:02",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            tcp_port,
+            vec![0x33; 32],
+        )
+        .expect("new mgr");
+        mgr.options().expect("options");
+        mgr.setup_control(Some(Ipv4Addr::LOCALHOST))
+            .expect("setup_control NTP");
+        assert_eq!(mgr.remote_timing_port(), receiver_timing_port);
+
+        let mut punch_buf = [0u8; 64];
+        let (n, src) = receiver_timing_udp
+            .recv_from(&mut punch_buf)
+            .expect("recv sync 0xD2 hole-punch");
+        assert_eq!(n, NTP_TIMING_PACKET_LEN);
+        assert_eq!(src.port(), mgr.local_timing_port());
+        assert_eq!(&punch_buf[0..4], &[0x80, 0xD2, 0x00, 0x07]);
+        assert!(punch_buf[4..24].iter().all(|&b| b == 0));
+
+        srv.join().expect("join srv");
+        drop(mgr);
+    }
+}

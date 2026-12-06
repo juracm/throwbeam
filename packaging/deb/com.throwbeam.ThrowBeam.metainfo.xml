@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.throwbeam.ThrowBeam</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+
+  <name>ThrowBeam</name>
+  <summary>Zero-copy Linux Wayland wireless display and lossless audio caster</summary>
+
+  <description>
+    <p>
+      ThrowBeam is an open-source Linux Wayland wireless display and lossless
+      audio casting application written in Rust. It combines a deterministic
+      sans-I/O protocol core with a zero-copy Wayland ScreenCast portal,
+      PipeWire DMA-BUF capture, and runtime-loaded VA-API hardware encoding.
+    </p>
+    <p>
+      Cast a full monitor, an individual window with isolated per-application
+      audio, or a virtual extended display to compatible AirPlay 2 receivers
+      from a lightweight top-bar tray icon and Control Sheet or the command
+      line.
+    </p>
+    <ul>
+      <li>Zero-copy Wayland and PipeWire DMA-BUF video capture with VA-API hardware encoding and OpenH264 software fallback</li>
+      <li>Bit-exact 48 kHz lossless audio routing via an ephemeral virtual PipeWire sink with automatic 44.1 kHz fallback</li>
+      <li>UFW-safe concurrent Avahi D-Bus and multicast DNS discovery plus Direct-IP connection support</li>
+      <li>Windowless top-bar tray daemon with an on-demand Control Sheet, live capture-mode switching, and stream diagnostics</li>
+    </ul>
+  </description>
+
+  <developer id="io.github.juracm">
+    <name>juracm</name>
+  </developer>
+
+  <launchable type="desktop-id">com.throwbeam.ThrowBeam.desktop</launchable>
+
+  <provides>
+    <binary>throwbeam-gui</binary>
+    <binary>throwbeam-cli</binary>
+  </provides>
+
+  <url type="homepage">https://github.com/juracm/throwbeam</url>
+  <url type="bugtracker">https://github.com/juracm/throwbeam/issues</url>
+  <url type="vcs-browser">https://github.com/juracm/throwbeam</url>
+
+  <categories>
+    <category>AudioVideo</category>
+    <category>Video</category>
+    <category>TV</category>
+  </categories>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.1.0" date="2026-12-06">
+      <description>
+        <p>Initial open-source release of ThrowBeam.</p>
+        <ul>
+          <li>Zero-copy Wayland/PipeWire DMA-BUF monitor, single-window, and virtual display casting</li>
+          <li>Unprivileged NTP primary clock synchronization with automatic outbound-only PTP fallback</li>
+          <li>Bit-exact 48 kHz and 44.1 kHz lossless audio capture with virtual sink and per-app isolation</li>
+          <li>Pure-Rust top-bar tray daemon, Control Sheet with live mode switching, and single-instance activation</li>
+        </ul>
+      </description>
+    </release>
+  </releases>
+</component>

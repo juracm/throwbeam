@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "core",
+    "linux",
+    "cli",
+    "gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "GPL-3.0-or-later"
+publish = false
+authors = ["juracm"]
+repository = "https://github.com/juracm/throwbeam"
+readme = "README.md"
+keywords = ["screen-mirroring", "wireless-display", "wayland", "pipewire", "sans-io"]
+categories = ["multimedia", "network-programming", "os::linux-apis"]
+
+[workspace.dependencies]
+aes = "0.8"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["std", "alloc"] }
+ctr = "0.9"
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["std", "fast"] }
+getrandom = "0.2"
+hkdf = "0.12"
+libc = "0.2"
+num-bigint = { version = "0.4", default-features = false, features = ["std"] }
+sha2 = { version = "0.10.8", default-features = false, features = ["std"] }
+serde = { version = "1.0", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+thiserror = "2.0"
+x25519-dalek = { version = "2.0", default-features = false, features = ["static_secrets"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

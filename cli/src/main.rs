@@ -1,0 +1,3650 @@
+//! ThrowBeam CLI (`throwbeam-cli`): unified async wireless display discovery, HomeKit HAP
+//! pairing, synthetic H.264/ALAC test-pattern diagnostics, and zero-copy Wayland/PipeWire
+//! screen & per-application audio casting.
+//!
+//! # Architecture
+//!
+//! All network-facing subcommands (`discover`, `pair`, `test-pattern`, and `cast`) execute on
+//! Tokio over the pure `sans-I/O` [`throwbeam_core::AirPlay2Session`] state machine driven by
+//! [`throwbeam_core::TokioAirPlay2Client`], ensuring uniform UFW `TimingUdp` hole-punching,
+//! automatic `3.5 s` `NTP -> PTP` fallback, `15 s` PIN-pause-aware handshake budgets, and
+//! graceful Dual `TEARDOWN` without legacy blocking `std::net` wrappers.
+//!
+//! # Safety Policy
+//!
+//! This binary crate strictly enforces `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used)]`,
+//! and non-test `#![deny(clippy::expect_used)]`.
+
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used)]
+#![cfg_attr(not(test), deny(clippy::expect_used))]
+
+use std::env;
+use std::future::Future;
+use std::io::{self, Write};
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::Context;
+use throwbeam_core::{
+    build_synthetic_h264_test_frame, discover_receivers_async, probe_direct_ip_async, AirPlay2Auth,
+    AirPlay2Session, AirPlay2SessionConfig, AirPlayFeatures, AudioFormat, AudioFrame,
+    AudioIsolationTarget, CaptureTargetMode, ClientStepWake, CoreError, CredentialVault,
+    DemoLoopbackReceiver, DeviceCredential, DiscoveredDevice, MirrorCipherMode, OsRng,
+    SansIoProtocol, SessionEvent, StereoTestToneGenerator, SyntheticPatternStyle,
+    TimingProtocolPreference, TokioAirPlay2Client, ALAC_FRAME_SAMPLES,
+};
+use throwbeam_linux::{
+    collect_doctor_report, discover_avahi_receivers, list_audio_targets, probe_linux_h264_backends,
+    EncoderPreference, LinuxCastPipeline, LinuxCastPipelineConfig, MonotonicClockBase,
+    WifiLinkMetrics,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliCommand {
+    Discover {
+        timeout_ms: u64,
+        direct_ip: Option<String>,
+        parse_features: Option<String>,
+        json_output: bool,
+    },
+    Pair {
+        target: Option<String>,
+        pin: Option<String>,
+        transient: bool,
+        cred_file: Option<String>,
+    },
+    TestPattern {
+        target: Option<String>,
+        demo_sink: bool,
+        duration_secs: u64,
+        fps: u32,
+        width: u32,
+        height: u32,
+        pattern: String,
+        audio: String,
+        pin: Option<String>,
+        transient: bool,
+        cred_file: Option<String>,
+        tv_boost: bool,
+    },
+    Cast {
+        target: Option<String>,
+        demo_sink: bool,
+        capture_mode: CaptureTargetMode,
+        audio_app: Option<String>,
+        fps: u32,
+        encoder: EncoderPreference,
+        duration_secs: Option<u64>,
+        pin: Option<String>,
+        transient: bool,
+        cred_file: Option<String>,
+        no_restore_token: bool,
+        tv_boost: bool,
+    },
+    AudioTargets,
+    Doctor {
+        bundle: bool,
+        json_output: bool,
+    },
+    Version,
+    Help,
+}
+
+pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
+    if args.is_empty() {
+        return Ok(CliCommand::Help);
+    }
+
+    match args[0].as_str() {
+        "discover" => {
+            let mut timeout_ms = 2500u64;
+            let mut direct_ip = None;
+            let mut parse_features = None;
+            let mut json_output = false;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--timeout-ms" | "-t" => {
+                        i += 1;
+                        let val = args.get(i).ok_or_else(|| {
+                            "--timeout-ms requires a millisecond value".to_string()
+                        })?;
+                        timeout_ms = val
+                            .parse::<u64>()
+                            .map_err(|e| format!("invalid --timeout-ms '{val}': {e}"))?;
+                    }
+                    "--direct-ip" | "-d" => {
+                        i += 1;
+                        let val = args.get(i).ok_or_else(|| {
+                            "--direct-ip requires an <IP[:PORT]> value".to_string()
+                        })?;
+                        direct_ip = Some(val.clone());
+                    }
+                    "--features" | "-f" => {
+                        i += 1;
+                        let val = args.get(i).ok_or_else(|| {
+                            "--features requires a feature bitmask string".to_string()
+                        })?;
+                        parse_features = Some(val.clone());
+                    }
+                    "--json" | "-j" => {
+                        json_output = true;
+                    }
+                    "--help" | "-h" => {
+                        return Ok(CliCommand::Help);
+                    }
+                    other => {
+                        return Err(format!("unknown argument for 'discover': '{other}'"));
+                    }
+                }
+                i += 1;
+            }
+
+            Ok(CliCommand::Discover {
+                timeout_ms,
+                direct_ip,
+                parse_features,
+                json_output,
+            })
+        }
+        "pair" => {
+            let mut target = None;
+            let mut pin = None;
+            let mut transient = false;
+            let mut cred_file = None;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--target" | "-t" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "--target requires <IP[:PORT]>".to_string())?;
+                        target = Some(val.clone());
+                    }
+                    "--pin" | "-p" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "--pin requires a 4-digit PIN".to_string())?;
+                        pin = Some(val.clone());
+                    }
+                    "--transient" => {
+                        transient = true;
+                    }
+                    "--cred-file" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "--cred-file requires a file path".to_string())?;
+                        cred_file = Some(val.clone());
+                    }
+                    "--help" | "-h" => return Ok(CliCommand::Help),
+                    other => return Err(format!("unknown argument for 'pair': '{other}'")),
+                }
+                i += 1;
+            }
+
+            Ok(CliCommand::Pair {
+                target,
+                pin,
+                transient,
+                cred_file,
+            })
+        }
+        "test-pattern" => {
+            let mut target = None;
+            let mut demo_sink = false;
+            let mut duration_secs = 10u64;
+            let mut fps = 15u32;
+            let mut width = 320u32;
+            let mut height = 192u32;
+            let mut pattern = "color-bars".to_string();
+            let mut audio = "tone".to_string();
+            let mut pin = None;
+            let mut transient = false;
+            let mut cred_file = None;
+            let mut tv_boost = false;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--target" | "-t" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "--target requires <IP[:PORT]>".to_string())?;
+                        target = Some(val.clone());
+                    }
+                    "--demo-sink" => {
+                        demo_sink = true;
+                    }
+                    "--duration-secs" | "-d" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "--duration-secs requires seconds".to_string())?;
+                        duration_secs = val
+                            .parse::<u64>()
+                            .map_err(|e| format!("invalid --duration-secs '{val}': {e}"))?;
+                    }
+                    "--fps" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "--fps requires an integer".to_string())?;
+                        fps = val
+                            .parse::<u32>()
+                            .map_err(|e| format!("invalid --fps '{val}': {e}"))?
+                            .clamp(1, 60);
+                    }
+                    "--width" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "--width requires pixels".to_string())?;
+                        width = val
+                            .parse::<u32>()
+                            .map_err(|e| format!("invalid --width '{val}': {e}"))?
+                            .clamp(16, 1920);
+                    }
+                    "--height" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "--height requires pixels".to_string())?;
+                        height = val
+                            .parse::<u32>()
+                            .map_err(|e| format!("invalid --height '{val}': {e}"))?
+                            .clamp(16, 1080);
+                    }
+                    "--pattern" => {
+                        i += 1;
+                        let val = args.get(i).ok_or_else(|| {
+                            "--pattern requires 'color-bars' or 'gray'".to_string()
+                        })?;
+                        pattern = val.clone();
+                    }
+                    "--audio" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "--audio requires 'tone' or 'none'".to_string())?;
+                        let normalized = val.to_ascii_lowercase();
+                        if normalized != "tone" && normalized != "none" {
+                            return Err(format!(
+                                "invalid --audio '{val}': expected 'tone' or 'none'"
+                            ));
+                        }
+                        audio = normalized;
+                    }
+                    "--pin" | "-p" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "--pin requires a 4-digit PIN".to_string())?;
+                        pin = Some(val.clone());
+                    }
+                    "--transient" => {
+                        transient = true;
+                    }
+                    "--cred-file" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "--cred-file requires a file path".to_string())?;
+                        cred_file = Some(val.clone());
+                    }
+                    "--tv-boost" => {
+                        tv_boost = true;
+                    }
+                    "--help" | "-h" => return Ok(CliCommand::Help),
+                    other => return Err(format!("unknown argument for 'test-pattern': '{other}'")),
+                }
+                i += 1;
+            }
+
+            Ok(CliCommand::TestPattern {
+                target,
+                demo_sink,
+                duration_secs,
+                fps,
+                width,
+                height,
+                pattern,
+                audio,
+                pin,
+                transient,
+                cred_file,
+                tv_boost,
+            })
+        }
+        "cast" => {
+            let mut target = None;
+            let mut demo_sink = false;
+            let mut capture_mode = CaptureTargetMode::PrimaryMonitor { connector: None };
+            let mut audio_app = None;
+            let mut fps = 60u32;
+            let mut encoder = EncoderPreference::Auto;
+            let mut duration_secs = None;
+            let mut pin = None;
+            let mut transient = false;
+            let mut cred_file = None;
+            let mut no_restore_token = false;
+            let mut tv_boost = false;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--target" | "-t" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "--target requires <IP[:PORT]>".to_string())?;
+                        target = Some(val.clone());
+                    }
+                    "--monitor" => {
+                        capture_mode = CaptureTargetMode::PrimaryMonitor { connector: None };
+                    }
+                    "--window" => {
+                        capture_mode = CaptureTargetMode::SingleWindow {
+                            window_id: 0,
+                            app_id: None,
+                            title_hint: None,
+                            isolate_app_audio: false,
+                        };
+                    }
+                    "--virtual" => {
+                        i += 1;
+                        let val = args.get(i).ok_or_else(|| {
+                            "--virtual requires <WxH> or <WxH@Hz> (e.g. 1920x1080@60)".to_string()
+                        })?;
+                        capture_mode = parse_virtual_display_spec(val)?;
+                    }
+                    "--audio-app" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "--audio-app requires <name|pid|none>".to_string())?;
+                        audio_app = Some(val.clone());
+                    }
+                    "--fps" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "--fps requires an integer".to_string())?;
+                        fps = val
+                            .parse::<u32>()
+                            .map_err(|e| format!("invalid --fps '{val}': {e}"))?
+                            .clamp(1, 60);
+                    }
+                    "--encoder" => {
+                        i += 1;
+                        let val = args.get(i).ok_or_else(|| {
+                            "--encoder requires 'auto', 'vaapi', 'openh264', or 'nvenc'".to_string()
+                        })?;
+                        encoder = match val.to_ascii_lowercase().as_str() {
+                            "auto" => EncoderPreference::Auto,
+                            "vaapi" => EncoderPreference::VaApi,
+                            "openh264" => EncoderPreference::OpenH264,
+                            "nvenc" => EncoderPreference::Nvenc,
+                            _ => {
+                                return Err(format!(
+                                    "invalid --encoder '{val}': expected auto|vaapi|openh264|nvenc"
+                                ));
+                            }
+                        };
+                    }
+                    "--duration-secs" | "-d" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "--duration-secs requires seconds".to_string())?;
+                        let secs = val
+                            .parse::<u64>()
+                            .map_err(|e| format!("invalid --duration-secs '{val}': {e}"))?;
+                        duration_secs = Some(secs.max(1));
+                    }
+                    "--pin" | "-p" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "--pin requires a 4-digit PIN".to_string())?;
+                        pin = Some(val.clone());
+                    }
+                    "--transient" => {
+                        transient = true;
+                    }
+                    "--cred-file" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "--cred-file requires a file path".to_string())?;
+                        cred_file = Some(val.clone());
+                    }
+                    "--no-restore-token" => {
+                        no_restore_token = true;
+                    }
+                    "--demo-sink" => {
+                        demo_sink = true;
+                    }
+                    "--tv-boost" => {
+                        tv_boost = true;
+                    }
+                    "--help" | "-h" => return Ok(CliCommand::Help),
+                    other => return Err(format!("unknown argument for 'cast': '{other}'")),
+                }
+                i += 1;
+            }
+
+            Ok(CliCommand::Cast {
+                target,
+                demo_sink,
+                capture_mode,
+                audio_app,
+                fps,
+                encoder,
+                duration_secs,
+                pin,
+                transient,
+                cred_file,
+                no_restore_token,
+                tv_boost,
+            })
+        }
+        "audio-targets" => Ok(CliCommand::AudioTargets),
+        "doctor" => {
+            let mut bundle = false;
+            let mut json_output = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--bundle" | "-b" => bundle = true,
+                    "--json" | "-j" => json_output = true,
+                    "--help" | "-h" => return Ok(CliCommand::Help),
+                    other => return Err(format!("unknown argument for 'doctor': '{other}'")),
+                }
+                i += 1;
+            }
+            Ok(CliCommand::Doctor {
+                bundle,
+                json_output,
+            })
+        }
+        "--version" | "-V" => Ok(CliCommand::Version),
+        "--help" | "-h" | "help" => Ok(CliCommand::Help),
+        other => Err(format!(
+            "unknown subcommand '{other}'. Run 'throwbeam-cli --help'"
+        )),
+    }
+}
+
+pub fn format_discovered_devices_table(devices: &[DiscoveredDevice]) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<19} {:<24} {:<14} {:<21} {:<18} {:<8} {:<8} {:<6} {:<10}\n",
+        "DEVICE ID",
+        "NAME",
+        "MODEL",
+        "ENDPOINT",
+        "FEATURES (64-BIT)",
+        "MIRROR",
+        "HAP-SRP",
+        "PTP",
+        "SOURCE"
+    ));
+    out.push_str(&"-".repeat(136));
+    out.push('\n');
+
+    for d in devices {
+        let endpoint = format!("{}:{}", d.ip, d.port);
+        let feat_hex = format!("0x{:016X}", d.features.bits());
+        let mirror = if d.is_supported_screen_receiver() {
+            "yes"
+        } else {
+            "no"
+        };
+        let hap = if d.supports_coreutils_pairing() {
+            "yes"
+        } else {
+            "no"
+        };
+        let ptp = if d.features.supports_ptp() {
+            "yes"
+        } else {
+            "no"
+        };
+        let src = match d.discovery_source {
+            throwbeam_core::DiscoverySource::MdnsMulticast => "mDNS",
+            throwbeam_core::DiscoverySource::DirectIpGetInfo => "Direct-IP",
+        };
+        out.push_str(&format!(
+            "{:<19} {:<24} {:<14} {:<21} {:<18} {:<8} {:<8} {:<6} {:<10}\n",
+            d.id, d.name, d.model, endpoint, feat_hex, mirror, hap, ptp, src
+        ));
+    }
+
+    if devices.is_empty() {
+        out.push_str(
+            "No receivers discovered via mDNS or Avahi. Tip: In hotels/offices blocking multicast, use --direct-ip <IP[:PORT]>.\n",
+        );
+    }
+    out
+}
+
+fn cli_version_line() -> String {
+    format!("ThrowBeam CLI v{}", env!("CARGO_PKG_VERSION"))
+}
+
+fn print_help() {
+    println!(
+        "\
+ThrowBeam CLI (throwbeam-core v{}) — Wireless Display & Lossless Audio Engine
+
+USAGE:
+    throwbeam-cli <SUBCOMMAND> [OPTIONS]
+    throwbeam-cli [-h | --help | -V | --version]
+
+GLOBAL OPTIONS:
+    -h, --help                Print help information and exit
+    -V, --version             Print version information and exit
+
+SUBCOMMANDS:
+    discover        Discover compatible wireless display receivers via mDNS
+                    or Direct-IP Travel Mode (unicast GET /info binary plist fallback)
+    pair            Run HomeKit HAP Pair-Setup (M1-M6 with Tag 0x12 ScreenCapture ACL
+                    or transient PIN 3939) and persist Ed25519 credentials
+    test-pattern    Connect via HAP Pair-Verify/Transient, encrypted multi-phase RTSP,
+                    unprivileged NTP/PTP TimeAnnounce (0xD4/0xD7), and stream a synthetic H.264
+                    streamType=110 test pattern with clean Dual TEARDOWN
+    cast            Zero-copy Wayland/PipeWire screen & per-app audio casting via
+                    VA-API (renderD128) / OpenH264 hardware/software pipeline
+    audio-targets   List active PipeWire Stream/Output/Audio nodes for --audio-app isolation
+    doctor          Collect a privacy-redacted Linux host diagnostic report (--bundle / --json)
+
+DISCOVER OPTIONS:
+    -t, --timeout-ms <MS>     mDNS browse duration in milliseconds (default: 2500)
+    -d, --direct-ip <ADDR>    Direct-IP Travel Mode unicast GET /info probe (<IP> or <IP:PORT>)
+    -f, --features <STR>      Decode and inspect a 64-bit features string (e.g. 0x4A7FDFD5,0x3C177FDE)
+    -j, --json                Output discovered receivers as structured JSON
+
+CAST OPTIONS:
+    -t, --target <IP[:PORT]>     Receiver address (auto-discovers via mDNS if omitted)
+        --demo-sink              Run an in-process localhost loopback receiver (no TV required)
+        --monitor                Capture full monitor via Wayland ScreenCast portal (default)
+        --window                 Capture single application window via Wayland ScreenCast portal
+        --virtual <WxH[@Hz]>     Create virtual extended display (e.g. 1920x1080@60)
+        --audio-app <TARGET>     Per-app audio isolation: <name>, <pid>, or 'none' (default: system mix)
+        --fps <N>                Target frame rate 1..60 (default: 60)
+        --encoder <BACKEND>      Encoder preference: 'auto' (default), 'vaapi', 'openh264', 'nvenc'
+    -d, --duration-secs <N>      Optional stream duration in seconds (default: until Ctrl-C)
+        --no-restore-token       Force interactive Wayland portal picker (ignore saved restore_token)
+        --tv-boost               Apply optional +4.5 dB TV loudness makeup boost (default: pure 0 dB bit-exact)
+    -p, --pin <4-DIGIT>          Explicit 4-digit PIN (otherwise triggers on-screen PIN if required)
+        --transient              Force transient PIN 3939 pairing (M1-M4, no stored credential)
+        --cred-file <PATH>       Custom credential vault JSON path (default: ~/.config/throwbeam/credentials.json)
+
+PAIR / TEST-PATTERN OPTIONS:
+    -t, --target <IP[:PORT]>  Receiver address (auto-discovers via mDNS if omitted)
+        --demo-sink           Run an in-process localhost loopback receiver for test-pattern (no TV required)
+    -p, --pin <4-DIGIT>       Explicit 4-digit PIN (otherwise triggers on-screen PIN if required)
+        --transient           Force transient PIN 3939 pairing (M1-M4, no stored credential)
+        --cred-file <PATH>    Custom credential vault JSON path (default: ~/.config/throwbeam/credentials.json)
+    -d, --duration-secs <N>   Test pattern stream duration in seconds (default: 10)
+        --fps <N>             Test pattern frame rate 1..60 (default: 15)
+        --width <PX>          Test pattern width up to 1920 (default: 320)
+        --height <PX>         Test pattern height up to 1080 (default: 192)
+        --pattern <STYLE>     Synthetic H.264 pattern: 'color-bars' (default) or 'gray'
+        --audio <tone|none>   Audio test stream mode: 'tone' (48/44.1 kHz lossless triad, default) or 'none'
+        --tv-boost            Apply optional +4.5 dB TV loudness makeup boost (default: pure 0 dB bit-exact)
+
+DOCTOR OPTIONS:
+    -b, --bundle              Emit a plain-text, privacy-redacted diagnostic bundle
+    -j, --json                Output diagnostics as structured JSON
+",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn validate_cli_target_device(dev: DiscoveredDevice) -> Result<DiscoveredDevice, String> {
+    if dev.is_macos_receiver() {
+        return Err(format!(
+            "target '{}' ({}:{}, model '{}') is a macOS computer, which is not supported as a ThrowBeam wireless display target",
+            dev.name, dev.ip, dev.port, dev.model
+        ));
+    }
+    Ok(dev)
+}
+
+fn select_auto_discovered_target(
+    devices: Vec<DiscoveredDevice>,
+) -> Result<DiscoveredDevice, String> {
+    devices
+        .into_iter()
+        .find(DiscoveredDevice::is_supported_screen_receiver)
+        .ok_or_else(|| {
+            "no supported screen-mirroring receiver discovered via mDNS (macOS computers are excluded); pass --target <IP[:PORT]>"
+                .to_string()
+        })
+}
+
+fn is_mac_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.len() == 17 {
+        let mut count = 0usize;
+        let all_hex_pairs = trimmed.split(':').all(|p| {
+            count += 1;
+            p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+        if all_hex_pairs && count == 6 {
+            return !trimmed.eq_ignore_ascii_case("00:00:00:00:00:00");
+        }
+    }
+    if trimmed.len() == 12 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return trimmed != "000000000000";
+    }
+    false
+}
+
+fn normalize_device_id(id: &str) -> String {
+    let trimmed = id.trim();
+    if trimmed.len() == 12 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let upper = trimmed.to_ascii_uppercase();
+        return format!(
+            "{}:{}:{}:{}:{}:{}",
+            &upper[0..2],
+            &upper[2..4],
+            &upper[4..6],
+            &upper[6..8],
+            &upper[8..10],
+            &upper[10..12]
+        );
+    }
+    trimmed.to_ascii_uppercase()
+}
+
+fn devices_match(a: &DiscoveredDevice, b: &DiscoveredDevice) -> bool {
+    let a_id = normalize_device_id(&a.id);
+    let b_id = normalize_device_id(&b.id);
+    let id_match = !a_id.is_empty() && a_id != "00:00:00:00:00:00" && a_id == b_id;
+    id_match || (a.ip == b.ip && a.port == b.port)
+}
+
+fn is_weak_device_name(name: &str, id: &str, ip: IpAddr) -> bool {
+    let t = name.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case("Wireless Display")
+        || t.eq_ignore_ascii_case("Unknown")
+        || t.eq_ignore_ascii_case(id.trim())
+        || t == ip.to_string()
+        || t.trim_matches('.')
+            .eq_ignore_ascii_case("_airplay._tcp.local")
+        || t.trim_matches('.').eq_ignore_ascii_case("_raop._tcp.local")
+}
+
+fn ip_preference_rank(ip: IpAddr) -> u8 {
+    if ip.is_unspecified() {
+        0
+    } else {
+        match ip {
+            IpAddr::V4(_) => 3,
+            IpAddr::V6(v6) => {
+                if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                    1
+                } else {
+                    2
+                }
+            }
+        }
+    }
+}
+
+fn merge_richer_device(dst: &mut DiscoveredDevice, src: &DiscoveredDevice) {
+    let chosen_id = if !is_mac_id(&dst.id) && is_mac_id(&src.id) {
+        normalize_device_id(&src.id)
+    } else if is_mac_id(&dst.id) {
+        normalize_device_id(&dst.id)
+    } else {
+        dst.id.clone()
+    };
+
+    let dst_weak_name = is_weak_device_name(&dst.name, &chosen_id, dst.ip)
+        || (dst.name.contains('@') && !src.name.contains('@'))
+        || (dst.name.trim_end_matches('.').ends_with(".local")
+            && !src.name.trim_end_matches('.').ends_with(".local"));
+    let chosen_name = if dst_weak_name && !is_weak_device_name(&src.name, &src.id, src.ip) {
+        src.name.clone()
+    } else {
+        dst.name.clone()
+    };
+
+    let chosen_host_name = if (dst.host_name.trim().is_empty() || dst.host_name.trim() == ".local")
+        && !src.host_name.trim().is_empty()
+        && src.host_name.trim() != ".local"
+    {
+        src.host_name.clone()
+    } else {
+        dst.host_name.clone()
+    };
+
+    let chosen_ip = if ip_preference_rank(src.ip) > ip_preference_rank(dst.ip) {
+        src.ip
+    } else {
+        dst.ip
+    };
+
+    let chosen_port = if (dst.port == 0 && src.port != 0)
+        || (!dst.can_screen_mirror() && src.can_screen_mirror() && src.port != 0)
+    {
+        src.port
+    } else {
+        dst.port
+    };
+
+    dst.merge_from(src);
+    dst.id = chosen_id;
+    dst.name = chosen_name;
+    dst.host_name = chosen_host_name;
+    dst.ip = chosen_ip;
+    dst.port = chosen_port;
+}
+
+fn merge_into_device_list(list: &mut Vec<DiscoveredDevice>, mut dev: DiscoveredDevice) {
+    if is_mac_id(&dev.id) {
+        dev.id = normalize_device_id(&dev.id);
+    }
+    if let Some(existing) = list.iter_mut().find(|d| devices_match(d, &dev)) {
+        merge_richer_device(existing, &dev);
+    } else {
+        list.push(dev);
+    }
+}
+
+/// Combines concurrent native mDNS and Linux Avahi discovery results cleanly.
+///
+/// Matches devices by normalized `id` or `(ip, port)`, preserves richer `features`/`model`/`name`
+/// fields, excludes macOS receivers, and returns an error ONLY if both backends fail.
+fn combine_cli_discovery_backends(
+    mdns_res: Result<Vec<DiscoveredDevice>, CoreError>,
+    avahi_res: Result<Vec<DiscoveredDevice>, CoreError>,
+) -> Result<Vec<DiscoveredDevice>, String> {
+    let mut merged = match (mdns_res, avahi_res) {
+        (Ok(mdns), Ok(avahi)) => {
+            let mut acc = Vec::with_capacity(avahi.len() + mdns.len());
+            for dev in avahi.into_iter().chain(mdns) {
+                merge_into_device_list(&mut acc, dev);
+            }
+            acc
+        }
+        (Ok(mdns), Err(_)) => {
+            let mut acc = Vec::with_capacity(mdns.len());
+            for dev in mdns {
+                merge_into_device_list(&mut acc, dev);
+            }
+            acc
+        }
+        (Err(_), Ok(avahi)) => {
+            let mut acc = Vec::with_capacity(avahi.len());
+            for dev in avahi {
+                merge_into_device_list(&mut acc, dev);
+            }
+            acc
+        }
+        (Err(e_mdns), Err(e_avahi)) => {
+            return Err(format!("mDNS: {e_mdns}; Avahi: {e_avahi}"));
+        }
+    };
+    merged.retain(|d| !d.is_macos_receiver());
+    Ok(merged)
+}
+
+async fn discover_receivers_combined_async(
+    timeout: Duration,
+) -> Result<Vec<DiscoveredDevice>, String> {
+    let (mdns_res, avahi_res) = tokio::join!(
+        discover_receivers_async(timeout, None),
+        discover_avahi_receivers(timeout),
+    );
+    combine_cli_discovery_backends(mdns_res, avahi_res)
+}
+
+async fn run_discover_async(
+    timeout: Duration,
+    direct_ip: Option<&str>,
+) -> Result<Vec<DiscoveredDevice>, String> {
+    if let Some(addr) = direct_ip {
+        let dev = probe_direct_ip_async(addr, timeout)
+            .await
+            .map_err(|e| format!("{e}"))?;
+        return Ok(filter_cli_discovered_devices(vec![dev], Some(addr)));
+    }
+    let devices = discover_receivers_combined_async(timeout).await?;
+    Ok(filter_cli_discovered_devices(devices, None))
+}
+
+fn filter_cli_discovered_devices(
+    devices: Vec<DiscoveredDevice>,
+    direct_ip: Option<&str>,
+) -> Vec<DiscoveredDevice> {
+    devices
+        .into_iter()
+        .filter(|d| {
+            if direct_ip.is_none()
+                || d.discovery_source == throwbeam_core::DiscoverySource::MdnsMulticast
+            {
+                !d.is_macos_receiver()
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn prompt_on_screen_pin(device: &DiscoveredDevice) -> Result<String, throwbeam_core::CoreError> {
+    print!(
+        "[ThrowBeam] Enter the 4-digit PIN displayed on '{}' ({}:{}): ",
+        device.name, device.ip, device.port
+    );
+    let _ = io::stdout().flush();
+    let mut input = String::new();
+    io::stdin().read_line(&mut input).map_err(|e| {
+        throwbeam_core::CoreError::InvalidArgument(format!("failed to read PIN from stdin: {e}"))
+    })?;
+    Ok(input.trim().to_string())
+}
+
+fn run() -> anyhow::Result<ExitCode> {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let cmd = match parse_cli_args(&raw_args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return Ok(ExitCode::from(2));
+        }
+    };
+
+    match cmd {
+        CliCommand::Version => {
+            println!("{}", cli_version_line());
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::Help => {
+            print_help();
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::Discover {
+            timeout_ms,
+            direct_ip,
+            parse_features,
+            json_output,
+        } => {
+            if let Some(feat_str) = parse_features {
+                match AirPlayFeatures::parse(&feat_str) {
+                    Ok(feat) => {
+                        if json_output {
+                            let info = serde_json::json!({
+                                "input": feat_str,
+                                "features_u64": feat.bits(),
+                                "features_hex": format!("0x{:016X}", feat.bits()),
+                                "screen_mirroring_bit7": feat.supports_screen_mirroring(),
+                                "audio_bit9": feat.supports_audio(),
+                                "redundant_audio_bit11": feat.supports_redundant_audio(),
+                                "alac_bit18": feat.supports_alac(),
+                                "aac_eld_bit19": feat.supports_aac_eld(),
+                                "coreutils_srp6a_bit38": feat.supports_coreutils_pairing(),
+                                "ptp_clock_bit41": feat.supports_ptp(),
+                                "screen_multi_hevc_bit42": feat.supports_screen_multi_hevc(),
+                            });
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&info)
+                                    .context("failed to serialize feature JSON")?
+                            );
+                        } else {
+                            println!(
+                                "Parsed 64-bit Features: 0x{:016X} ({})",
+                                feat.bits(),
+                                feat.bits()
+                            );
+                            println!(
+                                "  - Screen Mirroring (Bit 7):      {}",
+                                feat.supports_screen_mirroring()
+                            );
+                            println!(
+                                "  - Realtime Audio (Bit 9):        {}",
+                                feat.supports_audio()
+                            );
+                            println!(
+                                "  - RFC 2198 RED Audio (Bit 11):   {}",
+                                feat.supports_redundant_audio()
+                            );
+                            println!(
+                                "  - ALAC Lossless Audio (Bit 18):  {}",
+                                feat.supports_alac()
+                            );
+                            println!(
+                                "  - AAC-ELD Audio (Bit 19):        {}",
+                                feat.supports_aac_eld()
+                            );
+                            println!(
+                                "  - CoreUtils HAP SRP-6a (Bit 38): {}",
+                                feat.supports_coreutils_pairing()
+                            );
+                            println!("  - IEEE 1588 PTP Timing (Bit 41): {}", feat.supports_ptp());
+                            println!(
+                                "  - Multi-Screen / HEVC (Bit 42):  {}",
+                                feat.supports_screen_multi_hevc()
+                            );
+                        }
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to parse features string '{feat_str}': {e}");
+                        return Ok(ExitCode::from(1));
+                    }
+                }
+            }
+
+            let timeout = Duration::from_millis(timeout_ms);
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .context("failed to build Tokio runtime for discover")?;
+            match rt.block_on(run_discover_async(timeout, direct_ip.as_deref())) {
+                Ok(devices) => {
+                    if json_output {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&devices)
+                                .context("failed to serialize devices JSON")?
+                        );
+                    } else {
+                        let wifi = WifiLinkMetrics::read_from_proc();
+                        let codecs = probe_linux_h264_backends();
+                        println!(
+                            "[ThrowBeam] Host Link: wifi={} (iface='{}', RSSI={} dBm, quality={}/70 -> recommended={}) | Codecs={:?}",
+                            wifi.has_wifi,
+                            wifi.interface,
+                            wifi.signal_dbm,
+                            wifi.link_quality,
+                            wifi.recommended_initial_resolution(),
+                            codecs
+                        );
+                        print!("{}", format_discovered_devices_table(&devices));
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(e) => {
+                    eprintln!("Discovery error: {e}");
+                    Ok(ExitCode::from(1))
+                }
+            }
+        }
+        CliCommand::Pair {
+            target,
+            pin,
+            transient,
+            cred_file,
+        } => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .context("failed to build Tokio runtime for pair")?;
+            rt.block_on(run_pair_async(target, pin, transient, cred_file))
+        }
+        CliCommand::TestPattern {
+            target,
+            demo_sink,
+            duration_secs,
+            fps,
+            width,
+            height,
+            pattern,
+            audio,
+            pin,
+            transient,
+            cred_file,
+            tv_boost,
+        } => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .context("failed to build Tokio runtime for test-pattern")?;
+            rt.block_on(run_test_pattern_async(
+                target,
+                demo_sink,
+                duration_secs,
+                fps,
+                width,
+                height,
+                pattern,
+                audio,
+                pin,
+                transient,
+                cred_file,
+                tv_boost,
+            ))
+        }
+        CliCommand::AudioTargets => match list_audio_targets() {
+            Ok(targets) => {
+                if targets.is_empty() {
+                    println!("No active PipeWire Stream/Output/Audio playback nodes found.");
+                } else {
+                    println!(
+                        "{:<10} {:<8} {:<10} {:<24} BINARY",
+                        "SERIAL", "NODE_ID", "PID", "APP NAME"
+                    );
+                    println!("{}", "-".repeat(72));
+                    for t in targets {
+                        println!(
+                            "{:<10} {:<8} {:<10} {:<24} {}",
+                            t.object_serial,
+                            t.node_id,
+                            t.pid.map_or_else(|| "-".to_string(), |p| p.to_string()),
+                            t.app_name,
+                            t.binary.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(e) => {
+                eprintln!("Error listing PipeWire audio targets: {e}");
+                Ok(ExitCode::from(1))
+            }
+        },
+        CliCommand::Doctor {
+            bundle,
+            json_output,
+        } => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("failed to build Tokio runtime for doctor")?;
+            let report = rt.block_on(collect_doctor_report());
+            if json_output {
+                let json = serde_json::to_string_pretty(&report)
+                    .context("failed to serialize doctor report as JSON")?;
+                println!("{json}");
+            } else {
+                let _ = bundle; // default text view and --bundle both render the redacted bundle
+                print!("{}", report.render_bundle_text());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        CliCommand::Cast {
+            target,
+            demo_sink,
+            capture_mode,
+            audio_app,
+            fps,
+            encoder,
+            duration_secs,
+            pin,
+            transient,
+            cred_file,
+            no_restore_token,
+            tv_boost,
+        } => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("failed to build Tokio runtime for cast")?;
+            rt.block_on(run_cast_async(
+                target,
+                demo_sink,
+                capture_mode,
+                audio_app,
+                fps,
+                encoder,
+                duration_secs,
+                pin,
+                transient,
+                cred_file,
+                no_restore_token,
+                tv_boost,
+            ))
+        }
+    }
+}
+
+fn parse_virtual_display_spec(spec: &str) -> Result<CaptureTargetMode, String> {
+    let (dims_part, hz_part) = match spec.split_once('@') {
+        Some((d, h)) => (d, Some(h)),
+        None => (spec, None),
+    };
+    let (w_str, h_str) = dims_part
+        .split_once('x')
+        .or_else(|| dims_part.split_once('X'))
+        .ok_or_else(|| format!("invalid --virtual '{spec}': expected WxH or WxH@Hz"))?;
+    let width = w_str
+        .parse::<u32>()
+        .map_err(|e| format!("invalid virtual width '{w_str}': {e}"))?
+        .clamp(320, 3840);
+    let height = h_str
+        .parse::<u32>()
+        .map_err(|e| format!("invalid virtual height '{h_str}': {e}"))?
+        .clamp(240, 2160);
+    let refresh_hz = match hz_part {
+        Some(h) => h
+            .parse::<u32>()
+            .map_err(|e| format!("invalid virtual refresh rate '{h}': {e}"))?
+            .clamp(24, 60),
+        None => 60,
+    };
+    Ok(CaptureTargetMode::VirtualExtendedDisplay {
+        name: "ThrowBeam-Virtual-1".to_string(),
+        width,
+        height,
+        refresh_hz,
+    })
+}
+
+fn parse_audio_app_selector(audio_app: Option<&str>) -> Option<AudioIsolationTarget> {
+    match audio_app {
+        None => Some(AudioIsolationTarget::SystemMix {
+            mute_local_speakers: false,
+        }),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Some(AudioIsolationTarget::SystemMix {
+                    mute_local_speakers: false,
+                });
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if lower == "none" || lower == "muted" || lower == "off" {
+                return None;
+            }
+            if let Ok(pid) = trimmed.parse::<u32>() {
+                return Some(AudioIsolationTarget::ApplicationProcess {
+                    pid,
+                    binary_name: None,
+                });
+            }
+            Some(AudioIsolationTarget::ApplicationProcess {
+                pid: 0,
+                binary_name: Some(trimmed.to_string()),
+            })
+        }
+    }
+}
+
+async fn resolve_target_device_async(target: Option<&str>) -> Result<DiscoveredDevice, String> {
+    if let Some(addr) = target {
+        let dev = probe_direct_ip_async(addr, Duration::from_secs(3))
+            .await
+            .map_err(|e| format!("failed to probe target '{addr}': {e}"))?;
+        return validate_cli_target_device(dev);
+    }
+
+    let devices = discover_receivers_combined_async(Duration::from_millis(2500))
+        .await
+        .map_err(|e| format!("discovery failed: {e}"))?;
+    let mut dev = select_auto_discovered_target(devices)?;
+    if dev.realtime_audio_formats == 0 {
+        let addr_str = format!("{}:{}", dev.ip, dev.port);
+        if let Ok(probed) = probe_direct_ip_async(&addr_str, Duration::from_millis(600)).await {
+            dev.merge_from(&probed);
+        }
+    }
+    Ok(dev)
+}
+
+/// If an automatic `NtpWithPtpFallback` handshake stalls (or fails with a timeout error) while
+/// `ntp_timing_responses_sent() == 0` on a PTP-capable receiver (typically caused by a host
+/// firewall dropping inbound UDP `0xD2` probes), cleanly close and reconnect once using `PtpOnly`.
+const NTP_HANDSHAKE_STALL_FALLBACK_TIMEOUT: Duration = Duration::from_millis(3500);
+
+/// Hard upper bound on cumulative **network** handshake time (excluding interactive PIN input)
+/// across `connect_control`, handshake stepping, `supply_pin`, and any automatic `NTP -> PTP`
+/// retry so `throwbeam-cli cast` never hangs indefinitely during connecting.
+const OUTER_CONNECTING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Bounded best-effort `TEARDOWN` window when closing a stalled NTP client prior to reconnecting
+/// once in `PtpOnly` mode.
+const FALLBACK_STALLED_TEARDOWN_TIMEOUT: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Clone, Copy)]
+struct CliHandshakeTimeouts {
+    ntp_stall_fallback: Duration,
+    outer_connecting: Duration,
+    fallback_teardown: Duration,
+}
+
+impl CliHandshakeTimeouts {
+    const DEFAULT: Self = Self {
+        ntp_stall_fallback: NTP_HANDSHAKE_STALL_FALLBACK_TIMEOUT,
+        outer_connecting: OUTER_CONNECTING_HANDSHAKE_TIMEOUT,
+        fallback_teardown: FALLBACK_STALLED_TEARDOWN_TIMEOUT,
+    };
+}
+
+#[derive(Debug, Clone)]
+struct CliHandshakeBudget {
+    outer_limit: Duration,
+    ntp_fallback_limit: Duration,
+    total_network_elapsed: Duration,
+    attempt_network_elapsed: Duration,
+    active_since: Option<tokio::time::Instant>,
+}
+
+impl CliHandshakeBudget {
+    fn new(outer_limit: Duration, ntp_fallback_limit: Duration) -> Self {
+        Self {
+            outer_limit,
+            ntp_fallback_limit,
+            total_network_elapsed: Duration::ZERO,
+            attempt_network_elapsed: Duration::ZERO,
+            active_since: None,
+        }
+    }
+
+    fn resume_network(&mut self, now: tokio::time::Instant) {
+        if self.active_since.is_none() {
+            self.active_since = Some(now);
+        }
+    }
+
+    fn pause_for_pin(&mut self, now: tokio::time::Instant) {
+        if let Some(started) = self.active_since.take() {
+            let delta = now.saturating_duration_since(started);
+            self.total_network_elapsed = self.total_network_elapsed.saturating_add(delta);
+            self.attempt_network_elapsed = self.attempt_network_elapsed.saturating_add(delta);
+        }
+    }
+
+    fn reset_attempt(&mut self, now: tokio::time::Instant) {
+        if let Some(started) = self.active_since {
+            let delta = now.saturating_duration_since(started);
+            self.total_network_elapsed = self.total_network_elapsed.saturating_add(delta);
+            self.active_since = Some(now);
+        }
+        self.attempt_network_elapsed = Duration::ZERO;
+    }
+
+    fn total_elapsed(&self, now: tokio::time::Instant) -> Duration {
+        let live = self
+            .active_since
+            .map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
+        self.total_network_elapsed.saturating_add(live)
+    }
+
+    fn attempt_elapsed(&self, now: tokio::time::Instant) -> Duration {
+        let live = self
+            .active_since
+            .map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
+        self.attempt_network_elapsed.saturating_add(live)
+    }
+
+    fn remaining_outer(&self, now: tokio::time::Instant) -> Duration {
+        self.outer_limit.saturating_sub(self.total_elapsed(now))
+    }
+
+    fn remaining_ntp_fallback(&self, now: tokio::time::Instant) -> Duration {
+        self.ntp_fallback_limit
+            .saturating_sub(self.attempt_elapsed(now))
+    }
+
+    fn outer_deadline(&self, now: tokio::time::Instant) -> tokio::time::Instant {
+        now + self.remaining_outer(now)
+    }
+
+    fn next_deadline(
+        &self,
+        now: tokio::time::Instant,
+        watch_ntp_fallback: bool,
+    ) -> (tokio::time::Instant, bool) {
+        let rem_outer = self.remaining_outer(now);
+        if watch_ntp_fallback {
+            let rem_ntp = self.remaining_ntp_fallback(now);
+            if rem_ntp < rem_outer {
+                return (now + rem_ntp, true);
+            }
+        }
+        (now + rem_outer, false)
+    }
+}
+
+#[inline]
+fn is_cli_handshake_timeout_error(err: &CoreError) -> bool {
+    if matches!(
+        err,
+        CoreError::PairingFailed(_) | CoreError::Crypto(_) | CoreError::InvalidArgument(_)
+    ) {
+        return false;
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("timed out") || lower.contains("timeout")
+}
+
+#[inline]
+fn can_cli_fallback_to_ptp(
+    timing_pref: TimingProtocolPreference,
+    supports_ptp: bool,
+    fell_back_to_ptp: bool,
+    ntp_timing_responses_sent: u64,
+    pin_submitted_awaiting_pair: bool,
+) -> bool {
+    !pin_submitted_awaiting_pair
+        && timing_pref == TimingProtocolPreference::NtpWithPtpFallback
+        && supports_ptp
+        && !fell_back_to_ptp
+        && ntp_timing_responses_sent == 0
+}
+
+async fn best_effort_cli_teardown(
+    client: &mut TokioAirPlay2Client<AirPlay2Session, OsRng>,
+    timeout: Duration,
+) {
+    if client.protocol().is_closed() || timeout.is_zero() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    if matches!(
+        tokio::time::timeout_at(deadline, client.request_teardown()).await,
+        Ok(Ok(_))
+    ) {
+        while !client.protocol().is_closed() && tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, client.step()).await {
+                Ok(Ok(evs)) => {
+                    if evs.iter().any(|e| matches!(e, SessionEvent::Torndown)) {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+}
+
+struct CliConnectedHandshake {
+    client: TokioAirPlay2Client<AirPlay2Session, OsRng>,
+    video_cipher: MirrorCipherMode,
+    event_port: u16,
+    audio_data_port: u16,
+    audio_control_port: u16,
+    video_data_port: u16,
+    #[allow(dead_code)]
+    fell_back_to_ptp: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_and_drive_cli_handshake<FPin, PinFut>(
+    device: &DiscoveredDevice,
+    initial_auth: AirPlay2Auth,
+    initial_timing_pref: TimingProtocolPreference,
+    source_width: u32,
+    source_height: u32,
+    apply_tv_loudness_gain: bool,
+    client_epoch: tokio::time::Instant,
+    timeouts: CliHandshakeTimeouts,
+    mut prompt_pin: FPin,
+    mut on_paired: impl FnMut(DeviceCredential),
+) -> Result<CliConnectedHandshake, String>
+where
+    FPin: FnMut() -> PinFut,
+    PinFut: Future<Output = Result<String, String>>,
+{
+    let mut budget =
+        CliHandshakeBudget::new(timeouts.outer_connecting, timeouts.ntp_stall_fallback);
+    let mut current_auth = initial_auth;
+    let mut attempt_timing = initial_timing_pref;
+    let mut fell_back_to_ptp = false;
+    let idle_notify = tokio::sync::Notify::new();
+
+    'attempt: loop {
+        let now = tokio::time::Instant::now();
+        budget.resume_network(now);
+        if budget.remaining_outer(now).is_zero() {
+            return Err("Connection timed out waiting for receiver handshake".to_string());
+        }
+
+        let mut session_cfg = AirPlay2SessionConfig::new(device.clone(), current_auth.clone());
+        session_cfg.timing_protocol = attempt_timing;
+        session_cfg.source_width = source_width;
+        session_cfg.source_height = source_height;
+        session_cfg.paired_at_unix = current_unix_secs();
+        session_cfg.apply_tv_loudness_gain = apply_tv_loudness_gain;
+
+        let session = AirPlay2Session::new(session_cfg);
+        let mut client =
+            TokioAirPlay2Client::with_rng_and_epoch(device.ip, session, OsRng, client_epoch);
+        let mut pin_submitted_awaiting_pair = false;
+
+        let watch_fallback_connect = can_cli_fallback_to_ptp(
+            attempt_timing,
+            device.features.supports_ptp(),
+            fell_back_to_ptp,
+            client.protocol().ntp_timing_responses_sent(),
+            pin_submitted_awaiting_pair,
+        );
+        let (connect_deadline, _) =
+            budget.next_deadline(tokio::time::Instant::now(), watch_fallback_connect);
+
+        let mut pending_batch: Vec<SessionEvent> = match tokio::time::timeout_at(
+            connect_deadline,
+            client.connect_control(device.port),
+        )
+        .await
+        {
+            Ok(Ok(events)) => events,
+            Ok(Err(e)) => {
+                let now = tokio::time::Instant::now();
+                if is_cli_handshake_timeout_error(&e)
+                    && can_cli_fallback_to_ptp(
+                        attempt_timing,
+                        device.features.supports_ptp(),
+                        fell_back_to_ptp,
+                        client.protocol().ntp_timing_responses_sent(),
+                        pin_submitted_awaiting_pair,
+                    )
+                    && !budget.remaining_outer(now).is_zero()
+                {
+                    println!(
+                            "[ThrowBeam] NTP handshake connect timed out ({e}); retrying once with PTP timing..."
+                        );
+                    fell_back_to_ptp = true;
+                    attempt_timing = TimingProtocolPreference::PtpOnly;
+                    budget.reset_attempt(tokio::time::Instant::now());
+                    continue 'attempt;
+                }
+                return Err(format!("Failed to connect control channel: {e}"));
+            }
+            Err(_elapsed) => {
+                let now = tokio::time::Instant::now();
+                if can_cli_fallback_to_ptp(
+                    attempt_timing,
+                    device.features.supports_ptp(),
+                    fell_back_to_ptp,
+                    client.protocol().ntp_timing_responses_sent(),
+                    pin_submitted_awaiting_pair,
+                ) && !budget.remaining_outer(now).is_zero()
+                {
+                    println!(
+                            "[ThrowBeam] NTP handshake connect stalled after {:.1}s (0 NTP responses); retrying once with PTP timing...",
+                            timeouts.ntp_stall_fallback.as_secs_f32()
+                        );
+                    fell_back_to_ptp = true;
+                    attempt_timing = TimingProtocolPreference::PtpOnly;
+                    budget.reset_attempt(tokio::time::Instant::now());
+                    continue 'attempt;
+                }
+                return Err("Connection timed out waiting for receiver control channel".to_string());
+            }
+        };
+
+        loop {
+            let mut pin_requested = false;
+            let mut ready_info: Option<(MirrorCipherMode, u16, u16, u16, u16)> = None;
+            while let Some(ev) = client.pop_event() {
+                pending_batch.push(ev);
+            }
+            for ev in pending_batch.drain(..) {
+                match ev {
+                    SessionEvent::Paired(cred) => {
+                        on_paired(cred.clone());
+                        current_auth = AirPlay2Auth::PairedCredential(cred);
+                        pin_submitted_awaiting_pair = false;
+                        budget.reset_attempt(tokio::time::Instant::now());
+                    }
+                    SessionEvent::PinRequired => {
+                        pin_requested = true;
+                    }
+                    SessionEvent::StreamingReady {
+                        video_cipher,
+                        event_port,
+                        audio_data_port,
+                        audio_control_port,
+                        video_data_port,
+                    } => {
+                        ready_info = Some((
+                            video_cipher,
+                            event_port,
+                            audio_data_port,
+                            audio_control_port,
+                            video_data_port,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some((
+                video_cipher,
+                event_port,
+                audio_data_port,
+                audio_control_port,
+                video_data_port,
+            )) = ready_info
+            {
+                return Ok(CliConnectedHandshake {
+                    client,
+                    video_cipher,
+                    event_port,
+                    audio_data_port,
+                    audio_control_port,
+                    video_data_port,
+                    fell_back_to_ptp,
+                });
+            }
+
+            if pin_requested {
+                // Pause network handshake budget while waiting for interactive CLI PIN input!
+                budget.pause_for_pin(tokio::time::Instant::now());
+                let entered_pin = match prompt_pin().await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        best_effort_cli_teardown(&mut client, timeouts.fallback_teardown).await;
+                        return Err(e);
+                    }
+                };
+
+                let resume_now = tokio::time::Instant::now();
+                budget.resume_network(resume_now);
+                if budget.remaining_outer(resume_now).is_zero() {
+                    best_effort_cli_teardown(&mut client, timeouts.fallback_teardown).await;
+                    return Err("Connection timed out waiting for receiver handshake".to_string());
+                }
+
+                if matches!(current_auth, AirPlay2Auth::InteractiveOnScreenPin) {
+                    pin_submitted_awaiting_pair = true;
+                }
+                let supply_deadline = budget.outer_deadline(resume_now);
+                match tokio::time::timeout_at(supply_deadline, client.supply_pin(entered_pin)).await
+                {
+                    Ok(Ok(evs)) => {
+                        pending_batch.extend(evs);
+                        continue;
+                    }
+                    Ok(Err(e)) => {
+                        while let Some(ev) = client.pop_event() {
+                            if let SessionEvent::Paired(cred) = ev {
+                                on_paired(cred);
+                            }
+                        }
+                        return Err(format!("PIN submission failed: {e}"));
+                    }
+                    Err(_elapsed) => {
+                        return Err(
+                            "Connection timed out while verifying PIN with receiver".to_string()
+                        );
+                    }
+                }
+            }
+
+            let step_now = tokio::time::Instant::now();
+            if budget.remaining_outer(step_now).is_zero() {
+                best_effort_cli_teardown(&mut client, timeouts.fallback_teardown).await;
+                return Err("Connection timed out waiting for receiver handshake".to_string());
+            }
+
+            let watch_ntp_fallback = can_cli_fallback_to_ptp(
+                attempt_timing,
+                device.features.supports_ptp(),
+                fell_back_to_ptp,
+                client.protocol().ntp_timing_responses_sent(),
+                pin_submitted_awaiting_pair,
+            );
+            let outer_deadline = budget.outer_deadline(step_now);
+            let (step_deadline, is_ntp_fallback_deadline) =
+                budget.next_deadline(step_now, watch_ntp_fallback);
+            let hard_deadline = if is_ntp_fallback_deadline {
+                (step_deadline + Duration::from_millis(50)).min(outer_deadline)
+            } else {
+                outer_deadline
+            };
+
+            let step_res = tokio::time::timeout_at(
+                hard_deadline,
+                client.step_with_notifiers(&idle_notify, &idle_notify, Some(step_deadline)),
+            )
+            .await;
+
+            match step_res {
+                Ok(Ok(ClientStepWake::Events(evs))) => {
+                    pending_batch.extend(evs);
+                }
+                Ok(Ok(ClientStepWake::AudioNotified | ClientStepWake::VideoNotified)) => {}
+                Ok(Ok(ClientStepWake::ExternalDeadline)) => {
+                    while let Some(ev) = client.pop_event() {
+                        if let SessionEvent::Paired(cred) = ev {
+                            on_paired(cred.clone());
+                            current_auth = AirPlay2Auth::PairedCredential(cred);
+                            pin_submitted_awaiting_pair = false;
+                        }
+                    }
+
+                    let now = tokio::time::Instant::now();
+                    if is_ntp_fallback_deadline
+                        && can_cli_fallback_to_ptp(
+                            attempt_timing,
+                            device.features.supports_ptp(),
+                            fell_back_to_ptp,
+                            client.protocol().ntp_timing_responses_sent(),
+                            pin_submitted_awaiting_pair,
+                        )
+                        && !budget.remaining_outer(now).is_zero()
+                    {
+                        println!(
+                            "[ThrowBeam] NTP timing handshake stalled after {:.1}s (0 NTP responses); retrying once with PTP timing...",
+                            budget.attempt_elapsed(now).as_secs_f32()
+                        );
+                        best_effort_cli_teardown(&mut client, timeouts.fallback_teardown).await;
+                        fell_back_to_ptp = true;
+                        attempt_timing = TimingProtocolPreference::PtpOnly;
+                        budget.reset_attempt(tokio::time::Instant::now());
+                        continue 'attempt;
+                    }
+
+                    if budget.remaining_outer(now).is_zero() {
+                        best_effort_cli_teardown(&mut client, timeouts.fallback_teardown).await;
+                        return Err(
+                            "Connection timed out waiting for receiver handshake".to_string()
+                        );
+                    }
+                }
+                Ok(Err(e)) => {
+                    while let Some(ev) = client.pop_event() {
+                        if let SessionEvent::Paired(cred) = ev {
+                            on_paired(cred.clone());
+                            current_auth = AirPlay2Auth::PairedCredential(cred);
+                            pin_submitted_awaiting_pair = false;
+                        }
+                    }
+                    let now = tokio::time::Instant::now();
+                    if is_cli_handshake_timeout_error(&e)
+                        && can_cli_fallback_to_ptp(
+                            attempt_timing,
+                            device.features.supports_ptp(),
+                            fell_back_to_ptp,
+                            client.protocol().ntp_timing_responses_sent(),
+                            pin_submitted_awaiting_pair,
+                        )
+                        && !budget.remaining_outer(now).is_zero()
+                    {
+                        println!(
+                            "[ThrowBeam] NTP timing handshake timed out ({e}; 0 NTP responses); retrying once with PTP timing..."
+                        );
+                        best_effort_cli_teardown(&mut client, timeouts.fallback_teardown).await;
+                        fell_back_to_ptp = true;
+                        attempt_timing = TimingProtocolPreference::PtpOnly;
+                        budget.reset_attempt(tokio::time::Instant::now());
+                        continue 'attempt;
+                    }
+                    return Err(format!("Session handshake failed: {e}"));
+                }
+                Err(_elapsed) => {
+                    while let Some(ev) = client.pop_event() {
+                        if let SessionEvent::Paired(cred) = ev {
+                            on_paired(cred.clone());
+                            current_auth = AirPlay2Auth::PairedCredential(cred);
+                            pin_submitted_awaiting_pair = false;
+                        }
+                    }
+                    let now = tokio::time::Instant::now();
+                    if is_ntp_fallback_deadline
+                        && can_cli_fallback_to_ptp(
+                            attempt_timing,
+                            device.features.supports_ptp(),
+                            fell_back_to_ptp,
+                            client.protocol().ntp_timing_responses_sent(),
+                            pin_submitted_awaiting_pair,
+                        )
+                        && !budget.remaining_outer(now).is_zero()
+                    {
+                        println!(
+                            "[ThrowBeam] NTP timing handshake stalled after {:.1}s (0 NTP responses); retrying once with PTP timing...",
+                            budget.attempt_elapsed(now).as_secs_f32()
+                        );
+                        fell_back_to_ptp = true;
+                        attempt_timing = TimingProtocolPreference::PtpOnly;
+                        budget.reset_attempt(tokio::time::Instant::now());
+                        continue 'attempt;
+                    }
+                    return Err("Connection timed out waiting for receiver handshake".to_string());
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliPairOutcome {
+    TransientVerified,
+    Paired(DeviceCredential),
+}
+
+async fn drive_cli_pair_only<FPin, PinFut>(
+    device: &DiscoveredDevice,
+    auth: AirPlay2Auth,
+    outer_timeout: Duration,
+    mut prompt_pin: FPin,
+) -> Result<CliPairOutcome, String>
+where
+    FPin: FnMut() -> PinFut,
+    PinFut: Future<Output = Result<String, String>>,
+{
+    let is_transient = matches!(auth, AirPlay2Auth::TransientPin3939);
+    let mut budget = CliHandshakeBudget::new(outer_timeout, outer_timeout);
+    let now = tokio::time::Instant::now();
+    budget.resume_network(now);
+    if budget.remaining_outer(now).is_zero() {
+        return Err("Pairing timed out waiting for receiver handshake".to_string());
+    }
+
+    let mut session_cfg = AirPlay2SessionConfig::new(device.clone(), auth);
+    session_cfg.pair_only = true;
+    session_cfg.paired_at_unix = current_unix_secs();
+
+    let session = AirPlay2Session::new(session_cfg);
+    let mut client = TokioAirPlay2Client::with_rng_and_epoch(device.ip, session, OsRng, now);
+
+    let connect_deadline = budget.outer_deadline(tokio::time::Instant::now());
+    let mut pending_batch: Vec<SessionEvent> = match tokio::time::timeout_at(
+        connect_deadline,
+        client.connect_control(device.port),
+    )
+    .await
+    {
+        Ok(Ok(events)) => events,
+        Ok(Err(e)) => return Err(format!("{e}")),
+        Err(_elapsed) => {
+            return Err("Pairing timed out waiting for receiver control channel".to_string());
+        }
+    };
+
+    let mut paired_cred: Option<DeviceCredential> = None;
+    let mut torndown = false;
+
+    loop {
+        let mut pin_requested = false;
+        while let Some(ev) = client.pop_event() {
+            pending_batch.push(ev);
+        }
+        for ev in pending_batch.drain(..) {
+            match ev {
+                SessionEvent::Paired(cred) => {
+                    paired_cred = Some(cred);
+                }
+                SessionEvent::PinRequired => {
+                    pin_requested = true;
+                }
+                SessionEvent::Torndown => {
+                    torndown = true;
+                }
+                _ => {}
+            }
+        }
+
+        if torndown || client.protocol().is_closed() {
+            if let Some(cred) = paired_cred {
+                return Ok(CliPairOutcome::Paired(cred));
+            }
+            if is_transient {
+                return Ok(CliPairOutcome::TransientVerified);
+            }
+            return Err("Receiver closed control channel before pairing completed".to_string());
+        }
+
+        if pin_requested {
+            // Pause network handshake budget while waiting for interactive CLI PIN input.
+            budget.pause_for_pin(tokio::time::Instant::now());
+            let entered_pin = prompt_pin().await?;
+
+            let resume_now = tokio::time::Instant::now();
+            budget.resume_network(resume_now);
+            if budget.remaining_outer(resume_now).is_zero() {
+                return Err("Pairing timed out waiting for receiver handshake".to_string());
+            }
+
+            let supply_deadline = budget.outer_deadline(resume_now);
+            match tokio::time::timeout_at(supply_deadline, client.supply_pin(entered_pin)).await {
+                Ok(Ok(evs)) => {
+                    pending_batch.extend(evs);
+                    continue;
+                }
+                Ok(Err(e)) => return Err(format!("PIN submission failed: {e}")),
+                Err(_elapsed) => {
+                    return Err("Pairing timed out while verifying PIN with receiver".to_string());
+                }
+            }
+        }
+
+        let step_now = tokio::time::Instant::now();
+        if budget.remaining_outer(step_now).is_zero() {
+            return Err("Pairing timed out waiting for receiver response".to_string());
+        }
+        let step_deadline = budget.outer_deadline(step_now);
+        match tokio::time::timeout_at(step_deadline, client.step()).await {
+            Ok(Ok(evs)) => pending_batch.extend(evs),
+            Ok(Err(e)) => return Err(format!("{e}")),
+            Err(_elapsed) => {
+                return Err("Pairing timed out waiting for receiver response".to_string());
+            }
+        }
+    }
+}
+
+async fn run_pair_async(
+    target: Option<String>,
+    pin: Option<String>,
+    transient: bool,
+    cred_file: Option<String>,
+) -> anyhow::Result<ExitCode> {
+    let device = match resolve_target_device_async(target.as_deref()).await {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return Ok(ExitCode::from(1));
+        }
+    };
+    println!(
+        "[ThrowBeam] Target: '{}' ({}) at {}:{} | statusFlags=0x{:X} (requires_pin={})",
+        device.name,
+        device.model,
+        device.ip,
+        device.port,
+        device.status_flags.bits(),
+        device.requires_pairing()
+    );
+
+    let auth = if transient {
+        AirPlay2Auth::TransientPin3939
+    } else if let Some(explicit_pin) = pin {
+        AirPlay2Auth::ExplicitPin(explicit_pin)
+    } else {
+        println!("[ThrowBeam] Requesting 4-digit on-screen PIN via POST /pair-pin-start...");
+        AirPlay2Auth::InteractiveOnScreenPin
+    };
+
+    let outcome = drive_cli_pair_only(&device, auth, OUTER_CONNECTING_HANDSHAKE_TIMEOUT, || {
+        let dev_clone = device.clone();
+        async move {
+            tokio::task::spawn_blocking(move || prompt_on_screen_pin(&dev_clone))
+                .await
+                .map_err(|e| format!("PIN prompt task failed: {e}"))?
+                .map_err(|e| format!("PIN prompt failed: {e}"))
+        }
+    })
+    .await;
+
+    match outcome {
+        Ok(CliPairOutcome::TransientVerified) => {
+            println!("[ThrowBeam] Transient PIN 3939 pairing (M1-M4) verified OK!");
+            Ok(ExitCode::SUCCESS)
+        }
+        Ok(CliPairOutcome::Paired(mut cred)) => {
+            cred.device_name = device.name.clone();
+            let vault_path = cred_file
+                .map(PathBuf::from)
+                .unwrap_or_else(CredentialVault::default_path);
+            let mut vault = CredentialVault::load(&vault_path).unwrap_or_default();
+            let endpoint_alias = format!("{}:{}", device.ip, device.port);
+            vault.put(cred.clone(), Some(&endpoint_alias));
+            if device.id != cred.device_id {
+                vault.put(cred.clone(), Some(&device.id));
+            }
+            if let Err(e) = vault.save(&vault_path) {
+                eprintln!(
+                    "Failed to save credentials to '{}': {e}",
+                    vault_path.display()
+                );
+                return Ok(ExitCode::from(1));
+            }
+            println!(
+                "[ThrowBeam] Paired successfully with '{}' (accessory_id={}, client_uuid={})",
+                device.name, cred.device_id, cred.client_uuid
+            );
+            println!(
+                "[ThrowBeam] Saved Ed25519 credentials to {}",
+                vault_path.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(e) => {
+            if transient {
+                eprintln!("Transient pairing failed: {e}");
+            } else {
+                eprintln!("Pairing failed: {e}");
+            }
+            Ok(ExitCode::from(1))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_test_pattern_async(
+    target: Option<String>,
+    demo_sink: bool,
+    duration_secs: u64,
+    fps: u32,
+    width: u32,
+    height: u32,
+    pattern: String,
+    audio: String,
+    pin: Option<String>,
+    transient: bool,
+    cred_file: Option<String>,
+    tv_boost: bool,
+) -> anyhow::Result<ExitCode> {
+    let demo_receiver = if demo_sink {
+        match DemoLoopbackReceiver::start().await {
+            Ok(rx) => {
+                println!(
+                    "[ThrowBeam] Started in-process Loopback Demo Sink on {}",
+                    rx.control_addr()
+                );
+                Some(rx)
+            }
+            Err(e) => {
+                eprintln!("Error: failed to start Loopback Demo Sink: {e}");
+                return Ok(ExitCode::from(1));
+            }
+        }
+    } else {
+        None
+    };
+
+    let device = if let Some(ref demo) = demo_receiver {
+        demo.discovered_device()
+    } else {
+        match resolve_target_device_async(target.as_deref()).await {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return Ok(ExitCode::from(1));
+            }
+        }
+    };
+
+    let style = match pattern.to_ascii_lowercase().as_str() {
+        "gray" | "i16x16" | "compact" => SyntheticPatternStyle::CompactGrayI16x16,
+        _ => SyntheticPatternStyle::AnimatedColorBarsIPcm,
+    };
+    let audio_enabled = audio != "none";
+
+    println!(
+        "[ThrowBeam] Target: '{}' ({}) at {}:{} | id={} | statusFlags=0x{:X}",
+        device.name,
+        device.model,
+        device.ip,
+        device.port,
+        device.id,
+        device.status_flags.bits()
+    );
+
+    let vault_path = cred_file
+        .map(PathBuf::from)
+        .unwrap_or_else(CredentialVault::default_path);
+    let mut vault = CredentialVault::load(&vault_path).unwrap_or_default();
+    let endpoint_alias = format!("{}:{}", device.ip, device.port);
+
+    let auth = if let Some(ref demo) = demo_receiver {
+        println!("[ThrowBeam] Auth mode: Loopback Pair-Verify (V1-V4) with ephemeral demo keypair");
+        AirPlay2Auth::PairedCredential(demo.paired_credential())
+    } else if transient {
+        println!("[ThrowBeam] Auth mode: Transient HAP SRP-6a (PIN 3939)");
+        AirPlay2Auth::TransientPin3939
+    } else if let Some(stored) = vault
+        .get(&device.id)
+        .or_else(|| vault.get(&endpoint_alias))
+        .cloned()
+    {
+        println!(
+            "[ThrowBeam] Auth mode: Pair-Verify (V1-V4) using cached credentials from {}",
+            vault_path.display()
+        );
+        AirPlay2Auth::PairedCredential(stored)
+    } else if let Some(explicit_pin) = pin {
+        println!("[ThrowBeam] Auth mode: Explicit PIN Pair-Setup (M1-M6) -> Pair-Verify");
+        AirPlay2Auth::ExplicitPin(explicit_pin)
+    } else if !device.requires_pairing() {
+        println!(
+            "[ThrowBeam] Receiver does not require PIN; using Transient HAP SRP-6a (PIN 3939)"
+        );
+        AirPlay2Auth::TransientPin3939
+    } else {
+        println!(
+            "[ThrowBeam] Receiver requires PIN and no cached credential found; triggering POST /pair-pin-start..."
+        );
+        AirPlay2Auth::InteractiveOnScreenPin
+    };
+
+    // Validate initial synthetic frame dimensions before handshake and paired CodecData + IDR loop.
+    let first = build_synthetic_h264_test_frame(width, height, 0, style);
+    let initial_timing_pref = std::env::var("THROWBEAM_TIMING_PROTOCOL")
+        .ok()
+        .and_then(|val| TimingProtocolPreference::parse_str(&val))
+        .unwrap_or(TimingProtocolPreference::NtpWithPtpFallback);
+    let client_epoch = tokio::time::Instant::now();
+
+    let connected = match connect_and_drive_cli_handshake(
+        &device,
+        auth,
+        initial_timing_pref,
+        first.width,
+        first.height,
+        tv_boost,
+        client_epoch,
+        CliHandshakeTimeouts::DEFAULT,
+        || {
+            let dev_clone = device.clone();
+            async move {
+                tokio::task::spawn_blocking(move || prompt_on_screen_pin(&dev_clone))
+                    .await
+                    .map_err(|e| format!("PIN prompt task failed: {e}"))?
+                    .map_err(|e| format!("PIN prompt failed: {e}"))
+            }
+        },
+        |mut cred| {
+            cred.device_name = device.name.clone();
+            vault.put(cred.clone(), Some(&endpoint_alias));
+            if device.id != cred.device_id {
+                vault.put(cred, Some(&device.id));
+            }
+            let _ = vault.save(&vault_path);
+        },
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("[ThrowBeam] Connection / RTSP SETUP failed: {msg}");
+            if let Some(demo) = demo_receiver {
+                demo.shutdown().await;
+            }
+            return Ok(ExitCode::from(1));
+        }
+    };
+
+    let mut client = connected.client;
+    client
+        .protocol_mut()
+        .set_source_dimensions(first.width, first.height);
+    let negotiated_sr = client.protocol().audio_sample_rate();
+    let timing_tag = match client.protocol().timing_mode() {
+        Some(throwbeam_core::TimingMode::Ntp | throwbeam_core::TimingMode::NtpFallback) => {
+            "NTP 0xD4"
+        }
+        Some(throwbeam_core::TimingMode::Ptp | throwbeam_core::TimingMode::PtpConfirmed) => {
+            "PTP 0xD7"
+        }
+        None => "Syncing",
+    };
+    println!(
+        "[ThrowBeam] Session ACTIVE (sans-I/O Tokio)! cipher={} | audio={} | clockID=0x{:016X} | eventPort={} | audioDataPort={} | audioCtrlPort={} ({}) | videoDataPort={}",
+        connected.video_cipher.as_str(),
+        client.protocol().negotiated_audio_codec().label(tv_boost),
+        client.protocol().clock_id(),
+        connected.event_port,
+        connected.audio_data_port,
+        connected.audio_control_port,
+        timing_tag,
+        connected.video_data_port
+    );
+
+    println!(
+        "[ThrowBeam] Streaming synthetic H.264 ({}x{} @ {} fps, style={:?}, audio={}) for {}s...",
+        first.width, first.height, fps, style, audio, duration_secs
+    );
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_sig = Arc::clone(&shutdown);
+    let ctrl_c_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            shutdown_sig.store(true, Ordering::Release);
+        }
+    });
+
+    let handle_events = |events: Vec<SessionEvent>, shutdown_flag: &AtomicBool| {
+        for ev in events {
+            match ev {
+                SessionEvent::TimingNegotiated { mode, clock_id } => {
+                    println!(
+                        "[ThrowBeam] Timing mode updated: {mode:?} (clockID=0x{clock_id:016X})"
+                    );
+                }
+                SessionEvent::Torndown => {
+                    println!("[ThrowBeam] Receiver ended session cleanly.");
+                    shutdown_flag.store(true, Ordering::Release);
+                }
+                _ => {}
+            }
+        }
+    };
+
+    let start = tokio::time::Instant::now();
+    let total_dur = Duration::from_secs(duration_secs.max(1));
+    let end_at = start + total_dur;
+    let frame_interval = Duration::from_micros(1_000_000 / (fps.max(1) as u64));
+    let mut next_frame_at = start;
+    let mut next_audio_at = start;
+    let mut next_log_at = start + Duration::from_secs(2);
+    let mut frame_idx = 0u32;
+    let mut audio_frame_idx = 0u64;
+    let mut tone_gen = StereoTestToneGenerator::with_sample_rate(negotiated_sr);
+    let mut stream_err: Option<String> = None;
+
+    while !shutdown.load(Ordering::Acquire) && !client.protocol().is_closed() {
+        let now = tokio::time::Instant::now();
+        if now >= end_at {
+            break;
+        }
+
+        if now >= next_log_at {
+            let v_stats = client.protocol().video_stats();
+            let a_stats = client.protocol().audio_stats();
+            let fb_count = client.protocol().rtsp().map_or(0, |r| r.feedback_count());
+            let sync_pkts = client
+                .protocol()
+                .clock_sync()
+                .map_or(0, |c| c.packets_sent());
+            println!(
+                "[ThrowBeam] Heartbeat OK | frames={} bytes={} audio_pkts={} nacks={} retransmits={} feedback={} avg_write={}us ptp_pkts={}",
+                v_stats.frames_sent,
+                v_stats.bytes_sent,
+                a_stats.packets_sent,
+                a_stats.nacks_received,
+                a_stats.retransmits_sent,
+                fb_count,
+                v_stats.avg_write_latency_us,
+                sync_pkts
+            );
+            next_log_at = now + Duration::from_secs(2);
+        }
+
+        if audio_enabled && now >= next_audio_at {
+            let generated = tone_gen.next_frame();
+            match client
+                .send_audio_frame(
+                    &generated.payload,
+                    generated.format == AudioFormat::PcmS16Le,
+                )
+                .await
+            {
+                Ok(events) => {
+                    if !events.is_empty() {
+                        handle_events(events, &shutdown);
+                    }
+                }
+                Err(e) => {
+                    stream_err = Some(format!(
+                        "[ThrowBeam] Audio frame write failed at frame {audio_frame_idx}: {e}"
+                    ));
+                    break;
+                }
+            }
+            audio_frame_idx = audio_frame_idx.wrapping_add(1);
+            let next_audio_ns =
+                (audio_frame_idx as u128 * ALAC_FRAME_SAMPLES as u128 * 1_000_000_000)
+                    / negotiated_sr as u128;
+            next_audio_at = start + Duration::from_nanos(next_audio_ns as u64);
+        }
+
+        if shutdown.load(Ordering::Acquire) || client.protocol().is_closed() {
+            break;
+        }
+
+        if now >= next_frame_at {
+            let f = build_synthetic_h264_test_frame(width, height, frame_idx, style);
+            let now_ns = client.now_ns();
+            if let Err(e) =
+                client
+                    .protocol_mut()
+                    .send_codec_data_for_pts(now_ns, now_ns, &f.avcc_record())
+            {
+                stream_err = Some(format!(
+                    "[ThrowBeam] avcC CodecData framing failed at frame {frame_idx}: {e}"
+                ));
+                break;
+            }
+            let au = f.avcc_idr_au();
+            match client
+                .send_video_frame(&au, true, now_ns, f.width, f.height)
+                .await
+            {
+                Ok(events) => {
+                    if !events.is_empty() {
+                        handle_events(events, &shutdown);
+                    }
+                }
+                Err(e) => {
+                    stream_err = Some(format!(
+                        "[ThrowBeam] Video frame write failed at frame {frame_idx}: {e}"
+                    ));
+                    break;
+                }
+            }
+            frame_idx = frame_idx.wrapping_add(1);
+            next_frame_at += frame_interval;
+        }
+
+        if shutdown.load(Ordering::Acquire) || client.protocol().is_closed() {
+            break;
+        }
+
+        let step_now = tokio::time::Instant::now();
+        let mut wake_at = end_at
+            .min(next_log_at)
+            .min(next_frame_at)
+            .min(step_now + Duration::from_millis(250));
+        if audio_enabled {
+            wake_at = wake_at.min(next_audio_at);
+        }
+
+        match tokio::time::timeout_at(wake_at, client.step()).await {
+            Ok(Ok(events)) => {
+                if !events.is_empty() {
+                    handle_events(events, &shutdown);
+                }
+            }
+            Ok(Err(e)) => {
+                stream_err = Some(format!("[ThrowBeam] Transport loop error: {e}"));
+                break;
+            }
+            Err(_elapsed) => {}
+        }
+    }
+
+    ctrl_c_task.abort();
+
+    if let Some(err_msg) = stream_err {
+        eprintln!("{err_msg}");
+        best_effort_cli_teardown(&mut client, Duration::from_secs(2)).await;
+        if let Some(demo) = demo_receiver {
+            demo.shutdown().await;
+        }
+        return Ok(ExitCode::from(1));
+    }
+
+    println!("[ThrowBeam] Sending Dual TEARDOWN...");
+    best_effort_cli_teardown(&mut client, Duration::from_secs(2)).await;
+
+    let v_stats = client.protocol().video_stats();
+    let a_stats = client.protocol().audio_stats();
+    let fb_count = client.protocol().rtsp().map_or(0, |r| r.feedback_count());
+    let sync_sent = client
+        .protocol()
+        .clock_sync()
+        .map_or(0, |c| c.packets_sent());
+
+    if let Some(demo) = demo_receiver {
+        let demo_snap = demo.stats().snapshot();
+        println!(
+            "[ThrowBeam] Loopback Demo Sink verified: rx_v_frames={} (kf={}), rx_v_bytes={}, rx_a_pkts={}, rx_feedback={}, rx_teardowns={}",
+            demo_snap.video_frames_received,
+            demo_snap.video_keyframes_received,
+            demo_snap.video_bytes_received,
+            demo_snap.audio_packets_received,
+            demo_snap.feedback_heartbeats_received,
+            demo_snap.teardowns_received
+        );
+        demo.shutdown().await;
+    }
+
+    println!(
+        "[ThrowBeam] Clean shutdown complete! Summary: frames_sent={}, keyframes={}, bytes_sent={}, audio_packets_sent={}, nacks={}, retransmits={}, heartbeats={}, ptp_time_announce={}, avg_write_us={}",
+        v_stats.frames_sent,
+        v_stats.keyframes_sent,
+        v_stats.bytes_sent,
+        a_stats.packets_sent,
+        a_stats.nacks_received,
+        a_stats.retransmits_sent,
+        fb_count,
+        sync_sent,
+        v_stats.avg_write_latency_us
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_cast_async(
+    target: Option<String>,
+    demo_sink: bool,
+    capture_mode: CaptureTargetMode,
+    audio_app: Option<String>,
+    fps: u32,
+    encoder: EncoderPreference,
+    duration_secs: Option<u64>,
+    pin: Option<String>,
+    transient: bool,
+    cred_file: Option<String>,
+    no_restore_token: bool,
+    tv_boost: bool,
+) -> anyhow::Result<ExitCode> {
+    let demo_receiver = if demo_sink {
+        match DemoLoopbackReceiver::start().await {
+            Ok(rx) => {
+                println!(
+                    "[ThrowBeam] Started in-process Loopback Demo Sink on {}",
+                    rx.control_addr()
+                );
+                Some(rx)
+            }
+            Err(e) => {
+                eprintln!("Error: failed to start Loopback Demo Sink: {e}");
+                return Ok(ExitCode::from(1));
+            }
+        }
+    } else {
+        None
+    };
+
+    let device = if let Some(ref demo) = demo_receiver {
+        demo.discovered_device()
+    } else {
+        match resolve_target_device_async(target.as_deref()).await {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return Ok(ExitCode::from(1));
+            }
+        }
+    };
+
+    println!(
+        "[ThrowBeam] Target: '{}' ({}) at {}:{} | id={} | statusFlags=0x{:X} | keepAliveStatsBody={}",
+        device.name,
+        device.model,
+        device.ip,
+        device.port,
+        device.id,
+        device.status_flags.bits(),
+        device.keep_alive_send_stats_as_body
+    );
+
+    let vault_path = cred_file
+        .map(PathBuf::from)
+        .unwrap_or_else(CredentialVault::default_path);
+    let mut vault = CredentialVault::load(&vault_path).unwrap_or_default();
+    let endpoint_alias = format!("{}:{}", device.ip, device.port);
+
+    let auth = if let Some(ref demo) = demo_receiver {
+        println!("[ThrowBeam] Auth mode: Loopback Pair-Verify (V1-V4) with ephemeral demo keypair");
+        AirPlay2Auth::PairedCredential(demo.paired_credential())
+    } else if transient {
+        println!("[ThrowBeam] Auth mode: Transient HAP SRP-6a (PIN 3939)");
+        AirPlay2Auth::TransientPin3939
+    } else if let Some(stored) = vault
+        .get(&device.id)
+        .or_else(|| vault.get(&endpoint_alias))
+        .cloned()
+    {
+        println!(
+            "[ThrowBeam] Auth mode: Pair-Verify (V1-V4) using cached credentials from {}",
+            vault_path.display()
+        );
+        AirPlay2Auth::PairedCredential(stored)
+    } else if let Some(explicit_pin) = pin {
+        println!("[ThrowBeam] Auth mode: Explicit PIN Pair-Setup (M1-M6) -> Pair-Verify");
+        AirPlay2Auth::ExplicitPin(explicit_pin)
+    } else if !device.requires_pairing() {
+        println!("[ThrowBeam] Auth mode: Transient HAP SRP-6a (PIN 3939)");
+        AirPlay2Auth::TransientPin3939
+    } else {
+        println!("[ThrowBeam] Auth mode: Interactive on-screen PIN (POST /pair-pin-start)");
+        AirPlay2Auth::InteractiveOnScreenPin
+    };
+
+    // Anchor a single shared CLOCK_MONOTONIC epoch for both capture and TokioAirPlay2Client
+    let client_epoch = tokio::time::Instant::now();
+    let clock_base = Arc::new(MonotonicClockBase::now());
+
+    let audio_target = parse_audio_app_selector(audio_app.as_deref());
+    let target_audio_sr = device.preferred_realtime_sample_rate();
+    let virtual_sink_description = {
+        let trimmed = device.name.trim();
+        (!trimmed.is_empty()).then(|| format!("ThrowBeam ({trimmed})"))
+    };
+    let pipeline_cfg = LinuxCastPipelineConfig {
+        capture_mode,
+        audio_target: audio_target.clone(),
+        audio_sample_rate: target_audio_sr,
+        encoder_preference: encoder,
+        fps,
+        static_keepalive_interval: Duration::from_millis(100),
+        override_canvas: None,
+        use_restore_token: !no_restore_token,
+        virtual_sink_description,
+    };
+
+    println!(
+        "[ThrowBeam] Starting Linux capture pipeline (encoder={encoder:?}, fps={fps}, audio={:?}, rate={target_audio_sr} Hz)...",
+        audio_target
+    );
+    let mut pipeline =
+        match LinuxCastPipeline::start(pipeline_cfg, None, Arc::clone(&clock_base)).await {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[ThrowBeam] Failed to start capture/encode pipeline: {e}");
+                return Ok(ExitCode::from(1));
+            }
+        };
+
+    let (canvas_w, canvas_h) = pipeline.canvas_dimensions();
+    println!(
+        "[ThrowBeam] Capture pipeline ready: backend={:?} | canvas={}x{}",
+        pipeline.backend(),
+        canvas_w,
+        canvas_h
+    );
+
+    let initial_timing_pref = std::env::var("THROWBEAM_TIMING_PROTOCOL")
+        .ok()
+        .and_then(|val| TimingProtocolPreference::parse_str(&val))
+        .unwrap_or(TimingProtocolPreference::NtpWithPtpFallback);
+
+    // Drive handshake to StreamingReady via pure sans-I/O TokioAirPlay2Client with automatic
+    // 3.5 s NTP -> PTP stall fallback (when supported & 0 NTP responses) and 15 s outer timeout
+    // (excluding interactive PIN entry).
+    let connected = match connect_and_drive_cli_handshake(
+        &device,
+        auth,
+        initial_timing_pref,
+        canvas_w,
+        canvas_h,
+        tv_boost,
+        client_epoch,
+        CliHandshakeTimeouts::DEFAULT,
+        || {
+            let dev_clone = device.clone();
+            async move {
+                tokio::task::spawn_blocking(move || prompt_on_screen_pin(&dev_clone))
+                    .await
+                    .map_err(|e| format!("PIN prompt task failed: {e}"))?
+                    .map_err(|e| format!("PIN prompt failed: {e}"))
+            }
+        },
+        |mut cred| {
+            cred.device_name = device.name.clone();
+            vault.put(cred.clone(), Some(&endpoint_alias));
+            if device.id != cred.device_id {
+                vault.put(cred, Some(&device.id));
+            }
+            let _ = vault.save(&vault_path);
+        },
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("[ThrowBeam] {msg}");
+            pipeline.stop().await;
+            if let Some(demo) = demo_receiver {
+                demo.shutdown().await;
+            }
+            return Ok(ExitCode::from(1));
+        }
+    };
+
+    let mut client = connected.client;
+    println!(
+        "[ThrowBeam] Session ACTIVE (sans-I/O Tokio)! cipher={} | audio={} | clockID=0x{:016X} | timing={:?} | eventPort={} | audioDataPort={} | audioCtrlPort={} | videoDataPort={}",
+        connected.video_cipher.as_str(),
+        client.protocol().negotiated_audio_codec().label(tv_boost),
+        client.protocol().clock_id(),
+        client.protocol().timing_mode(),
+        connected.event_port,
+        connected.audio_data_port,
+        connected.audio_control_port,
+        connected.video_data_port
+    );
+
+    // Reconcile PipeWire audio capture rate if receiver fell back from 48 kHz -> 44.1 kHz
+    let negotiated_sr = client.protocol().audio_sample_rate();
+    if pipeline.audio_sample_rate() != negotiated_sr {
+        if let Err(e) = pipeline.set_audio_sample_rate(negotiated_sr).await {
+            eprintln!(
+                "[ThrowBeam] Warning: failed to switch PipeWire audio capture to {negotiated_sr} Hz: {e}"
+            );
+        }
+    }
+
+    // Drain any stale pre-`StreamingReady` audio/video frames accumulated during RTSP + cipher
+    // probing and force an immediate IDR keyframe (pairing `CodecData` with that IDR's `pts_ns`).
+    pipeline.reset_for_streaming_start();
+    let mut awaiting_idr = true;
+    let mut last_sent_avcc: Option<Vec<u8>> = None;
+    let mut seen_avcc_gen = 0u64;
+
+    // Cooperative Ctrl-C handler that never cancels an in-flight TCP write inside flush_outputs()
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_sig = Arc::clone(&shutdown);
+    let wake_on_ctrl_c = Arc::clone(pipeline.video_notify());
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            shutdown_sig.store(true, Ordering::Release);
+            wake_on_ctrl_c.notify_one();
+        }
+    });
+
+    let start_instant = tokio::time::Instant::now();
+    let end_deadline = duration_secs.map(|s| start_instant + Duration::from_secs(s));
+    let mut next_log_at = start_instant + Duration::from_secs(2);
+    let telemetry = Arc::clone(pipeline.telemetry());
+    let mut local_rng = OsRng;
+    let mut audio_batch: Vec<AudioFrame> = Vec::with_capacity(32);
+
+    let handle_cli_events = |events: Vec<SessionEvent>, shutdown_flag: &AtomicBool| {
+        for ev in events {
+            match ev {
+                SessionEvent::TimingNegotiated { mode, clock_id } => {
+                    println!(
+                        "[ThrowBeam] Timing mode updated: {mode:?} (clockID=0x{clock_id:016X})"
+                    );
+                }
+                SessionEvent::Torndown => {
+                    println!("[ThrowBeam] Receiver ended session cleanly.");
+                    shutdown_flag.store(true, Ordering::Release);
+                }
+                _ => {}
+            }
+        }
+    };
+
+    println!("[ThrowBeam] Streaming live capture... Press Ctrl-C to stop.");
+
+    while !shutdown.load(Ordering::Acquire) {
+        if let Some(end) = end_deadline {
+            if tokio::time::Instant::now() >= end {
+                break;
+            }
+        }
+
+        // 1. Batch-enqueue up to 32 ready 7.98 ms audio frames with per-frame capture-spaced
+        //    monotonic timestamps (bounded to <= 24 queued frames so 2048/4096-sample PipeWire
+        //    quanta never trigger spurious drops or false >150 ms 0x90 resets) and flush UDP.
+        throwbeam_core::consume_notify_permit(pipeline.audio_notify());
+        if pipeline.audio_ring().len() > 24 {
+            let dropped = pipeline.audio_ring().trim_oldest_keeping(8);
+            if dropped > 0 {
+                client.protocol_mut().notify_audio_frames_dropped(dropped);
+            }
+        }
+        audio_batch.clear();
+        while audio_batch.len() < 32 {
+            let Some(af) = pipeline.audio_ring().try_pop() else {
+                break;
+            };
+            audio_batch.push(af);
+        }
+        let audio_enqueued = audio_batch.len();
+        let audio_frame_ns = client.protocol().audio_frame_duration_ns();
+        let now_audio_ns = client.now_ns();
+        for (idx, af) in audio_batch.drain(..).enumerate() {
+            let rem_after = (audio_enqueued - 1 - idx) as u64;
+            let frame_now_ns =
+                now_audio_ns.saturating_sub(rem_after.saturating_mul(audio_frame_ns));
+            if let Err(e) = client.protocol_mut().handle_input(
+                frame_now_ns,
+                throwbeam_core::ProtocolInput::EnqueueAudioFrame {
+                    payload: &af.payload,
+                    is_pcm_s16le: af.format == AudioFormat::PcmS16Le,
+                },
+                &mut local_rng,
+            ) {
+                eprintln!("[ThrowBeam] Audio framing error: {e}");
+                shutdown.store(true, Ordering::Release);
+                break;
+            }
+        }
+        if audio_enqueued > 0 && !shutdown.load(Ordering::Acquire) {
+            match client.flush_outputs_realtime().await {
+                Ok(events) => {
+                    if !events.is_empty() {
+                        handle_cli_events(events, &shutdown);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[ThrowBeam] Audio send error: {e}");
+                    shutdown.store(true, Ordering::Release);
+                }
+            }
+            if !pipeline.audio_ring().is_empty() && !shutdown.load(Ordering::Acquire) {
+                pipeline.audio_notify().notify_one();
+            }
+        }
+
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        // 2. Drain encoded AVCC video frames zero-copy in strict encode order via non-blocking
+        //    `flush_outputs_realtime()` so `VideoTcp` backpressure NEVER head-of-line blocks `AudioDataUdp`.
+        if !client.has_pending_video_tx() {
+            throwbeam_core::consume_notify_permit(pipeline.video_notify());
+        }
+        let (_trimmed, needs_kf) = pipeline.video_ring().trim_for_low_latency(4, 12);
+        if needs_kf {
+            pipeline.request_keyframe();
+            awaiting_idr = true;
+        }
+        let mut video_enqueued = 0usize;
+        while video_enqueued < 4 && !client.has_pending_video_tx() {
+            let now = client.now_ns();
+            let popped_res = pipeline.video_ring().pop_with_slice(|desc, avcc_slice| {
+                if awaiting_idr && !desc.is_keyframe {
+                    return Ok(false);
+                }
+                awaiting_idr = false;
+                if desc.width > 0 && desc.height > 0 {
+                    client
+                        .protocol_mut()
+                        .set_source_dimensions(desc.width, desc.height);
+                }
+                if desc.is_keyframe {
+                    if let Some(avcc) = pipeline.latest_avcc_if_changed(&mut seen_avcc_gen) {
+                        last_sent_avcc = Some(avcc);
+                    } else if last_sent_avcc.is_none() {
+                        last_sent_avcc = pipeline.latest_avcc_record();
+                    }
+                    if let Some(avcc) = last_sent_avcc.as_deref() {
+                        client
+                            .protocol_mut()
+                            .send_codec_data_for_pts(now, desc.pts_ns, avcc)?;
+                    }
+                }
+                client
+                    .protocol_mut()
+                    .handle_input(
+                        now,
+                        throwbeam_core::ProtocolInput::EnqueueVideoFrame {
+                            payload: avcc_slice,
+                            is_keyframe: desc.is_keyframe,
+                            pts_ns: desc.pts_ns,
+                            width: desc.width,
+                            height: desc.height,
+                        },
+                        &mut local_rng,
+                    )
+                    .map(|()| true)
+            });
+            match popped_res {
+                Some(Ok(true)) => {
+                    video_enqueued += 1;
+                    match client.flush_outputs_realtime().await {
+                        Ok(events) => {
+                            if !events.is_empty() {
+                                handle_cli_events(events, &shutdown);
+                                if shutdown.load(Ordering::Acquire) {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[ThrowBeam] Video send error: {e}");
+                            shutdown.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                    if !pipeline.audio_ring().is_empty() && !shutdown.load(Ordering::Acquire) {
+                        if pipeline.audio_ring().len() > 24 {
+                            let dropped = pipeline.audio_ring().trim_oldest_keeping(8);
+                            if dropped > 0 {
+                                client.protocol_mut().notify_audio_frames_dropped(dropped);
+                            }
+                        }
+                        audio_batch.clear();
+                        while audio_batch.len() < 32 {
+                            let Some(af) = pipeline.audio_ring().try_pop() else {
+                                break;
+                            };
+                            audio_batch.push(af);
+                        }
+                        let inter_a = audio_batch.len();
+                        let inter_frame_ns = client.protocol().audio_frame_duration_ns();
+                        let now_a = client.now_ns();
+                        for (idx, af) in audio_batch.drain(..).enumerate() {
+                            let rem_after = (inter_a - 1 - idx) as u64;
+                            let frame_now_ns =
+                                now_a.saturating_sub(rem_after.saturating_mul(inter_frame_ns));
+                            if let Err(e) = client.protocol_mut().handle_input(
+                                frame_now_ns,
+                                throwbeam_core::ProtocolInput::EnqueueAudioFrame {
+                                    payload: &af.payload,
+                                    is_pcm_s16le: af.format == AudioFormat::PcmS16Le,
+                                },
+                                &mut local_rng,
+                            ) {
+                                eprintln!("[ThrowBeam] Audio framing error: {e}");
+                                shutdown.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                        if inter_a > 0 && !shutdown.load(Ordering::Acquire) {
+                            match client.flush_outputs_realtime().await {
+                                Ok(evs) => {
+                                    if !evs.is_empty() {
+                                        handle_cli_events(evs, &shutdown);
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("[ThrowBeam] Audio send error: {e}");
+                                    shutdown.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(Ok(false)) => {
+                    pipeline.request_keyframe();
+                }
+                Some(Err(e)) => {
+                    eprintln!("[ThrowBeam] Video frame framing error: {e}");
+                    shutdown.store(true, Ordering::Release);
+                    break;
+                }
+                None => break,
+            }
+        }
+        if !pipeline.video_ring().is_empty()
+            && !client.has_pending_video_tx()
+            && !shutdown.load(Ordering::Acquire)
+        {
+            pipeline.video_notify().notify_one();
+        }
+
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        // 3. Periodic 2-second telemetry log & EngineTelemetry sync
+        let now_inst = tokio::time::Instant::now();
+        if now_inst >= next_log_at {
+            let v_stats = client.protocol().video_stats();
+            let a_stats = client.protocol().audio_stats();
+            let fb_count = client.protocol().rtsp().map_or(0, |r| r.feedback_count());
+            telemetry
+                .video_frames_sent
+                .store(v_stats.frames_sent, Ordering::Relaxed);
+            telemetry
+                .video_bytes_sent
+                .store(v_stats.bytes_sent, Ordering::Relaxed);
+            telemetry
+                .audio_packets_sent
+                .store(a_stats.packets_sent, Ordering::Relaxed);
+            telemetry
+                .audio_nacks_received
+                .store(a_stats.nacks_received, Ordering::Relaxed);
+            telemetry
+                .audio_retransmits_sent
+                .store(a_stats.retransmits_sent, Ordering::Relaxed);
+            telemetry
+                .feedback_heartbeats_sent
+                .store(fb_count, Ordering::Relaxed);
+
+            let snap = telemetry.snapshot();
+            println!(
+                "[ThrowBeam] Live | {}x{} ({:?}) | v_frames={} (static_rep={}) enc_avg={}us | a_pkts={} nacks={} retx={} | feedback={} timing={:?} | overruns={}",
+                snap.canvas_width,
+                snap.canvas_height,
+                pipeline.backend(),
+                snap.video_frames_sent,
+                snap.static_keepalive_frames,
+                snap.avg_encode_latency_us,
+                snap.audio_packets_sent,
+                snap.audio_nacks_received,
+                snap.audio_retransmits_sent,
+                snap.feedback_heartbeats_sent,
+                client.protocol().timing_mode(),
+                snap.ring_overruns
+            );
+            next_log_at = now_inst + Duration::from_secs(2);
+        }
+
+        let ext_deadline = match end_deadline {
+            Some(end) => Some(end.min(next_log_at)),
+            None => Some(next_log_at),
+        };
+
+        match client
+            .step_with_notifiers(
+                pipeline.audio_notify(),
+                pipeline.video_notify(),
+                ext_deadline,
+            )
+            .await
+        {
+            Ok(ClientStepWake::Events(events)) => {
+                for ev in events {
+                    match ev {
+                        SessionEvent::TimingNegotiated { mode, clock_id } => {
+                            println!(
+                                "[ThrowBeam] Timing mode updated: {mode:?} (clockID=0x{clock_id:016X})"
+                            );
+                        }
+                        SessionEvent::Torndown => {
+                            println!("[ThrowBeam] Receiver ended session cleanly.");
+                            shutdown.store(true, Ordering::Release);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(
+                ClientStepWake::AudioNotified
+                | ClientStepWake::VideoNotified
+                | ClientStepWake::ExternalDeadline,
+            ) => {}
+            Err(e) => {
+                eprintln!("[ThrowBeam] Transport loop error: {e}");
+                break;
+            }
+        }
+    }
+
+    println!("[ThrowBeam] Shutting down: sending Dual TEARDOWN...");
+    best_effort_cli_teardown(&mut client, Duration::from_secs(2)).await;
+
+    let v_stats = client.protocol().video_stats();
+    let a_stats = client.protocol().audio_stats();
+    let snap = telemetry.snapshot();
+    pipeline.stop().await;
+
+    if let Some(demo) = demo_receiver {
+        let demo_snap = demo.stats().snapshot();
+        println!(
+            "[ThrowBeam] Loopback Demo Sink verified: rx_v_frames={} (kf={}), rx_v_bytes={}, rx_a_pkts={}, rx_feedback={}, rx_teardowns={}",
+            demo_snap.video_frames_received,
+            demo_snap.video_keyframes_received,
+            demo_snap.video_bytes_received,
+            demo_snap.audio_packets_received,
+            demo_snap.feedback_heartbeats_received,
+            demo_snap.teardowns_received
+        );
+        demo.shutdown().await;
+    }
+
+    println!(
+        "[ThrowBeam] Cast shutdown complete! Summary: v_frames={}, v_bytes={}, static_repeats={}, enc_avg_us={}, a_pkts={}, nacks={}, retx={}, overruns={}",
+        v_stats.frames_sent,
+        v_stats.bytes_sent,
+        snap.static_keepalive_frames,
+        snap.avg_encode_latency_us,
+        a_stats.packets_sent,
+        a_stats.nacks_received,
+        a_stats.retransmits_sent,
+        snap.ring_overruns
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("Fatal error: {e:#}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use std::time::Instant;
+
+    #[test]
+    fn test_cli_arg_parsing() {
+        let args = vec![
+            "discover".to_string(),
+            "--timeout-ms".to_string(),
+            "1500".to_string(),
+            "--direct-ip".to_string(),
+            "192.0.2.99:7000".to_string(),
+            "--json".to_string(),
+        ];
+        let parsed = parse_cli_args(&args).expect("parse discover args");
+        assert_eq!(
+            parsed,
+            CliCommand::Discover {
+                timeout_ms: 1500,
+                direct_ip: Some("192.0.2.99:7000".to_string()),
+                parse_features: None,
+                json_output: true,
+            }
+        );
+
+        let pair_args = vec![
+            "pair".to_string(),
+            "--target".to_string(),
+            "192.0.2.55:7000".to_string(),
+            "--pin".to_string(),
+            "4821".to_string(),
+            "--transient".to_string(),
+            "--cred-file".to_string(),
+            "/tmp/test-creds.json".to_string(),
+        ];
+        assert_eq!(
+            parse_cli_args(&pair_args).expect("parse pair args"),
+            CliCommand::Pair {
+                target: Some("192.0.2.55:7000".to_string()),
+                pin: Some("4821".to_string()),
+                transient: true,
+                cred_file: Some("/tmp/test-creds.json".to_string()),
+            }
+        );
+
+        let tp_args = vec![
+            "test-pattern".to_string(),
+            "--target".to_string(),
+            "192.0.2.55:7000".to_string(),
+            "--duration-secs".to_string(),
+            "8".to_string(),
+            "--fps".to_string(),
+            "20".to_string(),
+            "--transient".to_string(),
+        ];
+        assert_eq!(
+            parse_cli_args(&tp_args).expect("parse test-pattern args"),
+            CliCommand::TestPattern {
+                target: Some("192.0.2.55:7000".to_string()),
+                demo_sink: false,
+                duration_secs: 8,
+                fps: 20,
+                width: 320,
+                height: 192,
+                pattern: "color-bars".to_string(),
+                audio: "tone".to_string(),
+                pin: None,
+                transient: true,
+                cred_file: None,
+                tv_boost: false,
+            }
+        );
+
+        let tp_demo_args = vec![
+            "test-pattern".to_string(),
+            "--demo-sink".to_string(),
+            "--duration-secs".to_string(),
+            "1".to_string(),
+        ];
+        assert_eq!(
+            parse_cli_args(&tp_demo_args).expect("parse demo-sink test-pattern args"),
+            CliCommand::TestPattern {
+                target: None,
+                demo_sink: true,
+                duration_secs: 1,
+                fps: 15,
+                width: 320,
+                height: 192,
+                pattern: "color-bars".to_string(),
+                audio: "tone".to_string(),
+                pin: None,
+                transient: false,
+                cred_file: None,
+                tv_boost: false,
+            }
+        );
+
+        let tp_1080p_args = vec![
+            "test-pattern".to_string(),
+            "--width".to_string(),
+            "1920".to_string(),
+            "--height".to_string(),
+            "1080".to_string(),
+            "--fps".to_string(),
+            "60".to_string(),
+            "--duration-secs".to_string(),
+            "10".to_string(),
+            "--audio".to_string(),
+            "none".to_string(),
+            "--tv-boost".to_string(),
+        ];
+        assert_eq!(
+            parse_cli_args(&tp_1080p_args).expect("parse 1080p60 test-pattern args"),
+            CliCommand::TestPattern {
+                target: None,
+                demo_sink: false,
+                duration_secs: 10,
+                fps: 60,
+                width: 1920,
+                height: 1080,
+                pattern: "color-bars".to_string(),
+                audio: "none".to_string(),
+                pin: None,
+                transient: false,
+                cred_file: None,
+                tv_boost: true,
+            }
+        );
+
+        let cast_args = vec![
+            "cast".to_string(),
+            "--target".to_string(),
+            "192.0.2.55:7000".to_string(),
+            "--window".to_string(),
+            "--audio-app".to_string(),
+            "firefox".to_string(),
+            "--encoder".to_string(),
+            "vaapi".to_string(),
+            "--fps".to_string(),
+            "60".to_string(),
+            "--duration-secs".to_string(),
+            "15".to_string(),
+            "--tv-boost".to_string(),
+        ];
+        assert_eq!(
+            parse_cli_args(&cast_args).expect("parse cast args"),
+            CliCommand::Cast {
+                target: Some("192.0.2.55:7000".to_string()),
+                demo_sink: false,
+                capture_mode: CaptureTargetMode::SingleWindow {
+                    window_id: 0,
+                    app_id: None,
+                    title_hint: None,
+                    isolate_app_audio: false,
+                },
+                audio_app: Some("firefox".to_string()),
+                fps: 60,
+                encoder: EncoderPreference::VaApi,
+                duration_secs: Some(15),
+                pin: None,
+                transient: false,
+                cred_file: None,
+                no_restore_token: false,
+                tv_boost: true,
+            }
+        );
+
+        let demo_args = vec![
+            "cast".to_string(),
+            "--demo-sink".to_string(),
+            "--monitor".to_string(),
+        ];
+        assert_eq!(
+            parse_cli_args(&demo_args).expect("parse demo-sink cast args"),
+            CliCommand::Cast {
+                target: None,
+                demo_sink: true,
+                capture_mode: CaptureTargetMode::PrimaryMonitor { connector: None },
+                audio_app: None,
+                fps: 60,
+                encoder: EncoderPreference::Auto,
+                duration_secs: None,
+                pin: None,
+                transient: false,
+                cred_file: None,
+                no_restore_token: false,
+                tv_boost: false,
+            }
+        );
+
+        let nvenc_args = vec![
+            "cast".to_string(),
+            "--encoder".to_string(),
+            "nvenc".to_string(),
+        ];
+        assert!(matches!(
+            parse_cli_args(&nvenc_args).expect("parse nvenc encoder arg"),
+            CliCommand::Cast {
+                encoder: EncoderPreference::Nvenc,
+                ..
+            }
+        ));
+
+        let doctor_args = vec![
+            "doctor".to_string(),
+            "--bundle".to_string(),
+            "--json".to_string(),
+        ];
+        assert_eq!(
+            parse_cli_args(&doctor_args).expect("parse doctor args"),
+            CliCommand::Doctor {
+                bundle: true,
+                json_output: true,
+            }
+        );
+
+        assert_eq!(parse_audio_app_selector(Some("none")), None);
+        assert_eq!(
+            parse_audio_app_selector(Some("4242")),
+            Some(AudioIsolationTarget::ApplicationProcess {
+                pid: 4242,
+                binary_name: None,
+            })
+        );
+        assert_eq!(
+            parse_audio_app_selector(Some("Spotify")),
+            Some(AudioIsolationTarget::ApplicationProcess {
+                pid: 0,
+                binary_name: Some("Spotify".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn test_format_discovered_devices_table() {
+        let dev = DiscoveredDevice::from_txt(
+            "Living Room",
+            Some("Living-Room.local."),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42)),
+            7000,
+            &[
+                "deviceid=AA:BB:CC:DD:EE:01".to_string(),
+                "features=0x4A7FDFD5,0x3C177FDE".to_string(),
+                "model=AppleTV11,1".to_string(),
+            ],
+        );
+        let table = format_discovered_devices_table(&[dev]);
+        assert!(table.contains("AA:BB:CC:DD:EE:01"));
+        assert!(table.contains("Living Room"));
+        assert!(table.contains("AppleTV11,1"));
+        assert!(table.contains("0x3C177FDE4A7FDFD5"));
+    }
+
+    #[test]
+    fn test_cli_discovery_and_target_resolution_exclude_macos_receivers() {
+        // MacBook with lexicographically earlier MAC ("00:11:...") than receiver ("AA:BB:...")
+        let macbook = DiscoveredDevice::from_txt(
+            "Test-Laptop",
+            Some("Test-Laptop.local."),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 62)),
+            7000,
+            &[
+                "deviceid=00:11:22:33:44:55".to_string(),
+                "features=0x4A7FDFD5,0x38176FDE".to_string(),
+                "model=Mac14,2".to_string(),
+            ],
+        );
+        let apple_tv = DiscoveredDevice::from_txt(
+            "Living Room",
+            Some("Living-Room.local."),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55)),
+            7000,
+            &[
+                "deviceid=AA:BB:CC:DD:EE:01".to_string(),
+                "features=0x4A7FDFD5,0x3C177FDE".to_string(),
+                "model=AppleTV11,1".to_string(),
+            ],
+        );
+
+        // 1. Auto-discovery skips the lower-MAC MacBook and chooses the Apple TV
+        let chosen = select_auto_discovered_target(vec![macbook.clone(), apple_tv.clone()])
+            .expect("select Apple TV over MacBook");
+        assert_eq!(chosen.id, "AA:BB:CC:DD:EE:01");
+        assert_eq!(chosen.model, "AppleTV11,1");
+
+        // 2. Auto-discovery fails cleanly when only macOS receivers are on the LAN
+        let err = select_auto_discovered_target(vec![macbook.clone()])
+            .expect_err("reject MacBook-only LAN");
+        assert!(err.contains("macOS computers are excluded"));
+
+        // 3. Explicit --target validation rejects macOS receivers and accepts Apple TV / Demo sink
+        let target_err =
+            validate_cli_target_device(macbook.clone()).expect_err("reject explicit macOS target");
+        assert!(target_err.contains("macOS computer"));
+        assert!(!target_err.to_ascii_lowercase().contains("airplay"));
+        assert!(validate_cli_target_device(apple_tv.clone()).is_ok());
+
+        // 4. `throwbeam-cli discover` filters out macOS computers cleanly
+        let filtered = filter_cli_discovered_devices(vec![macbook, apple_tv], None);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "Living Room");
+    }
+
+    #[test]
+    fn test_cli_combine_avahi_and_mdns_backends() {
+        use std::net::Ipv6Addr;
+
+        let mut avahi_tv = DiscoveredDevice::from_txt(
+            "Living Room",
+            Some("Living-Room.local."),
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+            7000,
+            &[
+                "deviceid=aa:bb:cc:dd:ee:01".to_string(),
+                "features=0x200".to_string(),
+                "model=AppleTV11,1".to_string(),
+                "srcvers=1005.13.2".to_string(),
+            ],
+        );
+        avahi_tv.features = AirPlayFeatures(AirPlayFeatures::AUDIO);
+
+        let mdns_tv = DiscoveredDevice::from_txt(
+            "Wireless Display",
+            Some("Living-Room.local."),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50)),
+            7000,
+            &[
+                "deviceid=AABBCCDDEE01".to_string(),
+                "features=0x4A7FDFD5,0x3C177FDE".to_string(),
+            ],
+        );
+
+        let mac_avahi = DiscoveredDevice::from_txt(
+            "Office Mac",
+            Some("Office-Mac.local."),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 62)),
+            7000,
+            &[
+                "deviceid=AA:BB:CC:DD:EE:02".to_string(),
+                "features=0x4A7FDFD5,0x38176FDE".to_string(),
+                "model=Mac14,2".to_string(),
+            ],
+        );
+
+        let merged =
+            combine_cli_discovery_backends(Ok(vec![mdns_tv]), Ok(vec![avahi_tv, mac_avahi]))
+                .expect("combined CLI discovery succeeds");
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, "AA:BB:CC:DD:EE:01");
+        assert_eq!(merged[0].name, "Living Room");
+        assert_eq!(merged[0].model, "AppleTV11,1");
+        assert_eq!(merged[0].ip, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50)));
+        assert!(merged[0].features.supports_screen_mirroring());
+        assert_eq!(merged[0].source_version.as_deref(), Some("1005.13.2"));
+
+        // Single backend error does not fail discovery
+        let partial = combine_cli_discovery_backends(
+            Err(CoreError::Network("mdns blocked".to_string())),
+            Ok(Vec::new()),
+        )
+        .expect("one healthy backend succeeds");
+        assert!(partial.is_empty());
+
+        // Both failing surfaces an error
+        let err = combine_cli_discovery_backends(
+            Err(CoreError::Network("mdns blocked".to_string())),
+            Err(CoreError::Network("avahi offline".to_string())),
+        )
+        .expect_err("both failing must error");
+        assert!(err.contains("mdns blocked"));
+        assert!(err.contains("avahi offline"));
+
+        // Preserves primary screen-mirroring control port/name/IP against secondary authoritative record
+        let mut primary = DiscoveredDevice::from_txt(
+            "Living Room",
+            Some("Living-Room.local."),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50)),
+            7000,
+            &[
+                "deviceid=AA:BB:CC:DD:EE:01".to_string(),
+                "features=0x4A7FDFD5,0x3C177FDE".to_string(),
+                "model=AppleTV11,1".to_string(),
+            ],
+        );
+        let secondary = DiscoveredDevice::from_txt(
+            "Secondary Alias",
+            Some("Secondary.local."),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
+            49152,
+            &[
+                "deviceid=AA:BB:CC:DD:EE:01".to_string(),
+                "features=0x200".to_string(),
+                "srcvers=1005.13.2".to_string(),
+            ],
+        );
+        merge_richer_device(&mut primary, &secondary);
+        assert_eq!(primary.name, "Living Room");
+        assert_eq!(primary.host_name, "Living-Room.local");
+        assert_eq!(primary.ip, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50)));
+        assert_eq!(primary.port, 7000);
+        assert_eq!(primary.source_version.as_deref(), Some("1005.13.2"));
+    }
+
+    #[test]
+    fn test_cli_direct_ip_discover_bypasses_mdns_timeout() {
+        use std::collections::BTreeMap;
+        use throwbeam_core::{encode_bplist, BplistValue};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock GET /info listener");
+            let addr = listener.local_addr().expect("listener addr");
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept probe");
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+
+                let mut dict = BTreeMap::new();
+                dict.insert(
+                    "deviceID".to_string(),
+                    BplistValue::String("AA:BB:CC:DD:EE:01".to_string()),
+                );
+                dict.insert(
+                    "name".to_string(),
+                    BplistValue::String("Living Room".to_string()),
+                );
+                dict.insert(
+                    "model".to_string(),
+                    BplistValue::String("AppleTV11,1".to_string()),
+                );
+                dict.insert(
+                    "features".to_string(),
+                    BplistValue::UInt(0x3C17_7FDE_4A7F_DFD5),
+                );
+                let body = encode_bplist(&BplistValue::Dict(dict));
+                let header = format!(
+                    "RTSP/1.0 200 OK\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+
+            let start = Instant::now();
+            let addr_str = addr.to_string();
+            let devices = run_discover_async(Duration::from_secs(5), Some(&addr_str))
+                .await
+                .expect("direct-ip probe succeeds");
+            let elapsed = start.elapsed();
+
+            server.await.expect("mock server task");
+            assert_eq!(devices.len(), 1);
+            assert_eq!(devices[0].name, "Living Room");
+            assert_eq!(devices[0].model, "AppleTV11,1");
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "direct-ip discover must NOT wait on mDNS timeout (took {elapsed:?})"
+            );
+        });
+    }
+
+    #[test]
+    fn test_cli_handshake_stalled_ntp_falls_back_to_ptp_and_respects_pin_pause() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+
+        rt.block_on(async {
+            // 1. Stalled NtpWithPtpFallback attempt #1 -> automatic PtpOnly retry recovers against DemoLoopbackReceiver
+            let demo = DemoLoopbackReceiver::start()
+                .await
+                .expect("start demo receiver");
+            let demo_addr = demo.control_addr();
+            let mut dev = demo.discovered_device();
+
+            let proxy = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+            dev.port = proxy.local_addr().expect("proxy addr").port();
+
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let accepted_bg = Arc::clone(&accepted);
+            let proxy_task = tokio::spawn(async move {
+                let mut held = Vec::new();
+                loop {
+                    let Ok((mut inbound, _)) = proxy.accept().await else {
+                        break;
+                    };
+                    let idx = accepted_bg.fetch_add(1, Ordering::AcqRel) + 1;
+                    if idx == 1 {
+                        let mut buf = [0u8; 512];
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(20), inbound.read(&mut buf))
+                                .await;
+                        held.push(inbound);
+                    } else {
+                        if let Ok(mut upstream) = TcpStream::connect(demo_addr).await {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await;
+                        }
+                        break;
+                    }
+                }
+                drop(held);
+            });
+
+            let connected = connect_and_drive_cli_handshake(
+                &dev,
+                AirPlay2Auth::PairedCredential(demo.paired_credential()),
+                TimingProtocolPreference::NtpWithPtpFallback,
+                1920,
+                1080,
+                false,
+                tokio::time::Instant::now(),
+                CliHandshakeTimeouts {
+                    ntp_stall_fallback: Duration::from_millis(120),
+                    outer_connecting: Duration::from_secs(4),
+                    fallback_teardown: Duration::from_millis(50),
+                },
+                || async { Ok("0000".to_string()) },
+                |_| {},
+            )
+            .await
+            .expect("CLI handshake recovers via PTP fallback");
+
+            assert!(connected.fell_back_to_ptp);
+            assert!(connected.client.protocol().config().paired_at_unix > 0);
+            assert_eq!(
+                connected.client.protocol().config().timing_protocol,
+                TimingProtocolPreference::PtpOnly
+            );
+            assert_eq!(accepted.load(Ordering::Acquire), 2);
+            drop(connected);
+            let _ = tokio::time::timeout(Duration::from_secs(1), proxy_task).await;
+            demo.shutdown().await;
+
+            // 2. Interactive PIN prompt longer than outer timeout pauses budget cleanly
+            let pin_listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind pin listener");
+            let pin_port = pin_listener.local_addr().expect("pin addr").port();
+            let saw_m1 = Arc::new(AtomicBool::new(false));
+            let saw_m1_bg = Arc::clone(&saw_m1);
+            let pin_server = tokio::spawn(async move {
+                let Ok((mut stream, _)) = pin_listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if String::from_utf8_lossy(&buf[..n]).contains("/pair-pin-start") {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                }
+                let mut m1_buf = [0u8; 1024];
+                if let Ok(Ok(len)) =
+                    tokio::time::timeout(Duration::from_secs(2), stream.read(&mut m1_buf)).await
+                {
+                    if len > 0 && String::from_utf8_lossy(&m1_buf[..len]).contains("/pair-setup") {
+                        saw_m1_bg.store(true, Ordering::Release);
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            });
+
+            let pin_dev = DiscoveredDevice::from_txt(
+                "Living Room",
+                Some("Living-Room.local."),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                pin_port,
+                &[
+                    "deviceid=02:AA:BB:CC:DD:04".to_string(),
+                    "features=0x4A7FDFD5,0x3C177FDE".to_string(),
+                    "model=AppleTV11,1".to_string(),
+                ],
+            );
+
+            let err = connect_and_drive_cli_handshake(
+                &pin_dev,
+                AirPlay2Auth::InteractiveOnScreenPin,
+                TimingProtocolPreference::NtpWithPtpFallback,
+                1920,
+                1080,
+                false,
+                tokio::time::Instant::now(),
+                CliHandshakeTimeouts {
+                    ntp_stall_fallback: Duration::from_millis(80),
+                    outer_connecting: Duration::from_millis(180),
+                    fallback_teardown: Duration::from_millis(30),
+                },
+                || async {
+                    // Sleep LONGER than outer_connecting (180 ms) to verify PIN pause!
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    Ok("4821".to_string())
+                },
+                |_| {},
+            )
+            .await
+            .err()
+            .expect("stalled post-M1 handshake should time out cleanly");
+
+            assert!(saw_m1.load(Ordering::Acquire));
+            assert!(err.to_ascii_lowercase().contains("timed out"));
+            assert!(!err.to_ascii_lowercase().contains("airplay"));
+            pin_server.abort();
+        });
+    }
+
+    #[test]
+    fn test_cli_pair_only_respects_pin_pause_and_transient_m1() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+
+        rt.block_on(async {
+            // 1. Interactive pair_only pauses timeout budget during PIN entry and submits M1
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind pair_only listener");
+            let port = listener.local_addr().expect("pair_only addr").port();
+            let saw_m1 = Arc::new(AtomicBool::new(false));
+            let saw_m1_bg = Arc::clone(&saw_m1);
+            let server = tokio::spawn(async move {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if String::from_utf8_lossy(&buf[..n]).contains("/pair-pin-start") {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                }
+                let mut m1_buf = [0u8; 1024];
+                if let Ok(Ok(len)) =
+                    tokio::time::timeout(Duration::from_secs(2), stream.read(&mut m1_buf)).await
+                {
+                    if len > 0 && String::from_utf8_lossy(&m1_buf[..len]).contains("/pair-setup") {
+                        saw_m1_bg.store(true, Ordering::Release);
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            });
+
+            let dev = DiscoveredDevice::from_txt(
+                "Living Room",
+                Some("Living-Room.local."),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port,
+                &[
+                    "deviceid=02:AA:BB:CC:DD:05".to_string(),
+                    "features=0x4A7FDFD5,0x3C177FDE".to_string(),
+                    "model=AppleTV11,1".to_string(),
+                ],
+            );
+
+            let err = drive_cli_pair_only(
+                &dev,
+                AirPlay2Auth::InteractiveOnScreenPin,
+                Duration::from_millis(160),
+                || async {
+                    tokio::time::sleep(Duration::from_millis(280)).await;
+                    Ok("4821".to_string())
+                },
+            )
+            .await
+            .expect_err("stalled post-M1 pair_only must time out cleanly");
+
+            assert!(saw_m1.load(Ordering::Acquire));
+            assert!(err.to_ascii_lowercase().contains("timed out"));
+            assert!(!err.to_ascii_lowercase().contains("airplay"));
+            server.abort();
+
+            // 2. Transient pair_only immediately dispatches /pair-setup M1 without /pair-pin-start
+            let t_listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind transient listener");
+            let t_port = t_listener.local_addr().expect("transient addr").port();
+            let saw_transient_m1 = Arc::new(AtomicBool::new(false));
+            let saw_transient_bg = Arc::clone(&saw_transient_m1);
+            let t_server = tokio::spawn(async move {
+                let Ok((mut stream, _)) = t_listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 1024];
+                if let Ok(Ok(len)) =
+                    tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await
+                {
+                    let req = String::from_utf8_lossy(&buf[..len]);
+                    if req.contains("POST /pair-setup") && !req.contains("/pair-pin-start") {
+                        saw_transient_bg.store(true, Ordering::Release);
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            });
+
+            let mut t_dev = dev;
+            t_dev.port = t_port;
+            let t_err = drive_cli_pair_only(
+                &t_dev,
+                AirPlay2Auth::TransientPin3939,
+                Duration::from_millis(120),
+                || async { Ok("3939".to_string()) },
+            )
+            .await
+            .expect_err("stalled transient pair_only must time out cleanly");
+
+            assert!(saw_transient_m1.load(Ordering::Acquire));
+            assert!(t_err.to_ascii_lowercase().contains("timed out"));
+            assert!(!t_err.to_ascii_lowercase().contains("airplay"));
+            t_server.abort();
+        });
+    }
+
+    #[test]
+    fn test_cli_version_flags() {
+        assert_eq!(
+            parse_cli_args(&["--version".to_string()]).expect("parse --version"),
+            CliCommand::Version
+        );
+        assert_eq!(
+            parse_cli_args(&["-V".to_string()]).expect("parse -V"),
+            CliCommand::Version
+        );
+        let line = cli_version_line();
+        assert_eq!(
+            line,
+            format!("ThrowBeam CLI v{}", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(!line.to_ascii_lowercase().contains("airplay"));
+    }
+}

@@ -1,0 +1,68 @@
+.TH THROWBEAM-GUI 1 "2026-12-06" "ThrowBeam 0.1.0" "User Commands"
+.SH NAME
+throwbeam-gui \- Wayland top-bar tray and Control Sheet for ThrowBeam wireless display casting
+.SH SYNOPSIS
+.B throwbeam-gui
+[\fB\-\-inspector\fR | \fB\-\-controls\fR]
+.br
+.B throwbeam-gui
+[\fB\-h\fR | \fB\-\-help\fR | \fB\-V\fR | \fB\-\-version\fR]
+.SH DESCRIPTION
+.B throwbeam-gui
+is the pure-Rust desktop tray daemon and Control Sheet for ThrowBeam, a
+zero-copy Linux Wayland wireless display and lossless audio caster.
+.PP
+By default,
+.B throwbeam-gui
+starts as a lightweight windowless StatusNotifierItem top-bar tray icon with
+zero idle GPU memory overhead. Opening the Control Sheet provides live receiver
+discovery (via Avahi D-Bus and multicast DNS), Direct-IP connection, on-screen
+4-digit PIN pairing, live capture-mode hot-swap (Mirror Display, Share Window,
+Virtual Display), integrated PipeWire volume control, and an expandable Stream
+Diagnostics drawer.
+.PP
+When no
+.I org.kde.StatusNotifierWatcher
+service is available (for example, on vanilla GNOME without an AppIndicator
+extension),
+.B throwbeam-gui
+automatically opens the Control Sheet window on startup.
+.PP
+.B Single-instance activation:
+only one
+.B throwbeam-gui
+instance runs per desktop session. Launching
+.B throwbeam-gui
+again (for example from an application launcher or terminal) activates the
+existing instance over a per-user Unix domain socket
+.RI ( $XDG_RUNTIME_DIR/throwbeam/gui.sock )
+and opens or raises its Control Sheet instead of spawning a duplicate tray
+daemon.
+.SH OPTIONS
+.TP
+.BR \-\-inspector ", " \-\-controls
+Open the ThrowBeam Control Sheet immediately on launch (or raise the Control
+Sheet in an already-running instance).
+.TP
+.BR \-h ", " \-\-help
+Print usage information and exit.
+.TP
+.BR \-V ", " \-\-version
+Print version information and exit.
+.SH ENVIRONMENT
+.TP
+.B THROWBEAM_TIMING_PROTOCOL
+Override the clock synchronization protocol negotiated with receivers.
+Accepted values are
+.BR auto " (default: unprivileged NTP primary with automatic outbound-only PTP fallback),"
+.BR ntp ,
+.BR ptp ,
+.BR ntp\-only ,
+and
+.BR ptp\-only .
+.SH COPYRIGHT
+Copyright \(co 2026 juracm.
+Licensed under the GNU General Public License, version 3 or later
+(GPL-3.0-or-later).
+.SH SEE ALSO
+.BR throwbeam-cli (1)

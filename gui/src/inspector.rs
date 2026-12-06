@@ -1,0 +1,2169 @@
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
+use iced::theme::Palette;
+use iced::widget::{
+    button, column, container, row, rule, scrollable, slider, svg, text, text_input, Space,
+};
+use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Theme};
+use throwbeam_core::{DiscoveredDevice, DiscoverySource, RealtimeAudioFormat, TimingMode};
+use throwbeam_linux::LinuxCodecBackend;
+
+use crate::engine::{InspectorSnapshot, SessionPhase};
+use crate::tray::{friendly_device_name, CaptureModeChoice, DiscoveryState};
+
+// ============================================================================
+// ThrowBeam Studio Dark Palette & Deterministic `iced_tiny_skia` Styles
+// ============================================================================
+//
+// NOTE (`iced_tiny_skia` 0.14 software rasterizer invariants):
+// 1. `iced_tiny_skia::Engine::draw_quad` blits `Shadow` pixmaps with `clip_mask = None`.
+//    During 4 Hz `InspectorTick` partial-damage redraws (or button hover damage), any
+//    intersecting container with `shadow.color.a > 0.0` overdraws its unclipped shadow
+//    onto surrounding pixels. Every style MUST keep `shadow: Shadow::default()`
+//    (`a == 0.0`, `blur_radius == 0.0`).
+// 2. Every surface and border color uses pre-composited opaque `Color::from_rgb` (`a == 1.0`)
+//    with `radius == 0.0` or `radius > border.width / 2.0` so `iced_tiny_skia` always takes
+//    its fast, `clip_mask`-accurate `SolidColor` + `is_simple_border` code path.
+
+pub const AP_BG_BACKDROP: Color = Color::from_rgb(0.078, 0.094, 0.125); // #141820
+pub const AP_SHEET_GLASS: Color = Color::from_rgb(0.141, 0.169, 0.216); // #242B37
+pub const AP_SHEET_BORDER: Color = Color::from_rgb(0.243, 0.282, 0.349); // #3E4859
+pub const AP_TROUGH_DARK: Color = Color::from_rgb(0.106, 0.129, 0.173); // #1B212C
+pub const AP_PILL_IDLE: Color = Color::from_rgb(0.196, 0.231, 0.290); // #323B4A
+pub const AP_PILL_HOVER: Color = Color::from_rgb(0.235, 0.278, 0.349); // #3C4759
+pub const AP_PILL_PRESSED: Color = Color::from_rgb(0.165, 0.196, 0.251); // #2A3240
+pub const AP_PILL_BORDER: Color = Color::from_rgb(0.275, 0.3176, 0.392); // #465164
+pub const AP_PILL_SELECTED: Color = Color::from_rgb(0.933, 0.949, 0.973); // #EEF2F8
+pub const AP_PILL_SELECTED_HOVER: Color = Color::from_rgb(0.886, 0.910, 0.949); // #E2E8F2
+pub const AP_PILL_SELECTED_PRESSED: Color = Color::from_rgb(0.835, 0.871, 0.925); // #D5DEEC
+pub const AP_FLOATING_TEAL: Color = Color::from_rgb(0.114, 0.294, 0.345); // #1D4B58
+pub const AP_FLOATING_TEAL_HOVER: Color = Color::from_rgb(0.137, 0.341, 0.400); // #235766
+pub const AP_FLOATING_TEAL_BORDER: Color = Color::from_rgb(0.216, 0.439, 0.502); // #377080
+pub const AP_FLOATING_IDLE: Color = Color::from_rgb(0.125, 0.153, 0.204); // #202734
+pub const AP_FLOATING_IDLE_HOVER: Color = Color::from_rgb(0.153, 0.188, 0.251); // #273040
+pub const AP_FLOATING_IDLE_BORDER: Color = Color::from_rgb(0.212, 0.251, 0.322); // #364052
+pub const AP_BOTTOM_PILL: Color = Color::from_rgb(0.169, 0.212, 0.282); // #2B3648
+pub const AP_BOTTOM_PILL_HOVER: Color = Color::from_rgb(0.208, 0.259, 0.341); // #354257
+pub const AP_BOTTOM_PILL_BORDER: Color = Color::from_rgb(0.290, 0.357, 0.459); // #4A5B75
+pub const AP_TRACK_UNFILLED: Color = Color::from_rgb(0.275, 0.314, 0.388); // #465063
+pub const AP_BLUE: Color = Color::from_rgb(0.039, 0.518, 1.000); // #0A84FF
+pub const AP_BLUE_HOVER: Color = Color::from_rgb(0.200, 0.600, 1.000); // #3399FF
+pub const AP_BLUE_PRESSED: Color = Color::from_rgb(0.024, 0.420, 0.839); // #066BD6
+pub const AP_GREEN: Color = Color::from_rgb(0.188, 0.820, 0.345); // #30D158
+pub const AP_ORANGE: Color = Color::from_rgb(1.000, 0.624, 0.039); // #FF9F0A
+pub const AP_RED: Color = Color::from_rgb(1.000, 0.271, 0.227); // #FF453A
+pub const AP_TEXT_PRIMARY: Color = Color::from_rgb(0.961, 0.969, 0.980); // #F5F7FA
+pub const AP_TEXT_SECONDARY: Color = Color::from_rgb(0.608, 0.647, 0.718); // #9BA5B7
+pub const AP_TEXT_TEAL_SUB: Color = Color::from_rgb(0.722, 0.863, 0.902); // #B8DCE6
+pub const AP_INK_DARK: Color = Color::from_rgb(0.067, 0.082, 0.110); // #11151C
+pub const AP_INK_SUBTLE: Color = Color::from_rgb(0.290, 0.333, 0.408); // #4A5568
+
+/// Deterministically blends two colors into an opaque (`a == 1.0`) RGB color.
+#[inline]
+pub const fn mix_rgb(base: Color, accent: Color, t: f32) -> Color {
+    let clamped = if t < 0.0 {
+        0.0
+    } else if t > 1.0 {
+        1.0
+    } else {
+        t
+    };
+    Color::from_rgb(
+        base.r + (accent.r - base.r) * clamped,
+        base.g + (accent.g - base.g) * clamped,
+        base.b + (accent.b - base.b) * clamped,
+    )
+}
+
+// ============================================================================
+// Embedded ThrowBeam Vector Iconography (Zero External Assets)
+// ============================================================================
+
+const THROWBEAM_ARTWORK_IDLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
+  <defs>
+    <linearGradient id="bg-idle" x1="24" y1="1" x2="24" y2="47" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#32415A"/>
+      <stop offset="1" stop-color="#242F42"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="46" height="46" rx="12" fill="url(#bg-idle)" stroke="#465775" stroke-width="1.2"/>
+  <rect x="10" y="13" width="28" height="22" rx="4.5" fill="#1F293B" stroke="#F5F7FA" stroke-width="2.4"/>
+  <circle cx="17.5" cy="29" r="2.1" fill="#F5F7FA"/>
+  <path d="M17.5 22.5A6.5 6.5 0 0 1 24 29" stroke="#B4D4FF" stroke-width="2.2" stroke-linecap="round"/>
+  <path d="M17.5 17.5A11.5 11.5 0 0 1 29 29" stroke="#7EB4FF" stroke-width="2.2" stroke-linecap="round"/>
+</svg>"##;
+
+const THROWBEAM_ARTWORK_LIVE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
+  <defs>
+    <linearGradient id="bg-live" x1="24" y1="1" x2="24" y2="47" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2B95FF"/>
+      <stop offset="1" stop-color="#0066DB"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="46" height="46" rx="12" fill="url(#bg-live)" stroke="#66B2FF" stroke-width="1.2"/>
+  <rect x="10" y="13" width="28" height="22" rx="4.5" fill="#0666D4" stroke="#FFFFFF" stroke-width="2.5"/>
+  <circle cx="17.5" cy="29" r="2.1" fill="#FFFFFF"/>
+  <path d="M17.5 22.5A6.5 6.5 0 0 1 24 29" stroke="#E6F3FF" stroke-width="2.2" stroke-linecap="round"/>
+  <path d="M17.5 17.5A11.5 11.5 0 0 1 29 29" stroke="#B3DAFF" stroke-width="2.2" stroke-linecap="round"/>
+</svg>"##;
+
+const REFRESH_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+  <path d="M15.8 7.6A6.2 6.2 0 1 0 16.2 11.4" stroke="#DCE3EE" stroke-width="1.8" stroke-linecap="round"/>
+  <path d="M16.2 4.2V7.8H12.6" stroke="#DCE3EE" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"##;
+
+const SPEAKER_LOW_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+  <path d="M4.2 7.6H7.2L11.6 4.1C12.1 3.7 12.8 4.1 12.8 4.7V15.3C12.8 15.9 12.1 16.3 11.6 15.9L7.2 12.4H4.2C3.5 12.4 3.0 11.9 3.0 11.2V8.8C3.0 8.1 3.5 7.6 4.2 7.6Z" fill="#9BA5B7"/>
+</svg>"##;
+
+const SPEAKER_MUTED_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+  <path d="M3.8 7.6H6.6L10.8 4.2C11.3 3.8 12.0 4.2 12.0 4.8V15.2C12.0 15.8 11.3 16.2 10.8 15.8L6.6 12.4H3.8C3.1 12.4 2.6 11.9 2.6 11.2V8.8C2.6 8.1 3.1 7.6 3.8 7.6Z" fill="#9BA5B7"/>
+  <path d="M14.4 7.8L18.0 12.2M18.0 7.8L14.4 12.2" stroke="#FF453A" stroke-width="1.8" stroke-linecap="round"/>
+</svg>"##;
+
+const SPEAKER_HIGH_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+  <path d="M2.8 7.6H5.6L9.7 4.1C10.2 3.7 10.9 4.1 10.9 4.7V15.3C10.9 15.9 10.2 16.3 9.7 15.9L5.6 12.4H2.8C2.1 12.4 1.6 11.9 1.6 11.2V8.8C1.6 8.1 2.1 7.6 2.8 7.6Z" fill="#9BA5B7"/>
+  <path d="M13.5 7.3C14.7 8.7 14.7 11.3 13.5 12.7" stroke="#9BA5B7" stroke-width="1.65" stroke-linecap="round"/>
+  <path d="M16.0 5.1C18.1 7.7 18.1 12.3 16.0 14.9" stroke="#9BA5B7" stroke-width="1.65" stroke-linecap="round"/>
+</svg>"##;
+
+const MOVE_TO_COMPUTER_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M9.5 6.5H17.5C18.88 6.5 20 7.62 20 9V15.5C20 16.88 18.88 18 17.5 18H9.5" stroke="#F5F7FA" stroke-width="1.8" stroke-linecap="round"/>
+  <path d="M3.5 12H13.2M13.2 12L10.3 9.1M13.2 12L10.3 14.9" stroke="#F5F7FA" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M8.5 20H18.5" stroke="#9BA5B7" stroke-width="1.7" stroke-linecap="round"/>
+</svg>"##;
+
+const DISPLAY_IDLE_SVG: &[u8] =
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <rect x="2.5" y="4.2" width="19" height="12.6" rx="2.8" fill="#F5F7FA"/>
+  <rect x="4.6" y="6.3" width="14.8" height="8.4" rx="1.1" fill="#2A3342"/>
+  <path d="M12 16.8V19.8M8.2 19.8H15.8" stroke="#F5F7FA" stroke-width="1.9" stroke-linecap="round"/>
+</svg>"##;
+
+const DISPLAY_SELECTED_SVG: &[u8] =
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <rect x="2.5" y="4.2" width="19" height="12.6" rx="2.8" fill="#181F2B"/>
+  <rect x="4.6" y="6.3" width="14.8" height="8.4" rx="1.1" fill="#324156"/>
+  <path d="M12 16.8V19.8M8.2 19.8H15.8" stroke="#181F2B" stroke-width="1.9" stroke-linecap="round"/>
+</svg>"##;
+
+const SPEAKER_IDLE_SVG: &[u8] =
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <rect x="5.5" y="2.8" width="13" height="18.4" rx="2.6" stroke="#F5F7FA" stroke-width="1.8"/>
+  <circle cx="12" cy="7.5" r="1.4" fill="#F5F7FA"/>
+  <circle cx="12" cy="14.6" r="3.4" stroke="#F5F7FA" stroke-width="1.7"/>
+  <circle cx="12" cy="14.6" r="1.1" fill="#F5F7FA"/>
+</svg>"##;
+
+const SPEAKER_SELECTED_SVG: &[u8] =
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <rect x="5.5" y="2.8" width="13" height="18.4" rx="2.6" fill="#181F2B"/>
+  <circle cx="12" cy="7.5" r="1.4" fill="#EEF2F8"/>
+  <circle cx="12" cy="14.6" r="3.4" stroke="#EEF2F8" stroke-width="1.6"/>
+  <circle cx="12" cy="14.6" r="1.1" fill="#EEF2F8"/>
+</svg>"##;
+
+const SMART_TV_IDLE_SVG: &[u8] =
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <rect x="2.5" y="4.5" width="19" height="13" rx="2.8" stroke="#F5F7FA" stroke-width="1.9"/>
+  <path d="M8.5 20.2H15.5M12 17.6V20.2" stroke="#F5F7FA" stroke-width="1.8" stroke-linecap="round"/>
+</svg>"##;
+
+const SMART_TV_SELECTED_SVG: &[u8] =
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <rect x="2.5" y="4.5" width="19" height="13" rx="2.8" fill="#181F2B"/>
+  <path d="M8.5 20.2H15.5M12 17.6V20.2" stroke="#181F2B" stroke-width="1.9" stroke-linecap="round"/>
+</svg>"##;
+
+const CHECKMARK_CIRCLE_DARK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 22 22" fill="none">
+  <circle cx="11" cy="11" r="9.5" fill="#121722"/>
+  <path d="M7.3 11.3L9.9 13.9L15.0 8.5" stroke="#FFFFFF" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"##;
+
+const FLOATING_WAVE_LIVE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" fill="none">
+  <rect x="1" y="1" width="34" height="34" rx="9" fill="#153A45" stroke="#438699" stroke-width="1.1"/>
+  <path d="M10 21V15M14 24V12M18 26V10M22 23V13M26 20V16" stroke="#8CE8FF" stroke-width="2.2" stroke-linecap="round"/>
+</svg>"##;
+
+const FLOATING_WAVE_IDLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" fill="none">
+  <rect x="1" y="1" width="34" height="34" rx="9" fill="#2A3344" stroke="#455168" stroke-width="1.1"/>
+  <rect x="8.5" y="10.5" width="19" height="12" rx="2.4" stroke="#DCE3EE" stroke-width="1.8"/>
+  <path d="M13.5 25.5H22.5" stroke="#9BA5B7" stroke-width="1.8" stroke-linecap="round"/>
+</svg>"##;
+
+const ALL_DISPLAYS_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+  <path d="M11.5 14.5H4.2C3.1 14.5 2.2 13.6 2.2 12.5V6.2C2.2 5.1 3.1 4.2 4.2 4.2H13.8C14.9 4.2 15.8 5.1 15.8 6.2V7.8" stroke="#F5F7FA" stroke-width="1.6" stroke-linecap="round"/>
+  <rect x="12.2" y="9.2" width="5.6" height="7.4" rx="1.8" fill="#F5F7FA"/>
+  <circle cx="15.0" cy="14.1" r="1.1" fill="#2B3648"/>
+</svg>"##;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceIconKind {
+    Display,
+    Speaker,
+    SmartTv,
+}
+
+/// Classifies a discovered receiver's hardware model into a generic display or speaker glyph family.
+pub fn classify_device_icon(model: &str) -> DeviceIconKind {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.contains("audioaccessory") || lower.contains("homepod") || lower.contains("speaker") {
+        DeviceIconKind::Speaker
+    } else if lower.contains("appletv") || lower.is_empty() {
+        DeviceIconKind::Display
+    } else {
+        DeviceIconKind::SmartTv
+    }
+}
+
+fn artwork_handle(is_streaming: bool) -> svg::Handle {
+    static IDLE: OnceLock<svg::Handle> = OnceLock::new();
+    static LIVE: OnceLock<svg::Handle> = OnceLock::new();
+    if is_streaming {
+        LIVE.get_or_init(|| svg::Handle::from_memory(THROWBEAM_ARTWORK_LIVE_SVG))
+            .clone()
+    } else {
+        IDLE.get_or_init(|| svg::Handle::from_memory(THROWBEAM_ARTWORK_IDLE_SVG))
+            .clone()
+    }
+}
+
+fn refresh_icon_handle() -> svg::Handle {
+    static H: OnceLock<svg::Handle> = OnceLock::new();
+    H.get_or_init(|| svg::Handle::from_memory(REFRESH_ICON_SVG))
+        .clone()
+}
+
+fn speaker_low_handle(muted: bool) -> svg::Handle {
+    static LOW: OnceLock<svg::Handle> = OnceLock::new();
+    static MUTED: OnceLock<svg::Handle> = OnceLock::new();
+    if muted {
+        MUTED
+            .get_or_init(|| svg::Handle::from_memory(SPEAKER_MUTED_SVG))
+            .clone()
+    } else {
+        LOW.get_or_init(|| svg::Handle::from_memory(SPEAKER_LOW_SVG))
+            .clone()
+    }
+}
+
+fn speaker_high_handle() -> svg::Handle {
+    static H: OnceLock<svg::Handle> = OnceLock::new();
+    H.get_or_init(|| svg::Handle::from_memory(SPEAKER_HIGH_SVG))
+        .clone()
+}
+
+fn move_to_computer_handle() -> svg::Handle {
+    static H: OnceLock<svg::Handle> = OnceLock::new();
+    H.get_or_init(|| svg::Handle::from_memory(MOVE_TO_COMPUTER_SVG))
+        .clone()
+}
+
+fn device_icon_handle(kind: DeviceIconKind, selected: bool) -> svg::Handle {
+    static DISP_IDLE: OnceLock<svg::Handle> = OnceLock::new();
+    static DISP_SEL: OnceLock<svg::Handle> = OnceLock::new();
+    static SPK_IDLE: OnceLock<svg::Handle> = OnceLock::new();
+    static SPK_SEL: OnceLock<svg::Handle> = OnceLock::new();
+    static TV_IDLE: OnceLock<svg::Handle> = OnceLock::new();
+    static TV_SEL: OnceLock<svg::Handle> = OnceLock::new();
+
+    match (kind, selected) {
+        (DeviceIconKind::Display, false) => DISP_IDLE
+            .get_or_init(|| svg::Handle::from_memory(DISPLAY_IDLE_SVG))
+            .clone(),
+        (DeviceIconKind::Display, true) => DISP_SEL
+            .get_or_init(|| svg::Handle::from_memory(DISPLAY_SELECTED_SVG))
+            .clone(),
+        (DeviceIconKind::Speaker, false) => SPK_IDLE
+            .get_or_init(|| svg::Handle::from_memory(SPEAKER_IDLE_SVG))
+            .clone(),
+        (DeviceIconKind::Speaker, true) => SPK_SEL
+            .get_or_init(|| svg::Handle::from_memory(SPEAKER_SELECTED_SVG))
+            .clone(),
+        (DeviceIconKind::SmartTv, false) => TV_IDLE
+            .get_or_init(|| svg::Handle::from_memory(SMART_TV_IDLE_SVG))
+            .clone(),
+        (DeviceIconKind::SmartTv, true) => TV_SEL
+            .get_or_init(|| svg::Handle::from_memory(SMART_TV_SELECTED_SVG))
+            .clone(),
+    }
+}
+
+fn checkmark_circle_handle() -> svg::Handle {
+    static H: OnceLock<svg::Handle> = OnceLock::new();
+    H.get_or_init(|| svg::Handle::from_memory(CHECKMARK_CIRCLE_DARK_SVG))
+        .clone()
+}
+
+fn floating_wave_handle(is_streaming: bool) -> svg::Handle {
+    static LIVE: OnceLock<svg::Handle> = OnceLock::new();
+    static IDLE: OnceLock<svg::Handle> = OnceLock::new();
+    if is_streaming {
+        LIVE.get_or_init(|| svg::Handle::from_memory(FLOATING_WAVE_LIVE_SVG))
+            .clone()
+    } else {
+        IDLE.get_or_init(|| svg::Handle::from_memory(FLOATING_WAVE_IDLE_SVG))
+            .clone()
+    }
+}
+
+fn all_displays_icon_handle() -> svg::Handle {
+    static H: OnceLock<svg::Handle> = OnceLock::new();
+    H.get_or_init(|| svg::Handle::from_memory(ALL_DISPLAYS_ICON_SVG))
+        .clone()
+}
+
+// ============================================================================
+// Theme & Partial-Damage-Safe ThrowBeam Studio Widget Styles
+// ============================================================================
+
+pub fn throwbeam_theme() -> Theme {
+    Theme::custom(
+        "ThrowBeam Studio",
+        Palette {
+            background: AP_BG_BACKDROP,
+            text: AP_TEXT_PRIMARY,
+            primary: AP_BLUE,
+            success: AP_GREEN,
+            warning: AP_ORANGE,
+            danger: AP_RED,
+        },
+    )
+}
+
+pub fn studio_root_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(AP_BG_BACKDROP)),
+        border: Border::default(),
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+/// Primary ThrowBeam Control Sheet container (`radius: 28.0`).
+pub fn control_sheet_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(AP_SHEET_GLASS)),
+        border: Border {
+            color: AP_SHEET_BORDER,
+            width: 1.0,
+            radius: 28.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+/// Recessed capsule trough holding the 3-way Display Mode segmented control.
+pub fn mode_trough_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(AP_TROUGH_DARK)),
+        border: Border {
+            color: AP_PILL_BORDER,
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+pub fn glass_card_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(AP_FLOATING_IDLE)),
+        border: Border {
+            color: AP_FLOATING_IDLE_BORDER,
+            width: 1.0,
+            radius: 20.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+pub fn elevated_tile_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(AP_PILL_IDLE)),
+        border: Border {
+            color: AP_PILL_BORDER,
+            width: 1.0,
+            radius: 14.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+pub fn status_pill_style(accent: Color) -> impl Fn(&Theme) -> container::Style {
+    let fill = mix_rgb(AP_SHEET_GLASS, accent, 0.18);
+    let stroke = mix_rgb(AP_SHEET_GLASS, accent, 0.55);
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(fill)),
+        border: Border {
+            color: stroke,
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+pub fn hero_card_style(is_streaming: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| {
+        let (surface, border_color) = if is_streaming {
+            (AP_PILL_SELECTED, Color::WHITE)
+        } else {
+            (AP_PILL_IDLE, AP_PILL_BORDER)
+        };
+        container::Style {
+            background: Some(Background::Color(surface)),
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: 24.0.into(),
+            },
+            shadow: Shadow::default(),
+            ..Default::default()
+        }
+    }
+}
+
+pub fn studio_scrollable_style(_theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let scroller_color = match status {
+        scrollable::Status::Hovered {
+            is_horizontal_scrollbar_hovered,
+            is_vertical_scrollbar_hovered,
+            ..
+        } if is_horizontal_scrollbar_hovered || is_vertical_scrollbar_hovered => {
+            mix_rgb(AP_SHEET_BORDER, AP_TEXT_PRIMARY, 0.45)
+        }
+        scrollable::Status::Hovered { .. } => mix_rgb(AP_BG_BACKDROP, AP_SHEET_BORDER, 0.25),
+        scrollable::Status::Dragged { .. } => AP_TEXT_PRIMARY,
+        scrollable::Status::Active { .. } => mix_rgb(AP_BG_BACKDROP, AP_SHEET_BORDER, 0.18),
+    };
+
+    let rail = scrollable::Rail {
+        background: Some(Background::Color(AP_BG_BACKDROP)),
+        border: Border {
+            color: AP_BG_BACKDROP,
+            width: 0.0,
+            radius: 3.0.into(),
+        },
+        scroller: scrollable::Scroller {
+            background: Background::Color(scroller_color),
+            border: Border {
+                color: scroller_color,
+                width: 0.0,
+                radius: 3.0.into(),
+            },
+        },
+    };
+
+    scrollable::Style {
+        container: container::Style::default(),
+        vertical_rail: rail,
+        horizontal_rail: rail,
+        gap: Some(Background::Color(AP_BG_BACKDROP)),
+        auto_scroll: scrollable::AutoScroll {
+            background: Background::Color(AP_PILL_IDLE),
+            border: Border {
+                color: AP_PILL_BORDER,
+                width: 1.0,
+                radius: 12.0.into(),
+            },
+            shadow: Shadow::default(),
+            icon: AP_TEXT_PRIMARY,
+        },
+    }
+}
+
+pub fn subtle_rule_style(_theme: &Theme) -> rule::Style {
+    rule::Style {
+        color: AP_FLOATING_IDLE_BORDER,
+        radius: 0.0.into(),
+        fill_mode: rule::FillMode::Full,
+        snap: true,
+    }
+}
+
+pub fn throwbeam_input_style(_theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let (border_color, border_width) = match status {
+        text_input::Status::Focused { .. } => (AP_BLUE, 1.5),
+        text_input::Status::Hovered => (mix_rgb(AP_PILL_BORDER, AP_BLUE, 0.50), 1.0),
+        text_input::Status::Active | text_input::Status::Disabled => (AP_PILL_BORDER, 1.0),
+    };
+    text_input::Style {
+        background: Background::Color(AP_TROUGH_DARK),
+        border: Border {
+            color: border_color,
+            width: border_width,
+            radius: 12.0.into(),
+        },
+        icon: AP_TEXT_SECONDARY,
+        placeholder: mix_rgb(AP_TROUGH_DARK, AP_TEXT_SECONDARY, 0.65),
+        value: AP_TEXT_PRIMARY,
+        selection: mix_rgb(AP_TROUGH_DARK, AP_BLUE, 0.35),
+    }
+}
+
+/// Seamless capsule volume slider: minimal thick bar at rest, crisp circular thumb on hover/drag.
+pub fn throwbeam_volume_slider_style(
+    muted_or_zero: bool,
+) -> impl Fn(&Theme, slider::Status) -> slider::Style {
+    move |_theme: &Theme, status: slider::Status| {
+        let fill_color = if muted_or_zero {
+            AP_TRACK_UNFILLED
+        } else {
+            AP_TEXT_PRIMARY
+        };
+        let (rail_h, handle_r, handle_bg, border_w, border_c) = match status {
+            slider::Status::Active => (7.0, 3.5, fill_color, 0.0, fill_color),
+            slider::Status::Hovered => (8.0, 6.5, Color::WHITE, 1.0, AP_PILL_BORDER),
+            slider::Status::Dragged => (8.0, 7.0, Color::WHITE, 1.0, AP_PILL_BORDER),
+        };
+        slider::Style {
+            rail: slider::Rail {
+                backgrounds: (
+                    Background::Color(fill_color),
+                    Background::Color(AP_TRACK_UNFILLED),
+                ),
+                width: rail_h,
+                border: Border {
+                    color: AP_TRACK_UNFILLED,
+                    width: 0.0,
+                    radius: (rail_h * 0.5).into(),
+                },
+            },
+            handle: slider::Handle {
+                shape: slider::HandleShape::Circle { radius: handle_r },
+                background: Background::Color(handle_bg),
+                border_width: border_w,
+                border_color: border_c,
+            },
+        }
+    }
+}
+
+/// Unselected dark frosted stadium capsule for receiver rows & `Move to This Computer`.
+pub fn receiver_capsule_idle_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, border) = match status {
+        button::Status::Hovered => (AP_PILL_HOVER, mix_rgb(AP_PILL_BORDER, Color::WHITE, 0.22)),
+        button::Status::Pressed => (AP_PILL_PRESSED, AP_PILL_BORDER),
+        button::Status::Active | button::Status::Disabled => (AP_PILL_IDLE, AP_PILL_BORDER),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: AP_TEXT_PRIMARY,
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 24.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+/// Selected luminous frosted-white stadium capsule for active ThrowBeam receivers (`Kitchen ✓`, `Living Room ✓`).
+pub fn receiver_capsule_selected_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered => AP_PILL_SELECTED_HOVER,
+        button::Status::Pressed => AP_PILL_SELECTED_PRESSED,
+        button::Status::Active | button::Status::Disabled => AP_PILL_SELECTED,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: AP_INK_DARK,
+        border: Border {
+            color: Color::WHITE,
+            width: 1.0,
+            radius: 24.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+/// Segmented control capsule button when selected while actively streaming (luminous white pill).
+pub fn mode_segment_live_selected_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered => AP_PILL_SELECTED_HOVER,
+        button::Status::Pressed => AP_PILL_SELECTED_PRESSED,
+        button::Status::Active | button::Status::Disabled => AP_PILL_SELECTED,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: AP_INK_DARK,
+        border: Border {
+            color: Color::WHITE,
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+/// Segmented control capsule button when selected in idle standby (elevated frosted slate pill).
+pub fn mode_segment_idle_selected_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered => AP_PILL_HOVER,
+        button::Status::Pressed => AP_PILL_PRESSED,
+        button::Status::Active | button::Status::Disabled => AP_PILL_IDLE,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: AP_TEXT_PRIMARY,
+        border: Border {
+            color: mix_rgb(AP_PILL_BORDER, Color::WHITE, 0.25),
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+/// Unselected segment inside the recessed Display Mode trough.
+pub fn mode_segment_unselected_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, fg) = match status {
+        button::Status::Hovered => (mix_rgb(AP_TROUGH_DARK, AP_PILL_IDLE, 0.55), AP_TEXT_PRIMARY),
+        button::Status::Pressed => (AP_PILL_PRESSED, AP_TEXT_PRIMARY),
+        button::Status::Active | button::Status::Disabled => (AP_TROUGH_DARK, AP_TEXT_SECONDARY),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: fg,
+        border: Border {
+            color: bg,
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+/// Subtle circular button on the sheet surface (e.g. refresh / speaker mute / max buttons).
+pub fn sheet_icon_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, border) = match status {
+        button::Status::Hovered => (AP_PILL_HOVER, AP_PILL_BORDER),
+        button::Status::Pressed => (AP_PILL_PRESSED, AP_PILL_BORDER),
+        button::Status::Disabled => (AP_TROUGH_DARK, AP_FLOATING_IDLE_BORDER),
+        button::Status::Active => (AP_PILL_IDLE, AP_PILL_BORDER),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: AP_TEXT_PRIMARY,
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+/// Flush speaker-endpoint button inside the Control Sheet.
+pub fn speaker_endpoint_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered => AP_PILL_IDLE,
+        button::Status::Pressed => AP_PILL_PRESSED,
+        button::Status::Active | button::Status::Disabled => AP_SHEET_GLASS,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: AP_TEXT_SECONDARY,
+        border: Border {
+            color: bg,
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+/// Floating ocean-teal / slate status card below the main Control Sheet.
+pub fn floating_status_card_button_style(
+    is_streaming: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let (bg, border) = if is_streaming {
+            match status {
+                button::Status::Hovered => (
+                    AP_FLOATING_TEAL_HOVER,
+                    mix_rgb(AP_FLOATING_TEAL_BORDER, Color::WHITE, 0.20),
+                ),
+                button::Status::Pressed => (
+                    mix_rgb(AP_FLOATING_TEAL, AP_BG_BACKDROP, 0.18),
+                    AP_FLOATING_TEAL_BORDER,
+                ),
+                button::Status::Active | button::Status::Disabled => {
+                    (AP_FLOATING_TEAL, AP_FLOATING_TEAL_BORDER)
+                }
+            }
+        } else {
+            match status {
+                button::Status::Hovered => (
+                    AP_FLOATING_IDLE_HOVER,
+                    mix_rgb(AP_FLOATING_IDLE_BORDER, Color::WHITE, 0.18),
+                ),
+                button::Status::Pressed => (AP_TROUGH_DARK, AP_FLOATING_IDLE_BORDER),
+                button::Status::Active | button::Status::Disabled => {
+                    (AP_FLOATING_IDLE, AP_FLOATING_IDLE_BORDER)
+                }
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: AP_TEXT_PRIMARY,
+            border: Border {
+                color: border,
+                width: 1.0,
+                radius: 20.0.into(),
+            },
+            shadow: Shadow::default(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Centered bottom stadium capsule button (`All Speakers & TVs` / `Connect by IP…`).
+pub fn bottom_capsule_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, border) = match status {
+        button::Status::Hovered => (
+            AP_BOTTOM_PILL_HOVER,
+            mix_rgb(AP_BOTTOM_PILL_BORDER, Color::WHITE, 0.22),
+        ),
+        button::Status::Pressed => (AP_PILL_PRESSED, AP_BOTTOM_PILL_BORDER),
+        button::Status::Active | button::Status::Disabled => {
+            (AP_BOTTOM_PILL, AP_BOTTOM_PILL_BORDER)
+        }
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: AP_TEXT_PRIMARY,
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+/// Primary blue capsule button (used in modals & primary confirmations).
+pub fn pill_button_primary(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered => AP_BLUE_HOVER,
+        button::Status::Pressed => AP_BLUE_PRESSED,
+        button::Status::Disabled => AP_PILL_IDLE,
+        button::Status::Active => AP_BLUE,
+    };
+    let fg = if matches!(status, button::Status::Disabled) {
+        AP_TEXT_SECONDARY
+    } else {
+        Color::WHITE
+    };
+    let border_color = if matches!(status, button::Status::Disabled) {
+        AP_PILL_BORDER
+    } else {
+        bg
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: fg,
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+pub fn pill_button_active_live(theme: &Theme, status: button::Status) -> button::Style {
+    receiver_capsule_selected_style(theme, status)
+}
+
+pub fn pill_button_secondary(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, border) = match status {
+        button::Status::Hovered => (AP_PILL_HOVER, mix_rgb(AP_PILL_BORDER, Color::WHITE, 0.20)),
+        button::Status::Pressed => (AP_PILL_PRESSED, AP_PILL_BORDER),
+        button::Status::Active | button::Status::Disabled => (AP_PILL_IDLE, AP_PILL_BORDER),
+    };
+    let fg = if matches!(status, button::Status::Disabled) {
+        AP_TEXT_SECONDARY
+    } else {
+        AP_TEXT_PRIMARY
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: fg,
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+pub fn pill_button_danger(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered => Color::from_rgb(1.000, 0.369, 0.329),
+        button::Status::Pressed => Color::from_rgb(0.839, 0.200, 0.169),
+        button::Status::Active | button::Status::Disabled => mix_rgb(AP_SHEET_GLASS, AP_RED, 0.22),
+    };
+    let fg = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        Color::WHITE
+    } else {
+        AP_RED
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: fg,
+        border: Border {
+            color: mix_rgb(AP_SHEET_GLASS, AP_RED, 0.62),
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+// ============================================================================
+// Props, Formatting Helpers & ThrowBeam Control Sheet
+// ============================================================================
+
+/// Properties & callbacks driving the ThrowBeam Control Sheet.
+pub struct InspectorViewProps<'a, Message> {
+    pub snapshot: &'a InspectorSnapshot,
+    pub tray_available: bool,
+    pub discovered_devices: &'a [DiscoveredDevice],
+    pub preferred_mode: CaptureModeChoice,
+    pub volume_level: f32,
+    pub volume_muted: bool,
+    pub diagnostics_expanded: bool,
+    pub doctor_copy_status: Option<&'a str>,
+    pub on_select_mode: fn(CaptureModeChoice) -> Message,
+    pub on_cast_mode: fn(DiscoveredDevice, CaptureModeChoice) -> Message,
+    pub on_volume_changed: fn(f32) -> Message,
+    pub on_toggle_mute: Message,
+    pub on_max_volume: Message,
+    pub on_toggle_diagnostics: Message,
+    pub on_stop: Message,
+    pub on_refresh_discovery: Message,
+    pub on_open_direct_ip: Message,
+    pub on_copy_doctor: Message,
+    pub on_quit: Message,
+}
+
+/// Formats the active capture -> encode pipeline badge for Stream Diagnostics.
+pub fn format_pipeline_badge(snap: &InspectorSnapshot) -> Cow<'static, str> {
+    match snap.backend {
+        Some(LinuxCodecBackend::VaApiHardware) => {
+            let path = if snap.telemetry.capture_is_dmabuf {
+                "DMA-BUF"
+            } else {
+                "MemFd"
+            };
+            Cow::Owned(format!("{path} → {}", snap.encoder_label))
+        }
+        Some(LinuxCodecBackend::CiscoOpenH264Fallback) => {
+            Cow::Owned(format!("MemFd → {}", snap.encoder_label))
+        }
+        Some(LinuxCodecBackend::NvencHardware) => {
+            Cow::Owned(format!("DMA-BUF → {}", snap.encoder_label))
+        }
+        None => Cow::Borrowed("Idle — Pipeline Standby"),
+    }
+}
+
+/// Formats the timing lock badge (`NTP 0xD4 Phase-Locked` vs `PTP 0xD7 Phase-Locked`).
+pub fn format_timing_badge(mode: Option<TimingMode>, clock_id: u64) -> Cow<'static, str> {
+    match mode {
+        Some(TimingMode::PtpConfirmed) => {
+            Cow::Owned(format!("PTP 0xD7 Phase-Locked (ClockID 0x{clock_id:016X})"))
+        }
+        Some(TimingMode::Ptp) => {
+            if clock_id == 0 {
+                Cow::Borrowed("PTP 0xD7 Phase-Locked (Port Override)")
+            } else {
+                Cow::Owned(format!("PTP 0xD7 Phase-Locked (ClockID 0x{clock_id:016X})"))
+            }
+        }
+        Some(TimingMode::NtpFallback) => Cow::Borrowed("NTP 0xD4 Phase-Locked (Fallback)"),
+        Some(TimingMode::Ntp) => Cow::Borrowed("NTP 0xD4 Phase-Locked (0xD2/0xD3)"),
+        None => Cow::Borrowed("Not Negotiated"),
+    }
+}
+
+/// Formats the active lossless `streamType = 96` audio format badge (e.g. `"48 kHz · 16-bit ALAC (0 dB)"`).
+pub fn format_audio_format_badge(
+    format: Option<RealtimeAudioFormat>,
+    boost: bool,
+) -> Cow<'static, str> {
+    match format {
+        Some(fmt) => Cow::Borrowed(fmt.label(boost)),
+        None => Cow::Borrowed(if boost {
+            "Standby (+4.5 dB)"
+        } else {
+            "Standby (0 dB)"
+        }),
+    }
+}
+
+/// Formats a byte count cleanly (`B`, `KB`, `MB`, `GB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// UTF-8-safe character truncation helper preventing pathological mDNS/error labels from
+/// overflowing sheet headers or pills.
+pub fn ellipsize_chars<'a>(input: &'a str, max_chars: usize) -> Cow<'a, str> {
+    if max_chars <= 1 {
+        return Cow::Borrowed("…");
+    }
+    let mut char_indices = input.char_indices();
+    if char_indices.nth(max_chars).is_none() {
+        return Cow::Borrowed(input);
+    }
+    let cut_byte = input
+        .char_indices()
+        .nth(max_chars - 1)
+        .map(|(i, _)| i)
+        .unwrap_or(input.len());
+    let prefix = input[..cut_byte].trim_end();
+    Cow::Owned(format!("{prefix}…"))
+}
+
+fn metric_kv_row<'a, Message: 'a>(
+    label: &'a str,
+    value: impl Into<Cow<'a, str>>,
+) -> Element<'a, Message> {
+    row![
+        text(label)
+            .size(12)
+            .color(AP_TEXT_SECONDARY)
+            .wrapping(text::Wrapping::None),
+        container(
+            text(value.into())
+                .size(12)
+                .color(AP_TEXT_PRIMARY)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .align_x(iced::alignment::Horizontal::Right),
+        )
+        .width(Length::Fill)
+        .align_x(iced::alignment::Horizontal::Right)
+        .clip(true),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// Sanitizes raw discovery backend error strings so user-facing copy stays concise, calm,
+/// and strictly free of legacy protocol branding.
+fn sanitize_discovery_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const LEGACY_TOKEN: &[u8] = b"airplay";
+    if !lower
+        .as_bytes()
+        .windows(LEGACY_TOKEN.len())
+        .any(|w| w == LEGACY_TOKEN)
+    {
+        return trimmed.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let lower_bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < lower_bytes.len() {
+        if lower_bytes[i..].starts_with(LEGACY_TOKEN) {
+            out.push_str("wireless display");
+            i += LEGACY_TOKEN.len();
+            if lower_bytes[i..].starts_with(b" 2") {
+                i += 2;
+            }
+        } else {
+            let ch = trimmed[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Computes the idle Control Sheet header subtitle and color for the current discovery state.
+pub(crate) fn idle_discovery_header_subtitle(
+    device_count: usize,
+    discovery_state: &DiscoveryState,
+) -> (Cow<'static, str>, Color) {
+    match (device_count, discovery_state) {
+        (0, DiscoveryState::Scanning) => {
+            (Cow::Borrowed("Searching local network…"), AP_TEXT_SECONDARY)
+        }
+        (0, DiscoveryState::Ready) => (
+            Cow::Borrowed("No wireless displays found"),
+            AP_TEXT_SECONDARY,
+        ),
+        (0, DiscoveryState::Error(_)) => (
+            Cow::Borrowed("Network discovery unavailable"),
+            AP_TEXT_SECONDARY,
+        ),
+        (1, DiscoveryState::Scanning) => (
+            Cow::Borrowed("1 wireless display · Refreshing…"),
+            AP_TEXT_SECONDARY,
+        ),
+        (n, DiscoveryState::Scanning) => (
+            Cow::Owned(format!("{n} wireless displays · Refreshing…")),
+            AP_TEXT_SECONDARY,
+        ),
+        (1, _) => (
+            Cow::Borrowed("1 wireless display available"),
+            AP_TEXT_SECONDARY,
+        ),
+        (n, _) => (
+            Cow::Owned(format!("{n} wireless displays available")),
+            AP_TEXT_SECONDARY,
+        ),
+    }
+}
+
+/// Computes the empty-list card heading and guidance text for the current discovery state.
+pub(crate) fn empty_discovery_card_copy(
+    discovery_state: &DiscoveryState,
+) -> (&'static str, Cow<'static, str>) {
+    match discovery_state {
+        DiscoveryState::Scanning => (
+            "Searching for Displays…",
+            Cow::Borrowed(
+                "Looking for compatible wireless displays and speakers on your local network.",
+            ),
+        ),
+        DiscoveryState::Ready => (
+            "No wireless displays found",
+            Cow::Borrowed(
+                "Ensure your wireless display is awake on the same network, then click Refresh or Connect by IP below.",
+            ),
+        ),
+        DiscoveryState::Error(msg) => {
+            let cleaned = sanitize_discovery_error(msg);
+            let hint = if cleaned.is_empty() {
+                Cow::Borrowed(
+                    "Automatic search could not reach local discovery. Try Refresh again or use Connect by IP below.",
+                )
+            } else {
+                Cow::Owned(format!(
+                    "Try Refresh again or use Connect by IP below ({}).",
+                    ellipsize_chars(&cleaned, 72)
+                ))
+            };
+            ("Network discovery unavailable", hint)
+        }
+    }
+}
+
+/// Renders the ThrowBeam Control Sheet (test compatibility wrapper).
+#[cfg(test)]
+pub fn view_inspector<'a, Message: Clone + 'a>(
+    props: InspectorViewProps<'a, Message>,
+) -> Element<'a, Message> {
+    static READY: DiscoveryState = DiscoveryState::Ready;
+    view_inspector_with_discovery(props, &READY)
+}
+
+/// Renders the ThrowBeam Control Sheet with explicit discovery status.
+pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
+    props: InspectorViewProps<'a, Message>,
+    discovery_state: &'a DiscoveryState,
+) -> Element<'a, Message> {
+    let snap = props.snapshot;
+    let t = &snap.telemetry;
+    let is_streaming = matches!(snap.phase, SessionPhase::Streaming);
+    let is_scanning = matches!(discovery_state, DiscoveryState::Scanning);
+    let is_active = matches!(
+        snap.phase,
+        SessionPhase::WaitingPortal
+            | SessionPhase::Connecting
+            | SessionPhase::WaitingPin { .. }
+            | SessionPhase::Streaming
+            | SessionPhase::Stopping
+    );
+
+    // 1. Top Sheet Header (Artwork Squircle + Title / Subtitle + Circular Refresh Button)
+    let (sheet_title, sheet_subtitle, subtitle_color): (Cow<'a, str>, Cow<'a, str>, Color) =
+        match &snap.phase {
+            SessionPhase::Idle => {
+                let (subtitle, color) =
+                    idle_discovery_header_subtitle(props.discovered_devices.len(), discovery_state);
+                (Cow::Borrowed("ThrowBeam"), subtitle, color)
+            }
+            SessionPhase::WaitingPortal => (
+                Cow::Borrowed("ThrowBeam"),
+                Cow::Borrowed("Choose a display or window…"),
+                AP_ORANGE,
+            ),
+            SessionPhase::Connecting => (
+                ellipsize_chars(snap.target_name.as_str(), 48),
+                Cow::Borrowed("Connecting…"),
+                AP_TEXT_SECONDARY,
+            ),
+            SessionPhase::WaitingPin { device_name } => (
+                ellipsize_chars(device_name.as_str(), 48),
+                Cow::Borrowed("Enter the 4-digit code shown on TV"),
+                AP_ORANGE,
+            ),
+            SessionPhase::Streaming => {
+                let detail = if t.canvas_width > 0 && t.canvas_height > 0 {
+                    Cow::Owned(format!(
+                        "{}  ·  {}×{} @ {} fps",
+                        snap.active_mode.active_badge(),
+                        t.canvas_width,
+                        t.canvas_height,
+                        snap.fps
+                    ))
+                } else {
+                    Cow::Owned(format!(
+                        "{}  ·  Lossless Audio",
+                        snap.active_mode.active_badge()
+                    ))
+                };
+                (
+                    ellipsize_chars(snap.target_name.as_str(), 48),
+                    detail,
+                    AP_TEXT_SECONDARY,
+                )
+            }
+            SessionPhase::Stopping => (
+                Cow::Borrowed("Disconnecting…"),
+                Cow::Borrowed("Moving back to this computer…"),
+                AP_TEXT_SECONDARY,
+            ),
+            SessionPhase::Error(err) => (
+                Cow::Borrowed("ThrowBeam Interrupted"),
+                ellipsize_chars(err.as_str(), 96),
+                AP_RED,
+            ),
+        };
+
+    let header_row = row![
+        svg(artwork_handle(is_streaming)).width(46).height(46),
+        container(
+            column![
+                text(sheet_title)
+                    .size(17)
+                    .color(AP_TEXT_PRIMARY)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                text(sheet_subtitle)
+                    .size(13)
+                    .color(subtitle_color)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .clip(true),
+        button(
+            container(svg(refresh_icon_handle()).width(15).height(15))
+                .center_x(Length::Shrink)
+                .center_y(Length::Shrink),
+        )
+        .padding([7, 7])
+        .style(sheet_icon_button_style)
+        .on_press_maybe((!is_scanning).then_some(props.on_refresh_discovery)),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    // 2. Capsule Volume Slider Row (mute button — slider track — max volume button)
+    let effective_vol = if props.volume_muted {
+        0.0
+    } else {
+        props.volume_level.clamp(0.0, 1.0)
+    };
+    let muted_or_zero = props.volume_muted || effective_vol <= 0.005;
+
+    let volume_row = row![
+        button(svg(speaker_low_handle(muted_or_zero)).width(16).height(16))
+            .padding([4, 5])
+            .style(speaker_endpoint_button_style)
+            .on_press(props.on_toggle_mute),
+        slider(0.0_f32..=1.0_f32, effective_vol, props.on_volume_changed)
+            .step(0.01_f32)
+            .height(20)
+            .style(throwbeam_volume_slider_style(muted_or_zero)),
+        button(svg(speaker_high_handle()).width(16).height(16))
+            .padding([4, 5])
+            .style(speaker_endpoint_button_style)
+            .on_press(props.on_max_volume),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    // 3. Segmented Display Mode Capsule (`Mirror Display` · `Extend Display` · `Share Window…`)
+    let is_streaming_or_stopping =
+        matches!(snap.phase, SessionPhase::Streaming | SessionPhase::Stopping);
+    let highlighted_mode = if is_streaming_or_stopping {
+        snap.active_mode
+    } else {
+        props.preferred_mode
+    };
+
+    let mut mode_segments = row![].spacing(3).align_y(Alignment::Center);
+    for mode in CaptureModeChoice::ALL {
+        let is_selected = highlighted_mode == mode;
+        let label = match mode {
+            CaptureModeChoice::PrimaryMonitor => "Mirror Display",
+            CaptureModeChoice::Virtual1080p60 => "Extend Display",
+            CaptureModeChoice::SingleWindow => {
+                if is_streaming_or_stopping && snap.active_mode == CaptureModeChoice::SingleWindow {
+                    "Switch Window…"
+                } else {
+                    "Share Window…"
+                }
+            }
+        };
+        let seg_style: fn(&Theme, button::Status) -> button::Style =
+            if is_selected && is_streaming_or_stopping {
+                mode_segment_live_selected_style
+            } else if is_selected {
+                mode_segment_idle_selected_style
+            } else {
+                mode_segment_unselected_style
+            };
+        mode_segments = mode_segments.push(
+            button(
+                container(text(label).size(12).wrapping(text::Wrapping::None))
+                    .width(Length::Fill)
+                    .center_x(Length::Fill)
+                    .clip(true),
+            )
+            .width(Length::Fill)
+            .padding([7, 5])
+            .style(seg_style)
+            .on_press((props.on_select_mode)(mode)),
+        );
+    }
+
+    let mode_trough = container(mode_segments)
+        .padding(3)
+        .width(Length::Fill)
+        .style(mode_trough_style);
+
+    // 4. Pill Stack: `Move to This Computer` (when active) + Discovered Receiver Stadium Capsules
+    let mut pills_col = column![].spacing(9).width(Length::Fill);
+
+    if is_active {
+        let move_back_pill = button(
+            row![
+                svg(move_to_computer_handle()).width(21).height(21),
+                container(
+                    text("Move to This Computer")
+                        .size(15)
+                        .color(AP_TEXT_PRIMARY)
+                        .wrapping(text::Wrapping::None),
+                )
+                .width(Length::Fill)
+                .clip(true),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding([12, 16])
+        .width(Length::Fill)
+        .style(receiver_capsule_idle_style)
+        .on_press(props.on_stop.clone());
+
+        pills_col = pills_col.push(move_back_pill);
+    }
+
+    if props.discovered_devices.is_empty() {
+        let (empty_heading, empty_body) = empty_discovery_card_copy(discovery_state);
+        let empty_card = container(
+            column![
+                text(empty_heading)
+                    .size(14)
+                    .color(AP_TEXT_PRIMARY)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                text(empty_body)
+                    .size(12)
+                    .color(AP_TEXT_SECONDARY)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(4),
+        )
+        .padding([14, 16])
+        .width(Length::Fill)
+        .style(elevated_tile_style);
+
+        pills_col = pills_col.push(empty_card);
+    } else {
+        let launch_mode = if is_streaming_or_stopping {
+            snap.active_mode
+        } else {
+            props.preferred_mode
+        };
+
+        for dev in props.discovered_devices {
+            let raw_name = friendly_device_name(dev);
+            let name = ellipsize_chars(&raw_name, 52).into_owned();
+            let connected_here =
+                is_active && snap.active_device_id.as_deref() == Some(dev.id.as_str());
+            let icon_kind = classify_device_icon(&dev.model);
+
+            let sub_caption: Option<Cow<'static, str>> = if connected_here {
+                match &snap.phase {
+                    SessionPhase::Streaming => Some(Cow::Owned(format!(
+                        "{}  ·  {}",
+                        snap.active_mode.active_badge(),
+                        ellipsize_chars(&snap.audio_label, 44)
+                    ))),
+                    SessionPhase::WaitingPortal => Some(Cow::Borrowed("Select display or window…")),
+                    SessionPhase::WaitingPin { .. } => {
+                        Some(Cow::Borrowed("Enter 4-digit code shown on TV…"))
+                    }
+                    SessionPhase::Connecting => Some(Cow::Borrowed("Connecting…")),
+                    SessionPhase::Stopping => Some(Cow::Borrowed("Disconnecting…")),
+                    _ => None,
+                }
+            } else if dev.discovery_source == DiscoverySource::DirectIpGetInfo {
+                Some(Cow::Borrowed("Direct IP"))
+            } else {
+                None
+            };
+
+            let name_color = if connected_here {
+                AP_INK_DARK
+            } else {
+                AP_TEXT_PRIMARY
+            };
+            let sub_color = if connected_here {
+                AP_INK_SUBTLE
+            } else {
+                AP_TEXT_SECONDARY
+            };
+
+            let label_col = if let Some(sub) = sub_caption {
+                column![
+                    text(name)
+                        .size(15)
+                        .color(name_color)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    text(sub)
+                        .size(12)
+                        .color(sub_color)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(1)
+                .width(Length::Fill)
+            } else {
+                column![text(name)
+                    .size(15)
+                    .color(name_color)
+                    .wrapping(text::Wrapping::WordOrGlyph)]
+                .width(Length::Fill)
+            };
+
+            let mut pill_row = row![
+                svg(device_icon_handle(icon_kind, connected_here))
+                    .width(24)
+                    .height(24),
+                container(label_col).width(Length::Fill).clip(true),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center);
+
+            if connected_here {
+                pill_row = pill_row.push(svg(checkmark_circle_handle()).width(22).height(22));
+            }
+
+            let pill_style: fn(&Theme, button::Status) -> button::Style = if connected_here {
+                receiver_capsule_selected_style
+            } else {
+                receiver_capsule_idle_style
+            };
+
+            let action_msg = if connected_here {
+                props.on_stop.clone()
+            } else {
+                (props.on_cast_mode)(dev.clone(), launch_mode)
+            };
+
+            pills_col = pills_col.push(
+                button(pill_row)
+                    .padding([12, 16])
+                    .width(Length::Fill)
+                    .style(pill_style)
+                    .on_press(action_msg),
+            );
+        }
+    }
+
+    let main_sheet = container(
+        column![header_row, volume_row, mode_trough, pills_col]
+            .spacing(14)
+            .width(Length::Fill),
+    )
+    .padding([18, 18])
+    .width(Length::Fill)
+    .style(control_sheet_style);
+
+    // 5. Secondary Floating Audio & Session Status Card
+    let (floating_primary, floating_secondary): (Cow<'a, str>, Cow<'a, str>) = if is_streaming {
+        let timing_short = match snap.timing_mode {
+            Some(TimingMode::PtpConfirmed | TimingMode::Ptp) => "PTP Locked",
+            Some(TimingMode::Ntp | TimingMode::NtpFallback) => "NTP Locked",
+            None => "Clock Syncing",
+        };
+        (
+            Cow::Owned(format!(
+                "{}  ·  {}",
+                ellipsize_chars(&snap.target_name, 36),
+                format_audio_format_badge(snap.audio_format, snap.audio_gain_boost)
+            )),
+            Cow::Owned(format!(
+                "{timing_short}  ·  avg {:.1} ms encode",
+                t.avg_encode_latency_us as f64 / 1000.0
+            )),
+        )
+    } else {
+        let secondary = if props.tray_available {
+            "Active in top bar  ·  Stream diagnostics"
+        } else {
+            "Standalone mode  ·  Stream diagnostics"
+        };
+        (
+            Cow::Borrowed("This Computer  ·  System Audio"),
+            Cow::Borrowed(secondary),
+        )
+    };
+
+    let dots_glyph = if props.diagnostics_expanded {
+        "Hide"
+    } else {
+        "••••"
+    };
+
+    let floating_card = button(
+        row![
+            svg(floating_wave_handle(is_streaming)).width(36).height(36),
+            container(
+                column![
+                    text(floating_primary)
+                        .size(13)
+                        .color(AP_TEXT_PRIMARY)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    text(floating_secondary)
+                        .size(12)
+                        .color(if is_streaming {
+                            AP_TEXT_TEAL_SUB
+                        } else {
+                            AP_TEXT_SECONDARY
+                        })
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .clip(true),
+            text(dots_glyph)
+                .size(12)
+                .color(if is_streaming {
+                    AP_TEXT_TEAL_SUB
+                } else {
+                    AP_TEXT_SECONDARY
+                })
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(11)
+        .align_y(Alignment::Center),
+    )
+    .padding([11, 14])
+    .width(Length::Fill)
+    .style(floating_status_card_button_style(is_streaming))
+    .on_press(props.on_toggle_diagnostics);
+
+    // 6. Optional Expandable Stream Diagnostics Drawer (Glass-Box Engine Telemetry + Doctor Bundle)
+    let mut sheet_stack = column![main_sheet, floating_card]
+        .spacing(12)
+        .max_width(440)
+        .width(Length::Fill);
+
+    if props.diagnostics_expanded {
+        let pipeline_badge = format_pipeline_badge(snap);
+        let timing_badge = format_timing_badge(snap.timing_mode, snap.clock_id);
+        let cipher_str = snap.video_cipher.map(|c| c.as_str()).unwrap_or("standby");
+        let res_str = if t.canvas_width > 0 && t.canvas_height > 0 {
+            format!(
+                "{}×{} @ {} fps ({:.2} ms)",
+                t.canvas_width,
+                t.canvas_height,
+                snap.fps,
+                t.avg_encode_latency_us as f64 / 1000.0
+            )
+        } else {
+            format!("Standby ({} fps target)", snap.fps)
+        };
+        let wifi_str: Cow<'static, str> = if t.wifi_signal_dbm != 0 || t.wifi_link_quality != 0 {
+            Cow::Owned(format!(
+                "{} dBm ({}/70)",
+                t.wifi_signal_dbm, t.wifi_link_quality
+            ))
+        } else {
+            Cow::Borrowed("Wired / N/A")
+        };
+
+        let mut diag_col = column![
+            row![
+                text("Stream Diagnostics")
+                    .size(14)
+                    .color(AP_TEXT_PRIMARY)
+                    .wrapping(text::Wrapping::None),
+                Space::new().width(Length::Fill),
+                button(text("Copy Report").size(12).wrapping(text::Wrapping::None))
+                    .padding([5, 12])
+                    .style(pill_button_secondary)
+                    .on_press(props.on_copy_doctor),
+            ]
+            .align_y(Alignment::Center),
+            rule::horizontal(1).style(subtle_rule_style),
+            metric_kv_row("Pipeline", pipeline_badge),
+            metric_kv_row("Canvas & Encode", res_str),
+            metric_kv_row("Clock Sync", timing_badge),
+            metric_kv_row("Cipher & Wi-Fi", format!("{cipher_str} · {wifi_str}")),
+            metric_kv_row(
+                "Video Sent",
+                format!(
+                    "{} frames ({})",
+                    t.video_frames_sent,
+                    format_bytes(t.video_bytes_sent)
+                ),
+            ),
+            metric_kv_row(
+                "Keepalives / Overruns",
+                format!("{} / {}", t.static_keepalive_frames, t.ring_overruns),
+            ),
+            metric_kv_row(
+                "Audio Format",
+                format_audio_format_badge(snap.audio_format, snap.audio_gain_boost),
+            ),
+            metric_kv_row(
+                "Audio Packets",
+                format!(
+                    "{} ({} links, {}%)",
+                    t.audio_packets_sent,
+                    t.audio_active_links,
+                    t.audio_peak_level_permille / 10
+                ),
+            ),
+            metric_kv_row(
+                "NACKs / Heartbeats",
+                format!(
+                    "{} / {} · {} hb",
+                    t.audio_nacks_received, t.audio_retransmits_sent, t.feedback_heartbeats_sent
+                ),
+            ),
+        ]
+        .spacing(6);
+
+        if let Some(copy_msg) = props.doctor_copy_status {
+            diag_col = diag_col.push(text(copy_msg).size(12).color(AP_GREEN));
+        }
+
+        sheet_stack = sheet_stack.push(
+            container(diag_col)
+                .padding([14, 16])
+                .width(Length::Fill)
+                .style(glass_card_style),
+        );
+    }
+
+    // 7. Bottom Centered Capsule Pills (`[ 📺  Connect by IP… ]` + `[ Quit ]`)
+    let bottom_capsules = row![
+        Space::new().width(Length::Fill),
+        button(
+            row![
+                svg(all_displays_icon_handle()).width(16).height(16),
+                text("Connect by IP…")
+                    .size(13)
+                    .color(AP_TEXT_PRIMARY)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 16])
+        .style(bottom_capsule_button_style)
+        .on_press(props.on_open_direct_ip),
+        button(
+            text("Quit")
+                .size(13)
+                .color(AP_TEXT_SECONDARY)
+                .wrapping(text::Wrapping::None),
+        )
+        .padding([8, 14])
+        .style(pill_button_secondary)
+        .on_press(props.on_quit),
+        Space::new().width(Length::Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    sheet_stack = sheet_stack.push(bottom_capsules);
+
+    let centered_shell = container(sheet_stack)
+        .width(Length::Fill)
+        .center_x(Length::Fill)
+        .padding([16, 16]);
+
+    let scroll = scrollable(centered_shell)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(5)
+                .scroller_width(5)
+                .margin(2),
+        ))
+        .style(studio_scrollable_style);
+
+    container(scroll)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(studio_root_style)
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_tiny_skia_safe_border(border: Border) {
+        if border.width > 0.0 {
+            assert_eq!(
+                border.color.a, 1.0,
+                "visible border color must be opaque for deterministic partial-damage redraws"
+            );
+            let radii = <[f32; 4]>::from(border.radius);
+            for r in radii {
+                assert!(
+                    r == 0.0 || r > border.width / 2.0,
+                    "border radius {r} must be 0 or > border.width / 2.0 ({}) to stay on tiny-skia simple_border path",
+                    border.width / 2.0
+                );
+            }
+        }
+    }
+
+    fn assert_tiny_skia_safe_container(style: container::Style) {
+        assert_eq!(
+            style.shadow.color.a, 0.0,
+            "container shadow alpha must be 0.0 (iced_tiny_skia draws shadows with clip_mask = None)"
+        );
+        assert_eq!(style.shadow.blur_radius, 0.0);
+        if let Some(bg) = style.background {
+            match bg {
+                Background::Color(c) => {
+                    assert_eq!(c.a, 1.0, "container background must be opaque solid color")
+                }
+                Background::Gradient(_) => {
+                    panic!("avoid gradient fills on frequently damaged tiny-skia containers")
+                }
+            }
+        }
+        assert_tiny_skia_safe_border(style.border);
+    }
+
+    fn assert_tiny_skia_safe_button(style: button::Style) {
+        assert_eq!(
+            style.shadow.color.a, 0.0,
+            "button shadow alpha must be 0.0 (iced_tiny_skia draws shadows with clip_mask = None)"
+        );
+        assert_eq!(style.shadow.blur_radius, 0.0);
+        if let Some(Background::Color(c)) = style.background {
+            assert_eq!(c.a, 1.0, "button background must be opaque solid color");
+        } else {
+            panic!("button must use solid Background::Color");
+        }
+        assert_tiny_skia_safe_border(style.border);
+    }
+
+    fn assert_tiny_skia_safe_slider(style: slider::Style) {
+        for bg in [style.rail.backgrounds.0, style.rail.backgrounds.1] {
+            match bg {
+                Background::Color(c) => {
+                    assert_eq!(
+                        c.a, 1.0,
+                        "slider rail background must be opaque solid color"
+                    );
+                }
+                Background::Gradient(_) => panic!("slider rail must use solid Background::Color"),
+            }
+        }
+        assert_tiny_skia_safe_border(style.rail.border);
+        match style.handle.background {
+            Background::Color(c) => {
+                assert_eq!(
+                    c.a, 1.0,
+                    "slider handle background must be opaque solid color"
+                );
+            }
+            Background::Gradient(_) => panic!("slider handle must use solid Background::Color"),
+        }
+        if style.handle.border_width > 0.0 {
+            assert_eq!(style.handle.border_color.a, 1.0);
+        }
+    }
+
+    #[test]
+    fn test_all_studio_styles_are_tiny_skia_partial_damage_safe() {
+        let theme = throwbeam_theme();
+
+        assert_tiny_skia_safe_container(studio_root_style(&theme));
+        assert_tiny_skia_safe_container(control_sheet_style(&theme));
+        assert_tiny_skia_safe_container(mode_trough_style(&theme));
+        assert_tiny_skia_safe_container(glass_card_style(&theme));
+        assert_tiny_skia_safe_container(elevated_tile_style(&theme));
+        assert_tiny_skia_safe_container(hero_card_style(false)(&theme));
+        assert_tiny_skia_safe_container(hero_card_style(true)(&theme));
+        for accent in [AP_BLUE, AP_GREEN, AP_ORANGE, AP_RED] {
+            assert_tiny_skia_safe_container(status_pill_style(accent)(&theme));
+        }
+
+        let scroll_active = studio_scrollable_style(
+            &theme,
+            scrollable::Status::Active {
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            },
+        );
+        let scroll_hovered_content = studio_scrollable_style(
+            &theme,
+            scrollable::Status::Hovered {
+                is_horizontal_scrollbar_hovered: false,
+                is_vertical_scrollbar_hovered: false,
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            },
+        );
+        let scroll_hovered_thumb = studio_scrollable_style(
+            &theme,
+            scrollable::Status::Hovered {
+                is_horizontal_scrollbar_hovered: false,
+                is_vertical_scrollbar_hovered: true,
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            },
+        );
+        let scroll_dragged = studio_scrollable_style(
+            &theme,
+            scrollable::Status::Dragged {
+                is_horizontal_scrollbar_dragged: false,
+                is_vertical_scrollbar_dragged: true,
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            },
+        );
+        for st in [
+            scroll_active,
+            scroll_hovered_content,
+            scroll_hovered_thumb,
+            scroll_dragged,
+        ] {
+            assert_eq!(st.auto_scroll.shadow.color.a, 0.0);
+            assert_eq!(st.container.shadow.color.a, 0.0);
+            match st.vertical_rail.scroller.background {
+                Background::Color(c) => assert_eq!(c.a, 1.0),
+                Background::Gradient(_) => panic!("scroller must use solid Background::Color"),
+            }
+            if let Some(Background::Color(c)) = st.vertical_rail.background {
+                assert_eq!(c.a, 1.0);
+            }
+            assert_tiny_skia_safe_border(st.vertical_rail.border);
+            assert_tiny_skia_safe_border(st.vertical_rail.scroller.border);
+        }
+        let Background::Color(idle_thumb) = scroll_active.vertical_rail.scroller.background else {
+            panic!("expected solid scroller color");
+        };
+        let Background::Color(hover_thumb) = scroll_hovered_thumb.vertical_rail.scroller.background
+        else {
+            panic!("expected solid scroller color");
+        };
+        let Background::Color(drag_thumb) = scroll_dragged.vertical_rail.scroller.background else {
+            panic!("expected solid scroller color");
+        };
+        assert!(
+            idle_thumb.r < AP_SHEET_BORDER.r && idle_thumb.r < hover_thumb.r && hover_thumb.r < drag_thumb.r,
+            "idle scrollbar thumb must be recessed below AP_SHEET_BORDER and brighten on hover/drag"
+        );
+
+        for status in [
+            text_input::Status::Active,
+            text_input::Status::Hovered,
+            text_input::Status::Focused { is_hovered: false },
+            text_input::Status::Disabled,
+        ] {
+            let input = throwbeam_input_style(&theme, status);
+            match input.background {
+                Background::Color(c) => assert_eq!(c.a, 1.0),
+                Background::Gradient(_) => panic!("input must use solid Background::Color"),
+            }
+            assert_tiny_skia_safe_border(input.border);
+            assert_eq!(input.placeholder.a, 1.0);
+            assert_eq!(input.selection.a, 1.0);
+        }
+
+        for muted in [false, true] {
+            for s_status in [
+                slider::Status::Active,
+                slider::Status::Hovered,
+                slider::Status::Dragged,
+            ] {
+                assert_tiny_skia_safe_slider(throwbeam_volume_slider_style(muted)(
+                    &theme, s_status,
+                ));
+            }
+        }
+
+        for status in [
+            button::Status::Active,
+            button::Status::Hovered,
+            button::Status::Pressed,
+            button::Status::Disabled,
+        ] {
+            assert_tiny_skia_safe_button(receiver_capsule_idle_style(&theme, status));
+            assert_tiny_skia_safe_button(receiver_capsule_selected_style(&theme, status));
+            assert_tiny_skia_safe_button(mode_segment_live_selected_style(&theme, status));
+            assert_tiny_skia_safe_button(mode_segment_idle_selected_style(&theme, status));
+            assert_tiny_skia_safe_button(mode_segment_unselected_style(&theme, status));
+            assert_tiny_skia_safe_button(sheet_icon_button_style(&theme, status));
+            assert_tiny_skia_safe_button(speaker_endpoint_button_style(&theme, status));
+            assert_tiny_skia_safe_button(floating_status_card_button_style(false)(&theme, status));
+            assert_tiny_skia_safe_button(floating_status_card_button_style(true)(&theme, status));
+            assert_tiny_skia_safe_button(bottom_capsule_button_style(&theme, status));
+            assert_tiny_skia_safe_button(pill_button_primary(&theme, status));
+            assert_tiny_skia_safe_button(pill_button_active_live(&theme, status));
+            assert_tiny_skia_safe_button(pill_button_secondary(&theme, status));
+            assert_tiny_skia_safe_button(pill_button_danger(&theme, status));
+        }
+    }
+
+    #[test]
+    fn test_classify_device_icon_distinguishes_display_speaker_and_smart_tvs() {
+        assert_eq!(classify_device_icon("AppleTV11,1"), DeviceIconKind::Display);
+        assert_eq!(classify_device_icon("AppleTV14,1"), DeviceIconKind::Display);
+        assert_eq!(classify_device_icon(""), DeviceIconKind::Display);
+        assert_eq!(
+            classify_device_icon("AudioAccessory5,1"),
+            DeviceIconKind::Speaker
+        );
+        assert_eq!(
+            classify_device_icon("HomePod mini"),
+            DeviceIconKind::Speaker
+        );
+        assert_eq!(classify_device_icon("LG webOS TV"), DeviceIconKind::SmartTv);
+    }
+
+    #[test]
+    fn test_pipeline_and_timing_badge_formatting() {
+        let mut snap = InspectorSnapshot {
+            backend: Some(LinuxCodecBackend::VaApiHardware),
+            encoder_label: "Intel iHD VA-API EncSliceLP".to_string(),
+            ..Default::default()
+        };
+        snap.telemetry.capture_is_dmabuf = true;
+        assert_eq!(
+            format_pipeline_badge(&snap),
+            "DMA-BUF → Intel iHD VA-API EncSliceLP"
+        );
+
+        snap.backend = Some(LinuxCodecBackend::CiscoOpenH264Fallback);
+        snap.encoder_label = "Cisco OpenH264".to_string();
+        snap.telemetry.capture_is_dmabuf = false;
+        assert_eq!(format_pipeline_badge(&snap), "MemFd → Cisco OpenH264");
+
+        snap.backend = Some(LinuxCodecBackend::NvencHardware);
+        snap.encoder_label = "NVIDIA NVENC H.264".to_string();
+        assert_eq!(format_pipeline_badge(&snap), "DMA-BUF → NVIDIA NVENC H.264");
+
+        assert_eq!(
+            format_timing_badge(Some(TimingMode::PtpConfirmed), 0x1234),
+            "PTP 0xD7 Phase-Locked (ClockID 0x0000000000001234)"
+        );
+        assert_eq!(
+            format_timing_badge(Some(TimingMode::Ptp), 0),
+            "PTP 0xD7 Phase-Locked (Port Override)"
+        );
+        assert!(!format_timing_badge(Some(TimingMode::Ptp), 0).contains("Probing"));
+        assert_eq!(
+            format_timing_badge(Some(TimingMode::Ptp), 0x0011_22FF_FE33_4455),
+            "PTP 0xD7 Phase-Locked (ClockID 0x001122FFFE334455)"
+        );
+        assert_eq!(
+            format_timing_badge(Some(TimingMode::NtpFallback), 0),
+            "NTP 0xD4 Phase-Locked (Fallback)"
+        );
+        assert_eq!(
+            format_timing_badge(Some(TimingMode::Ntp), 0),
+            "NTP 0xD4 Phase-Locked (0xD2/0xD3)"
+        );
+        assert_eq!(
+            format_audio_format_badge(Some(RealtimeAudioFormat::Alac48kHz16BitStereo), false),
+            "48 kHz · 16-bit ALAC (0 dB)"
+        );
+        assert_eq!(
+            format_audio_format_badge(Some(RealtimeAudioFormat::Pcm48kHz16BitStereo), false),
+            "48 kHz · 16-bit LPCM (0 dB)"
+        );
+        assert_eq!(
+            format_audio_format_badge(Some(RealtimeAudioFormat::Alac44kHz16BitStereo), false),
+            "44.1 kHz · 16-bit ALAC (0 dB)"
+        );
+        assert_eq!(format_audio_format_badge(None, false), "Standby (0 dB)");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KB");
+        assert_eq!(format_bytes(1_572_864), "1.50 MB");
+    }
+
+    #[test]
+    fn test_view_inspector_builds_across_all_phases_and_svgs_are_valid_utf8() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use throwbeam_core::{AirPlayFeatures, AirPlayStatusFlags};
+
+        for raw_svg in [
+            THROWBEAM_ARTWORK_IDLE_SVG,
+            THROWBEAM_ARTWORK_LIVE_SVG,
+            REFRESH_ICON_SVG,
+            SPEAKER_LOW_SVG,
+            SPEAKER_MUTED_SVG,
+            SPEAKER_HIGH_SVG,
+            MOVE_TO_COMPUTER_SVG,
+            DISPLAY_IDLE_SVG,
+            DISPLAY_SELECTED_SVG,
+            SPEAKER_IDLE_SVG,
+            SPEAKER_SELECTED_SVG,
+            SMART_TV_IDLE_SVG,
+            SMART_TV_SELECTED_SVG,
+            CHECKMARK_CIRCLE_DARK_SVG,
+            FLOATING_WAVE_LIVE_SVG,
+            FLOATING_WAVE_IDLE_SVG,
+            ALL_DISPLAYS_ICON_SVG,
+        ] {
+            let s = std::str::from_utf8(raw_svg).expect("embedded SVG must be valid UTF-8");
+            assert!(s.starts_with("<svg ") && s.ends_with("</svg>"));
+            assert!(
+                !s.contains("fill-opacity"),
+                "embedded SVGs must not use fill-opacity for tiny-skia determinism"
+            );
+        }
+
+        let dev_atv = DiscoveredDevice {
+            id: "AA:BB:CC:DD:EE:01".to_string(),
+            name: "Living Room".to_string(),
+            host_name: "Living-Room.local".to_string(),
+            ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55)),
+            port: 7000,
+            model: "AppleTV11,1".to_string(),
+            features: AirPlayFeatures(AirPlayFeatures::SCREEN_MIRRORING | AirPlayFeatures::AUDIO),
+            status_flags: AirPlayStatusFlags(0),
+            public_key_hex: None,
+            pairing_id: None,
+            source_version: None,
+            max_display_mode: Some((1920, 1080, 60)),
+            keep_alive_send_stats_as_body: true,
+            realtime_audio_formats: 0,
+            discovery_source: DiscoverySource::MdnsMulticast,
+        };
+        let mut dev_direct = dev_atv.clone();
+        dev_direct.id = "AA:BB:CC:DD:EE:FF".to_string();
+        dev_direct.name = "Bedroom TV".to_string();
+        dev_direct.model = "LG webOS TV".to_string();
+        dev_direct.discovery_source = DiscoverySource::DirectIpGetInfo;
+
+        let devices = vec![dev_atv.clone(), dev_direct];
+
+        for phase in [
+            SessionPhase::Idle,
+            SessionPhase::WaitingPortal,
+            SessionPhase::Connecting,
+            SessionPhase::WaitingPin {
+                device_name: "Living Room".to_string(),
+            },
+            SessionPhase::Streaming,
+            SessionPhase::Stopping,
+            SessionPhase::Error("Network unreachable".to_string()),
+        ] {
+            let mut snap = InspectorSnapshot {
+                phase,
+                active_device_id: Some(dev_atv.id.clone()),
+                target_name: "Living Room".to_string(),
+                active_mode: CaptureModeChoice::SingleWindow,
+                ..Default::default()
+            };
+            snap.telemetry.canvas_width = 1920;
+            snap.telemetry.canvas_height = 1080;
+
+            for expanded in [false, true] {
+                for (vol, muted) in [(0.0_f32, true), (0.65_f32, false), (1.0_f32, false)] {
+                    let _elem_empty: Element<'_, ()> = view_inspector(InspectorViewProps {
+                        snapshot: &snap,
+                        tray_available: true,
+                        discovered_devices: &[],
+                        preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                        volume_level: vol,
+                        volume_muted: muted,
+                        diagnostics_expanded: expanded,
+                        doctor_copy_status: Some("Copied diagnostic report to clipboard."),
+                        on_select_mode: |_| (),
+                        on_cast_mode: |_, _| (),
+                        on_volume_changed: |_| (),
+                        on_toggle_mute: (),
+                        on_max_volume: (),
+                        on_toggle_diagnostics: (),
+                        on_stop: (),
+                        on_refresh_discovery: (),
+                        on_open_direct_ip: (),
+                        on_copy_doctor: (),
+                        on_quit: (),
+                    });
+                    let _elem_populated: Element<'_, ()> = view_inspector(InspectorViewProps {
+                        snapshot: &snap,
+                        tray_available: false,
+                        discovered_devices: &devices,
+                        preferred_mode: CaptureModeChoice::Virtual1080p60,
+                        volume_level: vol,
+                        volume_muted: muted,
+                        diagnostics_expanded: expanded,
+                        doctor_copy_status: None,
+                        on_select_mode: |_| (),
+                        on_cast_mode: |_, _| (),
+                        on_volume_changed: |_| (),
+                        on_toggle_mute: (),
+                        on_max_volume: (),
+                        on_toggle_diagnostics: (),
+                        on_stop: (),
+                        on_refresh_discovery: (),
+                        on_open_direct_ip: (),
+                        on_copy_doctor: (),
+                        on_quit: (),
+                    });
+                }
+            }
+        }
+
+        assert_eq!(
+            ellipsize_chars("Living Room", 20),
+            Cow::Borrowed("Living Room")
+        );
+        assert_eq!(
+            ellipsize_chars("客厅 Apple TV 4K Ultra HD Display", 12),
+            "客厅 Apple TV…"
+        );
+
+        let snap_idle = InspectorSnapshot::default();
+        for disc_state in [
+            DiscoveryState::Scanning,
+            DiscoveryState::Ready,
+            DiscoveryState::Error("multicast socket unavailable".to_string()),
+        ] {
+            let _elem: Element<'_, ()> = view_inspector_with_discovery(
+                InspectorViewProps {
+                    snapshot: &snap_idle,
+                    tray_available: true,
+                    discovered_devices: &[],
+                    preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                    volume_level: 0.5,
+                    volume_muted: false,
+                    diagnostics_expanded: false,
+                    doctor_copy_status: None,
+                    on_select_mode: |_| (),
+                    on_cast_mode: |_, _| (),
+                    on_volume_changed: |_| (),
+                    on_toggle_mute: (),
+                    on_max_volume: (),
+                    on_toggle_diagnostics: (),
+                    on_stop: (),
+                    on_refresh_discovery: (),
+                    on_open_direct_ip: (),
+                    on_copy_doctor: (),
+                    on_quit: (),
+                },
+                &disc_state,
+            );
+        }
+    }
+
+    #[test]
+    fn test_inspector_discovery_copy_states_and_zero_airplay_branding() {
+        let (sub_scan, _) = idle_discovery_header_subtitle(0, &DiscoveryState::Scanning);
+        assert_eq!(sub_scan, "Searching local network…");
+        let (head_scan, body_scan) = empty_discovery_card_copy(&DiscoveryState::Scanning);
+        assert_eq!(head_scan, "Searching for Displays…");
+        assert_eq!(
+            body_scan,
+            "Looking for compatible wireless displays and speakers on your local network."
+        );
+        assert!(!body_scan.to_ascii_lowercase().contains("airplay"));
+        assert!(!body_scan.to_ascii_lowercase().contains("apple"));
+
+        let (sub_ready, _) = idle_discovery_header_subtitle(0, &DiscoveryState::Ready);
+        assert_eq!(sub_ready, "No wireless displays found");
+        let (head_ready, body_ready) = empty_discovery_card_copy(&DiscoveryState::Ready);
+        assert_eq!(head_ready, "No wireless displays found");
+        assert_eq!(
+            body_ready,
+            "Ensure your wireless display is awake on the same network, then click Refresh or Connect by IP below."
+        );
+        assert!(body_ready.contains("Refresh"));
+        assert!(body_ready.contains("Connect by IP"));
+        assert!(!body_ready.to_ascii_lowercase().contains("apple"));
+
+        let (sub_refresh_one, _) = idle_discovery_header_subtitle(1, &DiscoveryState::Scanning);
+        assert_eq!(sub_refresh_one, "1 wireless display · Refreshing…");
+        let (sub_avail_two, _) = idle_discovery_header_subtitle(2, &DiscoveryState::Ready);
+        assert_eq!(sub_avail_two, "2 wireless displays available");
+
+        let err_state = DiscoveryState::Error("AirPlay 2 mDNS bind failed".to_string());
+        let (sub_err, _) = idle_discovery_header_subtitle(0, &err_state);
+        assert_eq!(sub_err, "Network discovery unavailable");
+        let (head_err, body_err) = empty_discovery_card_copy(&err_state);
+        assert_eq!(head_err, "Network discovery unavailable");
+        assert!(body_err.contains("Refresh"));
+        assert!(body_err.contains("Connect by IP"));
+        assert!(
+            !body_err.to_ascii_lowercase().contains("airplay"),
+            "error copy must sanitize legacy branding: {body_err}"
+        );
+    }
+}

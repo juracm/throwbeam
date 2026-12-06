@@ -1,0 +1,33 @@
+[package]
+name = "throwbeam-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "ThrowBeam desktop control sheet and system-tray companion for Linux (ksni + iced tiny-skia)"
+
+[[bin]]
+name = "throwbeam-gui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+iced = { version = "0.14", default-features = false, features = ["tokio", "tiny-skia", "wayland", "svg", "crisp"] }
+ksni = "0.3.7"
+throwbeam-core = { path = "../core", features = ["runtime-tokio"] }
+throwbeam-linux = { path = "../linux" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
+
+[dev-dependencies]
+bytemuck = { version = "1", default-features = false }
+iced_core = { version = "0.14", default-features = false }
+iced_graphics = { version = "0.14", default-features = false }
+iced_runtime = { version = "0.14", default-features = false }
+iced_tiny_skia = { version = "0.14", default-features = false, features = ["svg", "wayland"] }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }

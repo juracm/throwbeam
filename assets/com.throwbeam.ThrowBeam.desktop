@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=ThrowBeam
+GenericName=Wireless Display Caster
+Comment=Zero-copy Linux Wayland wireless display & lossless audio caster
+Exec=/usr/bin/throwbeam-gui --inspector
+Icon=com.throwbeam.ThrowBeam
+Terminal=false
+Categories=AudioVideo;Video;TV;
+Keywords=cast;mirror;screen;display;wireless;wayland;pipewire;
+StartupNotify=false
+StartupWMClass=com.throwbeam.ThrowBeam
+SingleMainWindow=true

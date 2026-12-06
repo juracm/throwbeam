@@ -1,0 +1,125 @@
+.TH THROWBEAM-CLI 1 "2026-12-06" "ThrowBeam 0.1.0" "User Commands"
+.SH NAME
+throwbeam-cli \- command-line interface for ThrowBeam Wayland wireless display and audio casting
+.SH SYNOPSIS
+.B throwbeam-cli
+.I COMMAND
+[\fIOPTIONS\fR]
+.br
+.B throwbeam-cli
+[\fB\-h\fR | \fB\-\-help\fR | \fB\-V\fR | \fB\-\-version\fR]
+.SH DESCRIPTION
+.B throwbeam-cli
+provides command-line discovery, HomeKit HAP pairing, synthetic test-pattern
+streaming, zero-copy Wayland/PipeWire screen and lossless audio casting,
+PipeWire audio-target enumeration, and privacy-redacted system diagnostics for
+ThrowBeam.
+.PP
+All network-facing subcommands drive the pure sans-I/O
+.I AirPlay2Session
+protocol core over Tokio with UFW-safe clock synchronization and graceful
+session teardown.
+.SH COMMANDS
+.TP
+.B discover
+Discover compatible wireless display receivers concurrently via Avahi D-Bus and
+multicast DNS, inspect a single receiver over Direct-IP, or decode a 64-bit
+feature bitmask.
+.TP
+.B pair
+Perform HomeKit HAP SRP-6a pairing with a receiver and persist Ed25519
+credentials to the local credential vault.
+.TP
+.B test-pattern
+Stream a synthetic H.264 video and lossless audio test pattern to a receiver or
+the in-process loopback receiver without requiring a Wayland desktop session.
+.TP
+.B cast
+Capture a Wayland monitor, single window, or virtual extended display via
+.I xdg-desktop-portal
+and PipeWire, encode via runtime-loaded VA-API or OpenH264, and cast video and
+lossless audio to a receiver or the in-process demo sink.
+.TP
+.B audio-targets
+List active PipeWire playback streams that can be isolated with
+.BR \-\-audio\-app .
+.TP
+.B doctor
+Inspect Wayland, PipeWire, VA-API, OpenH264, Avahi, and firewall readiness, and
+optionally generate a privacy-redacted diagnostic report or JSON output.
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Print usage information and exit.
+.TP
+.BR \-V ", " \-\-version
+Print version information and exit.
+.TP
+.B discover options
+.BR \-t ", " \-\-timeout\-ms " " \fIMS\fR
+(discovery timeout in milliseconds),
+.BR \-d ", " \-\-direct\-ip " " \fIIP[:PORT]\fR
+(unicast Direct-IP probe),
+.BR \-f ", " \-\-features " " \fIMASK\fR
+(decode 64-bit features mask),
+.BR \-j ", " \-\-json
+(JSON output).
+.TP
+.B pair options
+.BR \-t ", " \-\-target " " \fIIP[:PORT]\fR,
+.BR \-p ", " \-\-pin " " \fIPIN\fR,
+.BR \-\-transient ,
+.BR \-\-cred\-file " " \fIPATH\fR.
+.TP
+.B test-pattern options
+.BR \-t ", " \-\-target " " \fIIP[:PORT]\fR,
+.BR \-\-demo\-sink ,
+.BR \-d ", " \-\-duration\-secs " " \fISECS\fR,
+.BR \-\-fps " " \fIFPS\fR,
+.BR \-\-width " " \fIPX\fR,
+.BR \-\-height " " \fIPX\fR,
+.BR \-\-pattern " " \fIcolor-bars|gray\fR,
+.BR \-\-audio " " \fItone|none\fR,
+.BR \-\-tv\-boost ,
+.BR \-p ", " \-\-pin " " \fIPIN\fR,
+.BR \-\-transient ,
+.BR \-\-cred\-file " " \fIPATH\fR.
+.TP
+.B cast options
+.BR \-t ", " \-\-target " " \fIIP[:PORT]\fR,
+.BR \-\-demo\-sink ,
+.BR \-\-monitor ,
+.BR \-\-window ,
+.BR \-\-virtual " " \fIWxH[@Hz]\fR,
+.BR \-\-audio\-app " " \fINAME|PID|none\fR,
+.BR \-\-fps " " \fIFPS\fR,
+.BR \-\-encoder " " \fIauto|vaapi|openh264|nvenc\fR,
+.BR \-d ", " \-\-duration\-secs " " \fISECS\fR,
+.BR \-\-no\-restore\-token ,
+.BR \-\-tv\-boost ,
+.BR \-p ", " \-\-pin " " \fIPIN\fR,
+.BR \-\-transient ,
+.BR \-\-cred\-file " " \fIPATH\fR.
+.TP
+.B doctor options
+.BR \-b ", " \-\-bundle
+(write a privacy-redacted diagnostic bundle),
+.BR \-j ", " \-\-json
+(print structured JSON diagnostics).
+.SH ENVIRONMENT
+.TP
+.B THROWBEAM_TIMING_PROTOCOL
+Override the clock synchronization protocol negotiated with receivers.
+Accepted values are
+.BR auto " (default: unprivileged NTP primary with automatic outbound-only PTP fallback),"
+.BR ntp ,
+.BR ptp ,
+.BR ntp\-only ,
+and
+.BR ptp\-only .
+.SH COPYRIGHT
+Copyright \(co 2026 juracm.
+Licensed under the GNU General Public License, version 3 or later
+(GPL-3.0-or-later).
+.SH SEE ALSO
+.BR throwbeam-gui (1)

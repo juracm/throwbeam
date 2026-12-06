@@ -1,0 +1,99 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-ubuntu-deb:
+    name: Build & Verify Ubuntu .deb (amd64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build and Debian packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            clang \
+            libclang-dev \
+            pkg-config \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libva-dev \
+            libdrm-dev \
+            fonts-dejavu-core \
+            dpkg-dev \
+            desktop-file-utils \
+            appstream \
+            lintian
+
+      - name: Install Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Ubuntu .deb package
+        run: ./scripts/build-deb.sh
+
+      - name: Run lintian error gate
+        run: lintian --fail-on error target/debian/throwbeam_*.deb
+
+      - name: Verify SHA256 checksums
+        run: |
+          cd target/debian
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Smoke-test live .deb installation and removal
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ./target/debian/throwbeam_*.deb
+          throwbeam-cli --version
+          throwbeam-gui --version
+          throwbeam-cli doctor --json
+          throwbeam-cli test-pattern --demo-sink --duration-secs 1
+          sudo apt-get remove -y throwbeam
+
+      - name: Upload Ubuntu .deb and checksum artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: throwbeam-ubuntu-amd64-deb
+          path: |
+            target/debian/throwbeam_*.deb
+            target/debian/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-ubuntu-deb
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download Debian package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: throwbeam-ubuntu-amd64-deb
+          path: dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/throwbeam_*.deb
+            dist/SHA256SUMS.txt

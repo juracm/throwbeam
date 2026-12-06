@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-check-test-deny:
+    name: Linux Build, Test, Clippy, Docs & Policy Audit
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux capture, Wayland, VA-API, bindgen, and font dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            clang \
+            libclang-dev \
+            pkg-config \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libva-dev \
+            libdrm-dev \
+            fonts-dejavu-core
+
+      - name: Install Rust toolchain (stable + clippy + rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Audit advisories, bans, licenses, and sources (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
+
+      - name: Run workspace unit & integration tests (all features)
+        run: cargo test --workspace --all-features --locked
+
+      - name: Verify throwbeam-core pure sans-I/O build (no default features)
+        run: cargo test -p throwbeam-core --no-default-features --locked
+
+      - name: Run workspace doc-tests (all features)
+        run: cargo test --doc --workspace --all-features --locked
+
+      - name: Run throwbeam-core pure sans-I/O doc-tests (no default features)
+        run: cargo test --doc -p throwbeam-core --no-default-features --locked
+
+      - name: Run strict Clippy lint gate
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Verify rustdoc builds with zero warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps --all-features --locked
+
+      - name: Verify examples and benchmarks compile
+        run: cargo check --workspace --examples --benches --all-features --locked
+
+      - name: Smoke-test DemoLoopbackReceiver example
+        run: cargo run -p throwbeam-core --features runtime-tokio --locked --example cast_test_pattern -- --demo-sink --duration-secs 1
+
+  msrv:
+    name: MSRV Check (Rust 1.89)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux capture, Wayland, and bindgen headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            clang \
+            libclang-dev \
+            pkg-config \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
+            libwayland-dev \
+            libxkbcommon-dev
+
+      - name: Install Rust 1.89 toolchain (MSRV)
+        uses: dtolnay/rust-toolchain@1.89
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace compiles on MSRV 1.89
+        run: cargo check --workspace --all-targets --all-features --locked
+
+      - name: Check throwbeam-core no-default-features on MSRV 1.89
+        run: cargo check -p throwbeam-core --no-default-features --locked
