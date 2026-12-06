@@ -1,0 +1,119 @@
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "assets/screenshots/**"
+      - "assets/com.throwbeam.ThrowBeam.svg"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & Verify throwbeam.com Site
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Stage static site and shared assets
+        run: |
+          rm -rf _site
+          mkdir -p _site/assets/screenshots
+          cp -a site/. _site/
+          cp assets/com.throwbeam.ThrowBeam.svg _site/assets/icon.svg
+          cp assets/screenshots/*.png _site/assets/screenshots/
+
+      - name: Verify staged site assets and self-hosting invariants
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          root = pathlib.Path("_site")
+          required_files = [
+              "index.html",
+              "styles.css",
+              "app.js",
+              "CNAME",
+              ".nojekyll",
+              "robots.txt",
+              "sitemap.xml",
+              ".well-known/.gitkeep",
+              "assets/icon.svg",
+              "assets/screenshots/control-sheet-streaming.png",
+              "assets/screenshots/control-sheet-idle.png",
+              "assets/screenshots/diagnostics-drawer.png",
+              "assets/screenshots/pin-modal.png",
+          ]
+          missing = [rel for rel in required_files if not (root / rel).is_file()]
+          if missing:
+              sys.exit(f"Missing required staged files: {missing}")
+
+          cname = (root / "CNAME").read_text(encoding="utf-8").strip()
+          if cname != "throwbeam.com":
+              sys.exit(f"Unexpected CNAME content: {cname!r}")
+
+          html = (root / "index.html").read_text(encoding="utf-8")
+          css = (root / "styles.css").read_text(encoding="utf-8")
+
+          # Verify every relative ./ asset referenced in HTML or CSS exists in _site/
+          local_refs = set(re.findall(r'(?:href|src)="(\./[^"#?]+)"', html))
+          local_refs.update(re.findall(r'url\(["\']?(\./[^"\')#?]+)["\']?\)', css))
+          if not local_refs:
+              sys.exit("No local ./ asset references found in index.html/styles.css")
+          for ref in sorted(local_refs):
+              target = (root / ref[2:]).resolve()
+              if not target.is_file() or not str(target).startswith(str(root.resolve())):
+                  sys.exit(f"Broken local asset reference: {ref}")
+
+          # Enforce zero external script/CSS/font/image CDN dependencies
+          if re.search(r'<script\b[^>]*\bsrc\s*=\s*["\']https?://', html, re.I):
+              sys.exit("External <script> CDN reference detected in index.html")
+          if re.search(r'<link\b[^>]*\brel\s*=\s*["\'](?:stylesheet|preconnect|dns-prefetch)["\'][^>]*\bhref\s*=\s*["\']https?://', html, re.I):
+              sys.exit("External stylesheet/CDN <link> detected in index.html")
+          if re.search(r'<img\b[^>]*\bsrc\s*=\s*["\']https?://', html, re.I):
+              sys.exit("External <img> source detected in index.html")
+          if re.search(r'@import\s+(?:url\()?["\']?https?://', css, re.I):
+              sys.exit("External CSS @import detected in styles.css")
+
+          # Enforce zero email addresses across text assets
+          email_re = re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}')
+          for text_rel in ["index.html", "styles.css", "app.js", "robots.txt", "sitemap.xml", "CNAME"]:
+              content = (root / text_rel).read_text(encoding="utf-8")
+              if email_re.search(content):
+                  sys.exit(f"Email address detected in {text_rel}")
+
+          print(f"Verified {len(required_files)} required files and {len(local_refs)} local asset references.")
+          PY
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,10 +1,13 @@
 # ThrowBeam
 
+[![Website: throwbeam.com](https://img.shields.io/badge/website-throwbeam.com-0A84FF.svg)](https://throwbeam.com)
 [![CI](https://github.com/juracm/throwbeam/actions/workflows/ci.yml/badge.svg)](https://github.com/juracm/throwbeam/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![MSRV: Rust 1.89+](https://img.shields.io/badge/MSRV-Rust%201.89%2B-orange.svg)](#1-install-rust-189-via-rustup)
 
-**ThrowBeam** is a pure open-source (`GPL-3.0-or-later`) Linux-to-AirPlay 2 wireless display engine written in Rust. It pairs a deterministic, socketless **`sans-I/O` AirPlay 2 protocol core** (`throwbeam-core`) with a **zero-copy Wayland/PipeWire + VA-API capture pipeline** (`throwbeam-linux`), a full-featured CLI (`throwbeam-cli`), and a **0 MB VRAM pure-Rust top-bar tray + ThrowBeam Control Sheet** (`throwbeam-gui`).
+**[ThrowBeam](https://throwbeam.com)** is a pure open-source (`GPL-3.0-or-later`) Linux-to-AirPlay 2 wireless display engine written in Rust. It pairs a deterministic, socketless **`sans-I/O` AirPlay 2 protocol core** (`throwbeam-core`) with a **zero-copy Wayland/PipeWire + VA-API capture pipeline** (`throwbeam-linux`), a full-featured CLI (`throwbeam-cli`), and a **0 MB VRAM pure-Rust top-bar tray + ThrowBeam Control Sheet** (`throwbeam-gui`).
+
+Project website: **[throwbeam.com](https://throwbeam.com)**
 
 ---
 

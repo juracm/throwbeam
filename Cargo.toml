@@ -14,6 +14,7 @@ rust-version = "1.89"
 license = "GPL-3.0-or-later"
 publish = false
 authors = ["juracm"]
+homepage = "https://throwbeam.com"
 repository = "https://github.com/juracm/throwbeam"
 readme = "README.md"
 keywords = ["screen-mirroring", "wireless-display", "wayland", "pipewire", "sans-io"]

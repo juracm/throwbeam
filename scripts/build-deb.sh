@@ -42,7 +42,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 PKG_NAME="throwbeam"
 MAINTAINER="juracm <juracm@users.noreply.github.com>"
-HOMEPAGE="https://github.com/juracm/throwbeam"
+HOMEPAGE="https://throwbeam.com"
+REPO_URL="https://github.com/juracm/throwbeam"
 
 # Parse workspace version strictly from [workspace.package] in root Cargo.toml
 VERSION="$(awk '
@@ -146,7 +147,7 @@ CHANGELOG_CONTENT="$(cat <<EOF
 ${PKG_NAME} (${VERSION}) unstable; urgency=medium
 
   * Release ${VERSION}.
-  * See ${HOMEPAGE}/releases/tag/v${VERSION} for release notes.
+  * See ${REPO_URL}/releases/tag/v${VERSION} for release notes.
 
  -- ${MAINTAINER}  ${CHANGELOG_DATE}
 EOF

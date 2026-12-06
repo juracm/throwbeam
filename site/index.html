@@ -1,0 +1,737 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ThrowBeam — Wireless Display &amp; Lossless Audio Casting for Linux</title>
+  <meta name="description" content="Pure-Rust open-source (GPL-3.0-or-later) Wayland/PipeWire wireless display and lossless 48 kHz audio caster for Linux, compatible with AirPlay 2 receivers.">
+  <meta name="theme-color" content="#0A84FF">
+  <meta name="color-scheme" content="dark">
+
+  <link rel="canonical" href="https://throwbeam.com/">
+  <link rel="icon" type="image/svg+xml" href="./assets/icon.svg">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="ThrowBeam">
+  <meta property="og:url" content="https://throwbeam.com/">
+  <meta property="og:title" content="ThrowBeam — Wireless Display &amp; Lossless Audio Casting for Linux">
+  <meta property="og:description" content="Pure-Rust Wayland/PipeWire DMA-BUF screen mirroring, virtual extended displays, and bit-exact 48 kHz lossless audio for Linux — compatible with AirPlay 2 receivers.">
+  <meta property="og:image" content="https://throwbeam.com/assets/screenshots/control-sheet-streaming.png">
+  <meta property="og:image:alt" content="ThrowBeam Control Sheet mirroring 1080p60 with live PipeWire volume control and lossless 48 kHz ALAC audio">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="ThrowBeam — Wireless Display &amp; Lossless Audio Casting for Linux">
+  <meta name="twitter:description" content="Zero-copy Wayland/PipeWire DMA-BUF wireless display and lossless audio casting for Linux in pure Rust.">
+  <meta name="twitter:image" content="https://throwbeam.com/assets/screenshots/control-sheet-streaming.png">
+
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="ThrowBeam home">
+        <img class="brand-icon" src="./assets/icon.svg" alt="" width="30" height="30">
+        <span class="brand-name">ThrowBeam</span>
+        <span class="brand-version">v0.1.0</span>
+      </a>
+
+      <nav class="site-nav" id="primary-nav" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#screenshots">Screenshots</a>
+        <a href="#install">Install</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#licensing">Licensing</a>
+      </nav>
+
+      <div class="header-actions">
+        <a class="btn btn-nav" href="https://github.com/juracm/throwbeam" rel="noopener noreferrer">
+          <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+            <path fill="currentColor" d="M12 1.5C6.2 1.5 1.5 6.2 1.5 12c0 4.64 3.01 8.58 7.18 9.97.53.1.72-.23.72-.5 0-.25-.01-1.08-.02-1.95-2.92.63-3.54-1.24-3.54-1.24-.48-1.21-1.17-1.54-1.17-1.54-.95-.65.07-.64.07-.64 1.05.08 1.61 1.08 1.61 1.08.94 1.6 2.46 1.14 3.06.87.09-.68.37-1.14.67-1.4-2.33-.26-4.78-1.16-4.78-5.18 0-1.15.41-2.08 1.08-2.82-.11-.26-.47-1.33.1-2.78 0 0 .88-.28 2.89 1.08A10.1 10.1 0 0 1 12 6.8c.89 0 1.79.12 2.63.36 2-1.36 2.88-1.08 2.88-1.08.58 1.45.22 2.52.11 2.78.67.74 1.08 1.67 1.08 2.82 0 4.03-2.46 4.91-4.8 5.17.38.33.71.97.71 1.95 0 1.41-.01 2.55-.01 2.9 0 .28.19.61.73.5A10.51 10.51 0 0 0 22.5 12c0-5.8-4.7-10.5-10.5-10.5Z"/>
+          </svg>
+          <span>GitHub</span>
+        </a>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="primary-nav" aria-label="Toggle navigation menu">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 7h16M4 12h16M4 17h16"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- Hero -->
+    <section class="hero" id="top">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <div class="eyebrow-badge">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span>Pure Rust &bull; Wayland / PipeWire &bull; GPL-3.0-or-later</span>
+          </div>
+
+          <h1>Wireless Display &amp; Lossless Audio Casting for Linux</h1>
+
+          <p class="hero-lead">
+            Cast your Wayland desktop, a single application window with isolated audio, or a
+            virtual extended display to compatible AirPlay&nbsp;2 receivers — built on zero-copy
+            PipeWire DMA-BUF capture, hardware VA-API encoding, and a deterministic pure-Rust
+            <code>sans-I/O</code> core.
+          </p>
+
+          <div class="hero-cta">
+            <a class="btn btn-primary" href="https://github.com/juracm/throwbeam/releases/download/v0.1.0/throwbeam_0.1.0_amd64.deb">
+              <svg class="icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M4 19h16"/>
+              </svg>
+              <span>Download Ubuntu .deb (v0.1.0)</span>
+            </a>
+            <a class="btn btn-secondary" href="https://github.com/juracm/throwbeam/releases/tag/v0.1.0" rel="noopener noreferrer">
+              <span>Release Notes &amp; SHA-256</span>
+            </a>
+            <a class="btn btn-ghost" href="https://github.com/juracm/throwbeam" rel="noopener noreferrer">
+              <span>View on GitHub</span>
+              <span aria-hidden="true">&rarr;</span>
+            </a>
+          </div>
+
+          <dl class="hero-metrics" aria-label="Hardware-verified metrics">
+            <div class="metric">
+              <dt>1080p60 VA-API Encode</dt>
+              <dd>~6.0&ndash;7.6&nbsp;ms</dd>
+            </div>
+            <div class="metric">
+              <dt>Lossless Audio</dt>
+              <dd>48&nbsp;kHz ALAC / PCM</dd>
+            </div>
+            <div class="metric">
+              <dt>Idle Tray Footprint</dt>
+              <dd>0&nbsp;MB VRAM</dd>
+            </div>
+            <div class="metric">
+              <dt>Toolchain MSRV</dt>
+              <dd>Rust 1.89+</dd>
+            </div>
+          </dl>
+        </div>
+
+        <div class="hero-visual">
+          <div class="device-stage">
+            <div class="device-glow" aria-hidden="true"></div>
+            <figure class="hero-shot">
+              <img
+                src="./assets/screenshots/control-sheet-streaming.png"
+                alt="ThrowBeam Control Sheet actively mirroring at 1920 by 1080 at 60 fps with live PipeWire volume control, capture-mode switcher, and lossless 48 kHz ALAC audio telemetry"
+                width="476"
+                height="680"
+                decoding="async"
+              >
+              <figcaption class="shot-pill">
+                <span class="shot-pill-dot" aria-hidden="true"></span>
+                <span>Live Control Sheet &middot; 1080p60 DMA-BUF &rarr; VA-API &middot; 48&nbsp;kHz ALAC</span>
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Engineering Highlights -->
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Engineering</p>
+          <h2>Built like a Linux systems daemon, styled for the desktop</h2>
+          <p class="section-sub">
+            Every layer from PipeWire buffer handles to HomeKit HAP cryptography is engineered
+            for low latency, strict memory safety, and zero background waste.
+          </p>
+        </div>
+
+        <div class="feature-grid">
+          <article class="card feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="12" rx="2.5"/>
+                <path d="M8 20h8M12 16v4M7 10.5l3-2.5 3 2.5 4-3.5"/>
+              </svg>
+            </div>
+            <h3>Zero-Copy Wayland &amp; PipeWire</h3>
+            <p>
+              Negotiates Wayland ScreenCast portals via <code>ashpd 0.14</code> for full monitors,
+              single windows, and virtual extended displays, passing non-blocking
+              <code>StreamRc</code> DMA-BUF frames directly to the encoder with per-mode restore tokens.
+            </p>
+          </article>
+
+          <article class="card feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="6" y="6" width="12" height="12" rx="2"/>
+                <path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>
+              </svg>
+            </div>
+            <h3>Hardware VA-API + OpenH264 Fallback</h3>
+            <p>
+              Dynamically loads <code>libva-drm.so.2</code> at runtime for low-power
+              <code>EncSliceLP</code>, VPP letterboxing, and hardware bitrate control — falling
+              back seamlessly to runtime-loaded Cisco <code>libopenh264</code> with zero bundled
+              patent-encumbered codecs.
+            </p>
+          </article>
+
+          <article class="card feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3 4.5 6v5.5c0 5 3.2 8.7 7.5 10 4.3-1.3 7.5-5 7.5-10V6L12 3Z"/>
+                <path d="m9 12 2 2 4-4"/>
+              </svg>
+            </div>
+            <h3>Strict <code>sans-I/O</code> Core &amp; <code>#![forbid(unsafe_code)]</code> GUI/CLI</h3>
+            <p>
+              <code>throwbeam-core</code> implements a socketless, deterministic state machine with
+              lock-free SPSC ring buffers and an in-process <code>DemoLoopbackReceiver</code>, while
+              both <code>throwbeam-gui</code> and <code>throwbeam-cli</code> forbid unsafe Rust entirely.
+            </p>
+          </article>
+
+          <article class="card feature-card">
+            <div class="feature-icon feature-icon-teal" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 12h2M8 8v8M12 5v14M16 9v6M20 12h-1"/>
+              </svg>
+            </div>
+            <h3>Lossless ALAC/PCM &amp; PTP/NTP Sync</h3>
+            <p>
+              Captures native <code>48&nbsp;kHz</code> (0&nbsp;dB unity passthrough, <code>44.1&nbsp;kHz</code>
+              fallback) over an ephemeral <code>throwbeam_virtual_sink</code> with per-app leak
+              guards, paired with unprivileged NTP primary timing and automatic outbound-only PTP
+              firewall fallback.
+            </p>
+          </article>
+
+          <article class="card feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="16" rx="3"/>
+                <path d="M3 9h18M15.5 6.5h2"/>
+              </svg>
+            </div>
+            <h3>0&nbsp;MB VRAM Top-Bar Tray</h3>
+            <p>
+              Runs windowless in the GNOME or KDE top bar via <code>ksni</code> with
+              <strong>0&nbsp;MB GPU VRAM</strong> and <strong>0 timer ticks/sec</strong> while idle,
+              opening an on-demand <code>iced 0.14</code> <code>tiny-skia</code> Control Sheet the
+              instant you click.
+            </p>
+          </article>
+
+          <article class="card feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="5 8 9 12 5 16"/>
+                <line x1="12" y1="16" x2="19" y2="16"/>
+                <rect x="2" y="4" width="20" height="16" rx="2.5"/>
+              </svg>
+            </div>
+            <h3>Reproducible Ubuntu <code>.deb</code> &amp; Headless CLI</h3>
+            <p>
+              Ships a verified unified <code>.deb</code> for Ubuntu 24.04&ndash;26.10 containing
+              <code>throwbeam-gui</code>, <code>throwbeam-cli</code>, AppStream metadata, and
+              manpages — plus 6 CLI subcommands including privacy-redacted <code>doctor --bundle</code>.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Screenshots -->
+    <section class="section section-alt" id="screenshots">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Interface</p>
+          <h2>Native Control Sheet, zero clutter</h2>
+          <p class="section-sub">
+            Switch displays, hot-swap capture modes, inspect live encode &amp; clock telemetry, or
+            pair with an on-screen 4-digit PIN — all from one lightweight popover.
+          </p>
+        </div>
+
+        <div class="showcase">
+          <div class="showcase-tabs" role="tablist" aria-label="ThrowBeam interface screenshots">
+            <button
+              class="tab-btn is-active"
+              type="button"
+              role="tab"
+              id="tab-streaming"
+              aria-selected="true"
+              aria-controls="panel-streaming"
+              tabindex="0"
+            >
+              Control Sheet &mdash; Streaming
+            </button>
+            <button
+              class="tab-btn"
+              type="button"
+              role="tab"
+              id="tab-idle"
+              aria-selected="false"
+              aria-controls="panel-idle"
+              tabindex="-1"
+            >
+              Idle Discovery
+            </button>
+            <button
+              class="tab-btn"
+              type="button"
+              role="tab"
+              id="tab-diagnostics"
+              aria-selected="false"
+              aria-controls="panel-diagnostics"
+              tabindex="-1"
+            >
+              Stream Diagnostics Drawer
+            </button>
+            <button
+              class="tab-btn"
+              type="button"
+              role="tab"
+              id="tab-pin"
+              aria-selected="false"
+              aria-controls="panel-pin"
+              tabindex="-1"
+            >
+              4-Digit Code Modal
+            </button>
+          </div>
+
+          <div class="showcase-stage">
+            <div class="showcase-panel" role="tabpanel" id="panel-streaming" aria-labelledby="tab-streaming">
+              <div class="showcase-media">
+                <img
+                  src="./assets/screenshots/control-sheet-streaming.png"
+                  alt="ThrowBeam Control Sheet streaming 1080p60 to Living Room with active capture-mode switcher and PipeWire volume slider"
+                  width="476"
+                  height="680"
+                  loading="lazy"
+                  decoding="async"
+                >
+              </div>
+              <div class="showcase-copy">
+                <span class="panel-tag">Active Session</span>
+                <h3>Control Sheet &mdash; Streaming</h3>
+                <p>
+                  Mirror a display, extend onto a virtual Wayland monitor, or isolate a single
+                  application window with live capture-mode hot-swap — no AirPlay&nbsp;2 session
+                  teardown required.
+                </p>
+                <ul class="check-list">
+                  <li>Live PipeWire volume slider targeting <code>throwbeam_virtual_sink</code></li>
+                  <li>One-click switch between receivers or return to local computer audio</li>
+                  <li>Live teal telemetry bar summarizing codec, sample rate, clock lock, and encode latency</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="showcase-panel" role="tabpanel" id="panel-idle" aria-labelledby="tab-idle" hidden>
+              <div class="showcase-media">
+                <img
+                  src="./assets/screenshots/control-sheet-idle.png"
+                  alt="ThrowBeam Control Sheet in idle discovery state listing four wireless displays and Direct-IP targets"
+                  width="476"
+                  height="640"
+                  loading="lazy"
+                  decoding="async"
+                >
+              </div>
+              <div class="showcase-copy">
+                <span class="panel-tag">UFW-Safe Discovery</span>
+                <h3>Idle Discovery</h3>
+                <p>
+                  Discovers receivers simultaneously through the Linux <code>org.freedesktop.Avahi</code>
+                  D-Bus fast path and a shared <code>0.0.0.0:5353</code> IPv4 mDNS listener, while
+                  remembering Direct-IP Travel Mode targets.
+                </p>
+                <ul class="check-list">
+                  <li>Works reliably behind default-deny Linux firewalls (UFW / nftables)</li>
+                  <li>Automatically filters unsupported macOS receiver hosts</li>
+                  <li>Connect manually by IPv4 address &amp; port via <strong>Connect by IP&hellip;</strong></li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="showcase-panel" role="tabpanel" id="panel-diagnostics" aria-labelledby="tab-diagnostics" hidden>
+              <div class="showcase-media">
+                <img
+                  src="./assets/screenshots/diagnostics-drawer.png"
+                  alt="ThrowBeam Stream Diagnostics drawer displaying DMA-BUF Intel iHD VA-API pipeline, 4.21 ms encode time, PTP clock lock, ChaCha20 cipher, and lossless audio counters"
+                  width="476"
+                  height="860"
+                  loading="lazy"
+                  decoding="async"
+                >
+              </div>
+              <div class="showcase-copy">
+                <span class="panel-tag">4&nbsp;Hz Telemetry</span>
+                <h3>Stream Diagnostics Drawer</h3>
+                <p>
+                  Expand the live telemetry bar at any time to verify zero-copy hardware offload,
+                  clock synchronization phase lock, ChaCha20 encryption, Wi-Fi signal strength, and
+                  audio/video transport counters.
+                </p>
+                <ul class="check-list">
+                  <li>Confirms <code>DMA-BUF &rarr; VA-API</code> vs <code>MemFd &rarr; OpenH264</code> at a glance</li>
+                  <li>Shows NTP / PTP clock state, NACKs, keepalives, ring overruns, and Wi-Fi RSSI</li>
+                  <li>One-click <strong>Copy Report</strong> exports a privacy-redacted doctor bundle</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="showcase-panel" role="tabpanel" id="panel-pin" aria-labelledby="tab-pin" hidden>
+              <div class="showcase-media showcase-media-compact">
+                <img
+                  src="./assets/screenshots/pin-modal.png"
+                  alt="ThrowBeam on-screen 4-digit code modal for HomeKit HAP receiver pairing"
+                  width="448"
+                  height="276"
+                  loading="lazy"
+                  decoding="async"
+                >
+              </div>
+              <div class="showcase-copy">
+                <span class="panel-tag">HomeKit HAP SRP-6a</span>
+                <h3>4-Digit Code Modal</h3>
+                <p>
+                  Pair once with any PIN-protected receiver using native HomeKit HAP SRP-6a
+                  (<code>M1&ndash;M6</code>) and store local Ed25519 credentials for instant
+                  encrypted <code>Pair-Verify</code> reconnects.
+                </p>
+                <ul class="check-list">
+                  <li>ChaCha20-Poly1305 encrypted RTSP control &amp; video streams</li>
+                  <li>Zero proprietary Apple firmware blobs or FairPlay dependencies</li>
+                  <li>Supports both persistent pairing and transient sessions</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Install -->
+    <section class="section" id="install">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Install</p>
+          <h2>Up and casting in under a minute</h2>
+          <p class="section-sub">
+            Install the signed-checksum Ubuntu <code>.deb</code> package or build directly from
+            source with Cargo on Ubuntu, Fedora, or Arch Linux.
+          </p>
+        </div>
+
+        <div class="install-grid">
+          <article class="card install-card install-card-featured">
+            <div class="install-card-head">
+              <div>
+                <div class="badge-row">
+                  <span class="pill pill-accent">Recommended</span>
+                  <span class="pill pill-muted">Flatpak / Flathub coming soon</span>
+                </div>
+                <h3>Ubuntu 24.04&ndash;26.10 (<code>.deb</code>)</h3>
+              </div>
+            </div>
+
+            <p class="install-desc">
+              Unified <code>amd64</code> Debian package shipping <code>throwbeam-gui</code>,
+              <code>throwbeam-cli</code>, Wayland desktop entry, scalable icon, AppStream metadata,
+              and manpages. Compatible across Ubuntu 24.04 LTS through 26.10 (supports both
+              <code>libpipewire-0.3-0t64</code> and <code>libpipewire-0.3-0</code>).
+            </p>
+
+            <div class="code-block">
+              <div class="code-bar">
+                <span class="code-label">bash &middot; download &amp; install</span>
+                <button class="copy-btn" type="button" data-copy-target="cmd-deb" aria-label="Copy Ubuntu .deb install command">
+                  <span>Copy</span>
+                </button>
+              </div>
+              <pre><code id="cmd-deb">curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.0/throwbeam_0.1.0_amd64.deb &amp;&amp; sudo apt install ./throwbeam_0.1.0_amd64.deb</code></pre>
+            </div>
+
+            <div class="install-links">
+              <a class="text-link" href="https://github.com/juracm/throwbeam/releases/download/v0.1.0/SHA256SUMS.txt" rel="noopener noreferrer">
+                Verify with <code>SHA256SUMS.txt</code> &rarr;
+              </a>
+              <a class="text-link" href="https://github.com/juracm/throwbeam/releases/tag/v0.1.0" rel="noopener noreferrer">
+                v0.1.0 Release Notes &rarr;
+              </a>
+            </div>
+          </article>
+
+          <article class="card install-card">
+            <div class="install-card-head">
+              <div>
+                <div class="badge-row">
+                  <span class="pill pill-neutral">Rust 1.89+ MSRV</span>
+                  <span class="pill pill-neutral">Ubuntu &bull; Fedora &bull; Arch</span>
+                </div>
+                <h3>Build from Source (Cargo)</h3>
+              </div>
+            </div>
+
+            <p class="install-desc">
+              Requires <strong>Rust 1.89+</strong> via <code>rustup</code> and PipeWire / Wayland /
+              <code>xkbcommon</code> development headers. VA-API and OpenH264 are loaded dynamically
+              at runtime via <code>dlopen</code>.
+            </p>
+
+            <div class="code-block">
+              <div class="code-bar">
+                <span class="code-label">bash &middot; cargo install</span>
+                <button class="copy-btn" type="button" data-copy-target="cmd-cargo" aria-label="Copy Cargo source build command">
+                  <span>Copy</span>
+                </button>
+              </div>
+              <pre><code id="cmd-cargo">git clone https://github.com/juracm/throwbeam.git
+cd throwbeam
+cargo install --path cli --locked
+cargo install --path gui --locked</code></pre>
+            </div>
+
+            <div class="install-links">
+              <a class="text-link" href="https://github.com/juracm/throwbeam#build-from-source" rel="noopener noreferrer">
+                Distro dependencies (Ubuntu / Fedora / Arch) &rarr;
+              </a>
+            </div>
+          </article>
+        </div>
+
+        <div class="card demo-callout">
+          <div class="demo-callout-copy">
+            <span class="pill pill-teal">No Receiver Needed</span>
+            <h3>Verify locally with <code>--demo-sink</code></h3>
+            <p>
+              ThrowBeam includes an in-process localhost AirPlay&nbsp;2 receiver
+              (<code>DemoLoopbackReceiver</code>) to test real HAP verification, ChaCha20 RTSP,
+              timing sync, and VA-API capture on <code>127.0.0.1</code>.
+            </p>
+          </div>
+          <div class="code-block demo-callout-code">
+            <div class="code-bar">
+              <span class="code-label">bash &middot; loopback smoke test</span>
+              <button class="copy-btn" type="button" data-copy-target="cmd-demo" aria-label="Copy demo-sink test command">
+                <span>Copy</span>
+              </button>
+            </div>
+            <pre><code id="cmd-demo">throwbeam-cli cast --demo-sink --monitor --duration-secs 10</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Architecture -->
+    <section class="section section-alt" id="architecture">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Architecture</p>
+          <h2>Four cleanly separated Rust crates</h2>
+          <p class="section-sub">
+            Protocol logic is completely decoupled from Linux capture APIs and desktop UI code —
+            making the core deterministic, benchmarkable, and reusable as a library.
+          </p>
+        </div>
+
+        <div class="pipeline-bar" aria-label="Data flow from Wayland capture to AirPlay 2 receiver">
+          <div class="pipeline-node">
+            <span class="pipeline-step">1. Capture</span>
+            <strong>Wayland Portal &rarr; PipeWire DMA-BUF</strong>
+          </div>
+          <span class="pipeline-arrow" aria-hidden="true">&rarr;</span>
+          <div class="pipeline-node">
+            <span class="pipeline-step">2. Encode</span>
+            <strong>VA-API <code>EncSliceLP</code> / OpenH264</strong>
+          </div>
+          <span class="pipeline-arrow" aria-hidden="true">&rarr;</span>
+          <div class="pipeline-node">
+            <span class="pipeline-step">3. Protocol</span>
+            <strong>Lock-Free SPSC &rarr; <code>sans-I/O</code> Core</strong>
+          </div>
+          <span class="pipeline-arrow" aria-hidden="true">&rarr;</span>
+          <div class="pipeline-node pipeline-node-accent">
+            <span class="pipeline-step">4. Output</span>
+            <strong>AirPlay&nbsp;2 Receiver / <code>--demo-sink</code></strong>
+          </div>
+        </div>
+
+        <div class="crate-grid">
+          <article class="card crate-card">
+            <div class="crate-head">
+              <h3><code>throwbeam-core</code></h3>
+              <span class="crate-path">core/</span>
+            </div>
+            <p>
+              Strict <code>sans-I/O</code> AirPlay&nbsp;2 protocol state machine
+              (<code>handle_input</code> / <code>poll_output</code> / <code>poll_timeout</code>):
+              HomeKit HAP Pair-Setup &amp; Verify, ChaCha20-Poly1305 RTSP, unprivileged NTP
+              (<code>0xD2/0xD3/0xD4</code>) with automatic PTP (<code>0xD7</code>) fallback,
+              lock-free SPSC ring buffers, shared <code>:5353</code> mDNS,
+              <code>TokioAirPlay2Client</code>, and <code>DemoLoopbackReceiver</code>.
+            </p>
+          </article>
+
+          <article class="card crate-card">
+            <div class="crate-head">
+              <h3><code>throwbeam-linux</code></h3>
+              <span class="crate-path">linux/</span>
+            </div>
+            <p>
+              Linux platform layer integrating <code>ashpd 0.14</code> Wayland ScreenCast portals,
+              <code>org.freedesktop.Avahi</code> D-Bus IPv4 fast-path discovery, non-blocking
+              PipeWire <code>0.10</code> DMA-BUF video &amp; <code>48&nbsp;kHz</code> virtual-sink /
+              per-app audio isolation, runtime-loaded VA-API &amp; Cisco OpenH264 encoders, Wi-Fi
+              RSSI adaptation, and the privacy-redacted <code>doctor</code> collector.
+            </p>
+          </article>
+
+          <article class="card crate-card">
+            <div class="crate-head">
+              <h3><code>throwbeam-cli</code></h3>
+              <span class="crate-path">cli/</span>
+            </div>
+            <p>
+              <code>#![forbid(unsafe_code)]</code> command-line interface exposing six composable
+              subcommands — <code>discover</code>, <code>pair</code>, <code>test-pattern</code>,
+              <code>cast</code>, <code>audio-targets</code>, and <code>doctor</code> — with JSON
+              output, Direct-IP Travel Mode, and 64-bit receiver feature decoding.
+            </p>
+          </article>
+
+          <article class="card crate-card">
+            <div class="crate-head">
+              <h3><code>throwbeam-gui</code></h3>
+              <span class="crate-path">gui/</span>
+            </div>
+            <p>
+              <code>#![forbid(unsafe_code)]</code> two-tier desktop UI combining a windowless
+              <code>ksni 0.3.7</code> top-bar tray with an on-demand <code>iced 0.14</code>
+              (<code>tiny-skia</code>) Control Sheet, live capture-mode hot-swap, PipeWire volume
+              control, PIN modal, 4&nbsp;Hz diagnostics drawer, and single-instance activation.
+            </p>
+          </article>
+        </div>
+
+        <div class="card bench-strip">
+          <div class="bench-title">
+            <strong>Hardware-Verified Performance</strong>
+            <span>Ubuntu Wayland &middot; Intel <code>iHD</code> VA-API &rarr; Apple&nbsp;TV 4K (<code>tvOS 27.2</code>)</span>
+          </div>
+          <div class="bench-stats">
+            <div>
+              <span class="bench-val">~7.6&nbsp;ms</span>
+              <span class="bench-lbl">Monitor Mirror 1080p60</span>
+            </div>
+            <div>
+              <span class="bench-val">~6.0&nbsp;ms</span>
+              <span class="bench-lbl">Single Window + App Audio</span>
+            </div>
+            <div>
+              <span class="bench-val">~6.5&nbsp;ms</span>
+              <span class="bench-lbl">Virtual Extended Display</span>
+            </div>
+            <div>
+              <span class="bench-val">0 / 0</span>
+              <span class="bench-lbl">NACKs &amp; Ring Overruns</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Licensing -->
+    <section class="section" id="licensing">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Licensing</p>
+          <h2>Open-source copyleft with commercial dual-licensing</h2>
+          <p class="section-sub">
+            Transparent dependency auditing via <code>cargo-deny</code> and clean licensing choices
+            for both community users and commercial integrators.
+          </p>
+        </div>
+
+        <div class="license-grid">
+          <article class="card license-card">
+            <span class="pill pill-accent">Open Source</span>
+            <h3>GNU GPL-3.0-or-later</h3>
+            <p>
+              ThrowBeam is free and open-source software licensed under the
+              <strong>GNU General Public License v3.0 or later</strong>. Every third-party crate in
+              the dependency graph is audited in CI with <code>cargo-deny</code>
+              (<code>deny.toml</code>) to remain strictly permissive
+              (<code>MIT</code>, <code>Apache-2.0</code>, <code>BSD</code>, <code>ISC</code>,
+              <code>MPL-2.0</code>).
+            </p>
+            <div class="install-links">
+              <a class="text-link" href="https://github.com/juracm/throwbeam/blob/main/LICENSE" rel="noopener noreferrer">
+                Read LICENSE &rarr;
+              </a>
+              <a class="text-link" href="https://github.com/juracm/throwbeam/blob/main/deny.toml" rel="noopener noreferrer">
+                Inspect deny.toml &rarr;
+              </a>
+            </div>
+          </article>
+
+          <article class="card license-card">
+            <span class="pill pill-teal">Dual Licensing</span>
+            <h3>Commercial Licensing</h3>
+            <p>
+              Need to embed ThrowBeam or the socketless <code>throwbeam-core</code> engine inside a
+              proprietary, hardware-appliance, or non-GPL product? Commercial licensing options are
+              available directly from the maintainer.
+            </p>
+            <div class="install-links">
+              <a class="btn btn-secondary" href="https://github.com/juracm/throwbeam" rel="noopener noreferrer">
+                Inquire via GitHub
+              </a>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-top">
+        <div class="footer-brand">
+          <div class="brand">
+            <img class="brand-icon" src="./assets/icon.svg" alt="" width="26" height="26">
+            <span class="brand-name">ThrowBeam</span>
+          </div>
+          <p class="footer-meta">
+            Copyright &copy; 2026 juracm &middot; Licensed under
+            <a href="https://github.com/juracm/throwbeam/blob/main/LICENSE" rel="noopener noreferrer">GPL-3.0-or-later</a>
+          </p>
+        </div>
+
+        <nav class="footer-links" aria-label="Project links">
+          <a href="https://github.com/juracm/throwbeam" rel="noopener noreferrer">Repo</a>
+          <a href="https://github.com/juracm/throwbeam/releases" rel="noopener noreferrer">Releases</a>
+          <a href="https://github.com/juracm/throwbeam/issues" rel="noopener noreferrer">Issues</a>
+          <a href="https://github.com/juracm/throwbeam/blob/main/SECURITY.md" rel="noopener noreferrer">Security</a>
+          <a href="https://github.com/juracm/throwbeam/blob/main/CONTRIBUTING.md" rel="noopener noreferrer">Contributing</a>
+        </nav>
+      </div>
+
+      <p class="trademark-disclaimer">
+        ThrowBeam is an independent open-source project and is not affiliated with, endorsed by, or
+        sponsored by Apple Inc. AirPlay and Apple TV are trademarks of Apple Inc., registered in the
+        U.S. and other countries.
+      </p>
+    </div>
+  </footer>
+</body>
+</html>
