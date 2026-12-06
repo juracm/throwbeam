@@ -81,32 +81,48 @@ pub const fn mix_rgb(base: Color, accent: Color, t: f32) -> Color {
 // Embedded ThrowBeam Vector Iconography (Zero External Assets)
 // ============================================================================
 
-const THROWBEAM_ARTWORK_IDLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
+const THROWBEAM_ARTWORK_IDLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
   <defs>
-    <linearGradient id="bg-idle" x1="24" y1="1" x2="24" y2="47" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#32415A"/>
-      <stop offset="1" stop-color="#242F42"/>
+    <linearGradient id="bg-idle" x1="16" y1="8" x2="114" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#313B4D"/>
+      <stop offset="100%" stop-color="#252E3D"/>
+    </linearGradient>
+    <linearGradient id="beam-idle-lower" x1="36" y1="88" x2="92" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4B6283"/>
+      <stop offset="100%" stop-color="#587195"/>
+    </linearGradient>
+    <linearGradient id="beam-idle-upper" x1="36" y1="88" x2="92" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#647EA3"/>
+      <stop offset="100%" stop-color="#7691B6"/>
     </linearGradient>
   </defs>
-  <rect x="1" y="1" width="46" height="46" rx="12" fill="url(#bg-idle)" stroke="#465775" stroke-width="1.2"/>
-  <rect x="10" y="13" width="28" height="22" rx="4.5" fill="#1F293B" stroke="#F5F7FA" stroke-width="2.4"/>
-  <circle cx="17.5" cy="29" r="2.1" fill="#F5F7FA"/>
-  <path d="M17.5 22.5A6.5 6.5 0 0 1 24 29" stroke="#B4D4FF" stroke-width="2.2" stroke-linecap="round"/>
-  <path d="M17.5 17.5A11.5 11.5 0 0 1 29 29" stroke="#7EB4FF" stroke-width="2.2" stroke-linecap="round"/>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg-idle)" stroke="#3F4C63" stroke-width="2.5"/>
+  <circle cx="27.91" cy="95.49" r="7.5" fill="#6D87AB"/>
+  <path d="M88.75 42.90L89.14 43.36A5.50 5.50 0 0 1 90.75 47.25V62.00Q90.75 66.00 87.11 67.65L43.73 87.32A4.20 4.20 0 0 1 38.80 86.22L38.41 85.77Z" fill="url(#beam-idle-lower)"/>
+  <path d="M38.80 86.22A4.20 4.20 0 0 1 38.11 81.91L52.99 45.45Q54.50 41.75 58.50 41.75H85.25A5.50 5.50 0 0 1 89.14 43.36L38.80 86.22Z" fill="url(#beam-idle-upper)"/>
+  <path d="M29.5 65.5V41.5A11.5 11.5 0 0 1 41.0 30.0H91.0A11.5 11.5 0 0 1 102.5 41.5V74.0A11.5 11.5 0 0 1 91.0 85.5H76.5" stroke="#CFD8E6" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>"##;
 
-const THROWBEAM_ARTWORK_LIVE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
+const THROWBEAM_ARTWORK_LIVE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
   <defs>
-    <linearGradient id="bg-live" x1="24" y1="1" x2="24" y2="47" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#2B95FF"/>
-      <stop offset="1" stop-color="#0066DB"/>
+    <linearGradient id="bg-live" x1="16" y1="8" x2="114" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A2D50"/>
+      <stop offset="100%" stop-color="#0E1A30"/>
+    </linearGradient>
+    <linearGradient id="beam-live-lower" x1="36" y1="88" x2="92" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0A84FF"/>
+      <stop offset="100%" stop-color="#1E9EFF"/>
+    </linearGradient>
+    <linearGradient id="beam-live-upper" x1="36" y1="88" x2="92" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2BB5FF"/>
+      <stop offset="100%" stop-color="#5EE2FF"/>
     </linearGradient>
   </defs>
-  <rect x="1" y="1" width="46" height="46" rx="12" fill="url(#bg-live)" stroke="#66B2FF" stroke-width="1.2"/>
-  <rect x="10" y="13" width="28" height="22" rx="4.5" fill="#0666D4" stroke="#FFFFFF" stroke-width="2.5"/>
-  <circle cx="17.5" cy="29" r="2.1" fill="#FFFFFF"/>
-  <path d="M17.5 22.5A6.5 6.5 0 0 1 24 29" stroke="#E6F3FF" stroke-width="2.2" stroke-linecap="round"/>
-  <path d="M17.5 17.5A11.5 11.5 0 0 1 29 29" stroke="#B3DAFF" stroke-width="2.2" stroke-linecap="round"/>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg-live)" stroke="#2B4C82" stroke-width="2.5"/>
+  <circle cx="27.91" cy="95.49" r="7.5" fill="#38BDF8"/>
+  <path d="M88.75 42.90L89.14 43.36A5.50 5.50 0 0 1 90.75 47.25V62.00Q90.75 66.00 87.11 67.65L43.73 87.32A4.20 4.20 0 0 1 38.80 86.22L38.41 85.77Z" fill="url(#beam-live-lower)"/>
+  <path d="M38.80 86.22A4.20 4.20 0 0 1 38.11 81.91L52.99 45.45Q54.50 41.75 58.50 41.75H85.25A5.50 5.50 0 0 1 89.14 43.36L38.80 86.22Z" fill="url(#beam-live-upper)"/>
+  <path d="M29.5 65.5V41.5A11.5 11.5 0 0 1 41.0 30.0H91.0A11.5 11.5 0 0 1 102.5 41.5V74.0A11.5 11.5 0 0 1 91.0 85.5H76.5" stroke="#FFFFFF" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>"##;
 
 const REFRESH_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
