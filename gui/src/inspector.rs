@@ -10,6 +10,7 @@ use throwbeam_core::{DiscoveredDevice, DiscoverySource, RealtimeAudioFormat, Tim
 use throwbeam_linux::LinuxCodecBackend;
 
 use crate::engine::{InspectorSnapshot, SessionPhase};
+use crate::i18n::Locale;
 use crate::tray::{friendly_device_name, CaptureModeChoice, DiscoveryState};
 
 // ============================================================================
@@ -850,6 +851,7 @@ pub fn pill_button_danger(_theme: &Theme, status: button::Status) -> button::Sty
 
 /// Properties & callbacks driving the ThrowBeam Control Sheet.
 pub struct InspectorViewProps<'a, Message> {
+    pub locale: Locale,
     pub snapshot: &'a InspectorSnapshot,
     pub tray_available: bool,
     pub discovered_devices: &'a [DiscoveredDevice],
@@ -871,8 +873,8 @@ pub struct InspectorViewProps<'a, Message> {
     pub on_quit: Message,
 }
 
-/// Formats the active capture -> encode pipeline badge for Stream Diagnostics.
-pub fn format_pipeline_badge(snap: &InspectorSnapshot) -> Cow<'static, str> {
+/// Formats the active capture -> encode pipeline badge for Stream Diagnostics in `locale`.
+pub fn format_pipeline_badge_for(snap: &InspectorSnapshot, locale: Locale) -> Cow<'static, str> {
     match snap.backend {
         Some(LinuxCodecBackend::VaApiHardware) => {
             let path = if snap.telemetry.capture_is_dmabuf {
@@ -888,42 +890,62 @@ pub fn format_pipeline_badge(snap: &InspectorSnapshot) -> Cow<'static, str> {
         Some(LinuxCodecBackend::NvencHardware) => {
             Cow::Owned(format!("DMA-BUF → {}", snap.encoder_label))
         }
-        None => Cow::Borrowed("Idle — Pipeline Standby"),
+        None => Cow::Borrowed(locale.diag_pipeline_standby()),
     }
 }
 
-/// Formats the timing lock badge (`NTP 0xD4 Phase-Locked` vs `PTP 0xD7 Phase-Locked`).
-pub fn format_timing_badge(mode: Option<TimingMode>, clock_id: u64) -> Cow<'static, str> {
+/// Formats the active capture -> encode pipeline badge in English (test helper).
+#[cfg(test)]
+pub fn format_pipeline_badge(snap: &InspectorSnapshot) -> Cow<'static, str> {
+    format_pipeline_badge_for(snap, Locale::En)
+}
+
+/// Formats the timing lock badge (`NTP 0xD4 Phase-Locked` vs `PTP 0xD7 Phase-Locked`) in `locale`.
+pub fn format_timing_badge_for(
+    mode: Option<TimingMode>,
+    clock_id: u64,
+    locale: Locale,
+) -> Cow<'static, str> {
     match mode {
-        Some(TimingMode::PtpConfirmed) => {
-            Cow::Owned(format!("PTP 0xD7 Phase-Locked (ClockID 0x{clock_id:016X})"))
-        }
+        Some(TimingMode::PtpConfirmed) => Cow::Owned(locale.diag_timing_ptp_clock(clock_id)),
         Some(TimingMode::Ptp) => {
             if clock_id == 0 {
-                Cow::Borrowed("PTP 0xD7 Phase-Locked (Port Override)")
+                Cow::Borrowed(locale.diag_timing_ptp_port_override())
             } else {
-                Cow::Owned(format!("PTP 0xD7 Phase-Locked (ClockID 0x{clock_id:016X})"))
+                Cow::Owned(locale.diag_timing_ptp_clock(clock_id))
             }
         }
-        Some(TimingMode::NtpFallback) => Cow::Borrowed("NTP 0xD4 Phase-Locked (Fallback)"),
-        Some(TimingMode::Ntp) => Cow::Borrowed("NTP 0xD4 Phase-Locked (0xD2/0xD3)"),
-        None => Cow::Borrowed("Not Negotiated"),
+        Some(TimingMode::NtpFallback) => Cow::Borrowed(locale.diag_timing_ntp_fallback()),
+        Some(TimingMode::Ntp) => Cow::Borrowed(locale.diag_timing_ntp_direct()),
+        None => Cow::Borrowed(locale.diag_not_negotiated()),
     }
 }
 
-/// Formats the active lossless `streamType = 96` audio format badge (e.g. `"48 kHz · 16-bit ALAC (0 dB)"`).
+/// Formats the timing lock badge in English (test helper).
+#[cfg(test)]
+pub fn format_timing_badge(mode: Option<TimingMode>, clock_id: u64) -> Cow<'static, str> {
+    format_timing_badge_for(mode, clock_id, Locale::En)
+}
+
+/// Formats the active lossless `streamType = 96` audio format badge (e.g. `"48 kHz · 16-bit ALAC (0 dB)"`) in `locale`.
+pub fn format_audio_format_badge_for(
+    format: Option<RealtimeAudioFormat>,
+    boost: bool,
+    locale: Locale,
+) -> Cow<'static, str> {
+    match format {
+        Some(fmt) => Cow::Borrowed(fmt.label(boost)),
+        None => Cow::Borrowed(locale.diag_audio_standby(boost)),
+    }
+}
+
+/// Formats the active lossless `streamType = 96` audio format badge in English (test helper).
+#[cfg(test)]
 pub fn format_audio_format_badge(
     format: Option<RealtimeAudioFormat>,
     boost: bool,
 ) -> Cow<'static, str> {
-    match format {
-        Some(fmt) => Cow::Borrowed(fmt.label(boost)),
-        None => Cow::Borrowed(if boost {
-            "Standby (+4.5 dB)"
-        } else {
-            "Standby (0 dB)"
-        }),
-    }
+    format_audio_format_badge_for(format, boost, Locale::En)
 }
 
 /// Formats a byte count cleanly (`B`, `KB`, `MB`, `GB`).
@@ -989,7 +1011,7 @@ fn metric_kv_row<'a, Message: 'a>(
 
 /// Sanitizes raw discovery backend error strings so user-facing copy stays concise, calm,
 /// and strictly free of legacy protocol branding.
-fn sanitize_discovery_error(raw: &str) -> String {
+fn sanitize_discovery_error(raw: &str, locale: Locale) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -1003,12 +1025,13 @@ fn sanitize_discovery_error(raw: &str) -> String {
     {
         return trimmed.to_string();
     }
+    let replacement = locale.wireless_display_noun();
     let mut out = String::with_capacity(trimmed.len());
     let lower_bytes = lower.as_bytes();
     let mut i = 0;
     while i < lower_bytes.len() {
         if lower_bytes[i..].starts_with(LEGACY_TOKEN) {
-            out.push_str("wireless display");
+            out.push_str(replacement);
             i += LEGACY_TOKEN.len();
             if lower_bytes[i..].starts_with(b" 2") {
                 i += 2;
@@ -1026,68 +1049,48 @@ fn sanitize_discovery_error(raw: &str) -> String {
 pub(crate) fn idle_discovery_header_subtitle(
     device_count: usize,
     discovery_state: &DiscoveryState,
+    locale: Locale,
 ) -> (Cow<'static, str>, Color) {
     match (device_count, discovery_state) {
-        (0, DiscoveryState::Scanning) => {
-            (Cow::Borrowed("Searching local network…"), AP_TEXT_SECONDARY)
-        }
+        (0, DiscoveryState::Scanning) => (
+            Cow::Borrowed(locale.header_searching_network()),
+            AP_TEXT_SECONDARY,
+        ),
         (0, DiscoveryState::Ready) => (
-            Cow::Borrowed("No wireless displays found"),
+            Cow::Borrowed(locale.no_wireless_displays_found()),
             AP_TEXT_SECONDARY,
         ),
         (0, DiscoveryState::Error(_)) => (
-            Cow::Borrowed("Network discovery unavailable"),
+            Cow::Borrowed(locale.header_discovery_unavailable()),
             AP_TEXT_SECONDARY,
         ),
-        (1, DiscoveryState::Scanning) => (
-            Cow::Borrowed("1 wireless display · Refreshing…"),
-            AP_TEXT_SECONDARY,
-        ),
-        (n, DiscoveryState::Scanning) => (
-            Cow::Owned(format!("{n} wireless displays · Refreshing…")),
-            AP_TEXT_SECONDARY,
-        ),
-        (1, _) => (
-            Cow::Borrowed("1 wireless display available"),
-            AP_TEXT_SECONDARY,
-        ),
-        (n, _) => (
-            Cow::Owned(format!("{n} wireless displays available")),
-            AP_TEXT_SECONDARY,
-        ),
+        (n, DiscoveryState::Scanning) => (locale.header_displays_refreshing(n), AP_TEXT_SECONDARY),
+        (n, _) => (locale.header_displays_available(n), AP_TEXT_SECONDARY),
     }
 }
 
 /// Computes the empty-list card heading and guidance text for the current discovery state.
 pub(crate) fn empty_discovery_card_copy(
     discovery_state: &DiscoveryState,
+    locale: Locale,
 ) -> (&'static str, Cow<'static, str>) {
     match discovery_state {
         DiscoveryState::Scanning => (
-            "Searching for Displays…",
-            Cow::Borrowed(
-                "Looking for compatible wireless displays and speakers on your local network.",
-            ),
+            locale.searching_for_displays(),
+            Cow::Borrowed(locale.empty_scanning_body()),
         ),
         DiscoveryState::Ready => (
-            "No wireless displays found",
-            Cow::Borrowed(
-                "Ensure your wireless display is awake on the same network, then click Refresh or Connect by IP below.",
-            ),
+            locale.no_wireless_displays_found(),
+            Cow::Borrowed(locale.empty_ready_body()),
         ),
         DiscoveryState::Error(msg) => {
-            let cleaned = sanitize_discovery_error(msg);
+            let cleaned = sanitize_discovery_error(msg, locale);
             let hint = if cleaned.is_empty() {
-                Cow::Borrowed(
-                    "Automatic search could not reach local discovery. Try Refresh again or use Connect by IP below.",
-                )
+                Cow::Borrowed(locale.empty_error_body_generic())
             } else {
-                Cow::Owned(format!(
-                    "Try Refresh again or use Connect by IP below ({}).",
-                    ellipsize_chars(&cleaned, 72)
-                ))
+                Cow::Owned(locale.empty_error_body_with_detail(&ellipsize_chars(&cleaned, 72)))
             };
-            ("Network discovery unavailable", hint)
+            (locale.header_discovery_unavailable(), hint)
         }
     }
 }
@@ -1106,6 +1109,7 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
     props: InspectorViewProps<'a, Message>,
     discovery_state: &'a DiscoveryState,
 ) -> Element<'a, Message> {
+    let locale = props.locale;
     let snap = props.snapshot;
     let t = &snap.telemetry;
     let is_streaming = matches!(snap.phase, SessionPhase::Streaming);
@@ -1123,38 +1127,42 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
     let (sheet_title, sheet_subtitle, subtitle_color): (Cow<'a, str>, Cow<'a, str>, Color) =
         match &snap.phase {
             SessionPhase::Idle => {
-                let (subtitle, color) =
-                    idle_discovery_header_subtitle(props.discovered_devices.len(), discovery_state);
+                let (subtitle, color) = idle_discovery_header_subtitle(
+                    props.discovered_devices.len(),
+                    discovery_state,
+                    locale,
+                );
                 (Cow::Borrowed("ThrowBeam"), subtitle, color)
             }
             SessionPhase::WaitingPortal => (
                 Cow::Borrowed("ThrowBeam"),
-                Cow::Borrowed("Choose a display or window…"),
+                Cow::Borrowed(locale.header_choose_display()),
                 AP_ORANGE,
             ),
             SessionPhase::Connecting => (
                 ellipsize_chars(snap.target_name.as_str(), 48),
-                Cow::Borrowed("Connecting…"),
+                Cow::Borrowed(locale.status_connecting()),
                 AP_TEXT_SECONDARY,
             ),
             SessionPhase::WaitingPin { device_name } => (
                 ellipsize_chars(device_name.as_str(), 48),
-                Cow::Borrowed("Enter the 4-digit code shown on TV"),
+                Cow::Borrowed(locale.header_enter_pin()),
                 AP_ORANGE,
             ),
             SessionPhase::Streaming => {
                 let detail = if t.canvas_width > 0 && t.canvas_height > 0 {
                     Cow::Owned(format!(
                         "{}  ·  {}×{} @ {} fps",
-                        snap.active_mode.active_badge(),
+                        snap.active_mode.active_badge_for(locale),
                         t.canvas_width,
                         t.canvas_height,
                         snap.fps
                     ))
                 } else {
                     Cow::Owned(format!(
-                        "{}  ·  Lossless Audio",
-                        snap.active_mode.active_badge()
+                        "{}  ·  {}",
+                        snap.active_mode.active_badge_for(locale),
+                        locale.lossless_audio()
                     ))
                 };
                 (
@@ -1164,12 +1172,12 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
                 )
             }
             SessionPhase::Stopping => (
-                Cow::Borrowed("Disconnecting…"),
-                Cow::Borrowed("Moving back to this computer…"),
+                Cow::Borrowed(locale.status_disconnecting()),
+                Cow::Borrowed(locale.header_moving_back()),
                 AP_TEXT_SECONDARY,
             ),
             SessionPhase::Error(err) => (
-                Cow::Borrowed("ThrowBeam Interrupted"),
+                Cow::Borrowed(locale.header_interrupted()),
                 ellipsize_chars(err.as_str(), 96),
                 AP_RED,
             ),
@@ -1242,17 +1250,9 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
     let mut mode_segments = row![].spacing(3).align_y(Alignment::Center);
     for mode in CaptureModeChoice::ALL {
         let is_selected = highlighted_mode == mode;
-        let label = match mode {
-            CaptureModeChoice::PrimaryMonitor => "Mirror Display",
-            CaptureModeChoice::Virtual1080p60 => "Extend Display",
-            CaptureModeChoice::SingleWindow => {
-                if is_streaming_or_stopping && snap.active_mode == CaptureModeChoice::SingleWindow {
-                    "Switch Window…"
-                } else {
-                    "Share Window…"
-                }
-            }
-        };
+        let is_switching_window =
+            is_streaming_or_stopping && snap.active_mode == CaptureModeChoice::SingleWindow;
+        let label = locale.mode_segment_label(mode, is_switching_window);
         let seg_style: fn(&Theme, button::Status) -> button::Style =
             if is_selected && is_streaming_or_stopping {
                 mode_segment_live_selected_style
@@ -1288,7 +1288,7 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
             row![
                 svg(move_to_computer_handle()).width(21).height(21),
                 container(
-                    text("Move to This Computer")
+                    text(locale.move_to_this_computer())
                         .size(15)
                         .color(AP_TEXT_PRIMARY)
                         .wrapping(text::Wrapping::None),
@@ -1308,7 +1308,7 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
     }
 
     if props.discovered_devices.is_empty() {
-        let (empty_heading, empty_body) = empty_discovery_card_copy(discovery_state);
+        let (empty_heading, empty_body) = empty_discovery_card_copy(discovery_state, locale);
         let empty_card = container(
             column![
                 text(empty_heading)
@@ -1345,19 +1345,19 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
                 match &snap.phase {
                     SessionPhase::Streaming => Some(Cow::Owned(format!(
                         "{}  ·  {}",
-                        snap.active_mode.active_badge(),
+                        snap.active_mode.active_badge_for(locale),
                         ellipsize_chars(&snap.audio_label, 44)
                     ))),
-                    SessionPhase::WaitingPortal => Some(Cow::Borrowed("Select display or window…")),
-                    SessionPhase::WaitingPin { .. } => {
-                        Some(Cow::Borrowed("Enter 4-digit code shown on TV…"))
+                    SessionPhase::WaitingPortal => {
+                        Some(Cow::Borrowed(locale.pill_select_display()))
                     }
-                    SessionPhase::Connecting => Some(Cow::Borrowed("Connecting…")),
-                    SessionPhase::Stopping => Some(Cow::Borrowed("Disconnecting…")),
+                    SessionPhase::WaitingPin { .. } => Some(Cow::Borrowed(locale.pill_enter_pin())),
+                    SessionPhase::Connecting => Some(Cow::Borrowed(locale.status_connecting())),
+                    SessionPhase::Stopping => Some(Cow::Borrowed(locale.status_disconnecting())),
                     _ => None,
                 }
             } else if dev.discovery_source == DiscoverySource::DirectIpGetInfo {
-                Some(Cow::Borrowed("Direct IP"))
+                Some(Cow::Borrowed(locale.pill_direct_ip()))
             } else {
                 None
             };
@@ -1441,35 +1441,35 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
     // 5. Secondary Floating Audio & Session Status Card
     let (floating_primary, floating_secondary): (Cow<'a, str>, Cow<'a, str>) = if is_streaming {
         let timing_short = match snap.timing_mode {
-            Some(TimingMode::PtpConfirmed | TimingMode::Ptp) => "PTP Locked",
-            Some(TimingMode::Ntp | TimingMode::NtpFallback) => "NTP Locked",
-            None => "Clock Syncing",
+            Some(TimingMode::PtpConfirmed | TimingMode::Ptp) => locale.timing_short_ptp_locked(),
+            Some(TimingMode::Ntp | TimingMode::NtpFallback) => locale.timing_short_ntp_locked(),
+            None => locale.timing_short_syncing(),
         };
         (
             Cow::Owned(format!(
                 "{}  ·  {}",
                 ellipsize_chars(&snap.target_name, 36),
-                format_audio_format_badge(snap.audio_format, snap.audio_gain_boost)
+                format_audio_format_badge_for(snap.audio_format, snap.audio_gain_boost, locale)
             )),
-            Cow::Owned(format!(
-                "{timing_short}  ·  avg {:.1} ms encode",
-                t.avg_encode_latency_us as f64 / 1000.0
-            )),
+            Cow::Owned(
+                locale
+                    .floating_encode_latency(timing_short, t.avg_encode_latency_us as f64 / 1000.0),
+            ),
         )
     } else {
         let secondary = if props.tray_available {
-            "Active in top bar  ·  Stream diagnostics"
+            locale.floating_idle_secondary_tray()
         } else {
-            "Standalone mode  ·  Stream diagnostics"
+            locale.floating_idle_secondary_standalone()
         };
         (
-            Cow::Borrowed("This Computer  ·  System Audio"),
+            Cow::Borrowed(locale.floating_idle_primary()),
             Cow::Borrowed(secondary),
         )
     };
 
     let dots_glyph = if props.diagnostics_expanded {
-        "Hide"
+        locale.btn_hide()
     } else {
         "••••"
     };
@@ -1521,9 +1521,12 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
         .width(Length::Fill);
 
     if props.diagnostics_expanded {
-        let pipeline_badge = format_pipeline_badge(snap);
-        let timing_badge = format_timing_badge(snap.timing_mode, snap.clock_id);
-        let cipher_str = snap.video_cipher.map(|c| c.as_str()).unwrap_or("standby");
+        let pipeline_badge = format_pipeline_badge_for(snap, locale);
+        let timing_badge = format_timing_badge_for(snap.timing_mode, snap.clock_id, locale);
+        let cipher_str = snap
+            .video_cipher
+            .map(|c| c.as_str())
+            .unwrap_or_else(|| locale.diag_standby_lower());
         let res_str = if t.canvas_width > 0 && t.canvas_height > 0 {
             format!(
                 "{}×{} @ {} fps ({:.2} ms)",
@@ -1533,7 +1536,7 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
                 t.avg_encode_latency_us as f64 / 1000.0
             )
         } else {
-            format!("Standby ({} fps target)", snap.fps)
+            locale.diag_canvas_standby(snap.fps)
         };
         let wifi_str: Cow<'static, str> = if t.wifi_signal_dbm != 0 || t.wifi_link_quality != 0 {
             Cow::Owned(format!(
@@ -1541,54 +1544,56 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
                 t.wifi_signal_dbm, t.wifi_link_quality
             ))
         } else {
-            Cow::Borrowed("Wired / N/A")
+            Cow::Borrowed(locale.diag_wired_na())
         };
 
         let mut diag_col = column![
             row![
-                text("Stream Diagnostics")
+                text(locale.diag_title())
                     .size(14)
                     .color(AP_TEXT_PRIMARY)
                     .wrapping(text::Wrapping::None),
                 Space::new().width(Length::Fill),
-                button(text("Copy Report").size(12).wrapping(text::Wrapping::None))
-                    .padding([5, 12])
-                    .style(pill_button_secondary)
-                    .on_press(props.on_copy_doctor),
+                button(
+                    text(locale.diag_copy_report())
+                        .size(12)
+                        .wrapping(text::Wrapping::None)
+                )
+                .padding([5, 12])
+                .style(pill_button_secondary)
+                .on_press(props.on_copy_doctor),
             ]
             .align_y(Alignment::Center),
             rule::horizontal(1).style(subtle_rule_style),
-            metric_kv_row("Pipeline", pipeline_badge),
-            metric_kv_row("Canvas & Encode", res_str),
-            metric_kv_row("Clock Sync", timing_badge),
-            metric_kv_row("Cipher & Wi-Fi", format!("{cipher_str} · {wifi_str}")),
+            metric_kv_row(locale.diag_pipeline(), pipeline_badge),
+            metric_kv_row(locale.diag_canvas_encode(), res_str),
+            metric_kv_row(locale.diag_clock_sync(), timing_badge),
             metric_kv_row(
-                "Video Sent",
-                format!(
-                    "{} frames ({})",
-                    t.video_frames_sent,
-                    format_bytes(t.video_bytes_sent)
-                ),
+                locale.diag_cipher_wifi(),
+                format!("{cipher_str} · {wifi_str}")
             ),
             metric_kv_row(
-                "Keepalives / Overruns",
+                locale.diag_video_sent(),
+                locale.diag_video_frames(t.video_frames_sent, &format_bytes(t.video_bytes_sent)),
+            ),
+            metric_kv_row(
+                locale.diag_keepalives_overruns(),
                 format!("{} / {}", t.static_keepalive_frames, t.ring_overruns),
             ),
             metric_kv_row(
-                "Audio Format",
-                format_audio_format_badge(snap.audio_format, snap.audio_gain_boost),
+                locale.diag_audio_format(),
+                format_audio_format_badge_for(snap.audio_format, snap.audio_gain_boost, locale),
             ),
             metric_kv_row(
-                "Audio Packets",
-                format!(
-                    "{} ({} links, {}%)",
+                locale.diag_audio_packets(),
+                locale.diag_audio_packets_val(
                     t.audio_packets_sent,
                     t.audio_active_links,
-                    t.audio_peak_level_permille / 10
+                    t.audio_peak_level_permille / 10,
                 ),
             ),
             metric_kv_row(
-                "NACKs / Heartbeats",
+                locale.diag_nacks_heartbeats(),
                 format!(
                     "{} / {} · {} hb",
                     t.audio_nacks_received, t.audio_retransmits_sent, t.feedback_heartbeats_sent
@@ -1615,7 +1620,7 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
         button(
             row![
                 svg(all_displays_icon_handle()).width(16).height(16),
-                text("Connect by IP…")
+                text(locale.connect_by_ip())
                     .size(13)
                     .color(AP_TEXT_PRIMARY)
                     .wrapping(text::Wrapping::None),
@@ -1627,7 +1632,7 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
         .style(bottom_capsule_button_style)
         .on_press(props.on_open_direct_ip),
         button(
-            text("Quit")
+            text(locale.btn_quit())
                 .size(13)
                 .color(AP_TEXT_SECONDARY)
                 .wrapping(text::Wrapping::None),
@@ -2037,6 +2042,7 @@ mod tests {
             for expanded in [false, true] {
                 for (vol, muted) in [(0.0_f32, true), (0.65_f32, false), (1.0_f32, false)] {
                     let _elem_empty: Element<'_, ()> = view_inspector(InspectorViewProps {
+                        locale: Locale::En,
                         snapshot: &snap,
                         tray_available: true,
                         discovered_devices: &[],
@@ -2058,6 +2064,7 @@ mod tests {
                         on_quit: (),
                     });
                     let _elem_populated: Element<'_, ()> = view_inspector(InspectorViewProps {
+                        locale: Locale::En,
                         snapshot: &snap,
                         tray_available: false,
                         discovered_devices: &devices,
@@ -2092,43 +2099,48 @@ mod tests {
         );
 
         let snap_idle = InspectorSnapshot::default();
-        for disc_state in [
-            DiscoveryState::Scanning,
-            DiscoveryState::Ready,
-            DiscoveryState::Error("multicast socket unavailable".to_string()),
-        ] {
-            let _elem: Element<'_, ()> = view_inspector_with_discovery(
-                InspectorViewProps {
-                    snapshot: &snap_idle,
-                    tray_available: true,
-                    discovered_devices: &[],
-                    preferred_mode: CaptureModeChoice::PrimaryMonitor,
-                    volume_level: 0.5,
-                    volume_muted: false,
-                    diagnostics_expanded: false,
-                    doctor_copy_status: None,
-                    on_select_mode: |_| (),
-                    on_cast_mode: |_, _| (),
-                    on_volume_changed: |_| (),
-                    on_toggle_mute: (),
-                    on_max_volume: (),
-                    on_toggle_diagnostics: (),
-                    on_stop: (),
-                    on_refresh_discovery: (),
-                    on_open_direct_ip: (),
-                    on_copy_doctor: (),
-                    on_quit: (),
-                },
-                &disc_state,
-            );
+        for &loc in Locale::all() {
+            for disc_state in [
+                DiscoveryState::Scanning,
+                DiscoveryState::Ready,
+                DiscoveryState::Error("multicast socket unavailable".to_string()),
+            ] {
+                let _elem: Element<'_, ()> = view_inspector_with_discovery(
+                    InspectorViewProps {
+                        locale: loc,
+                        snapshot: &snap_idle,
+                        tray_available: true,
+                        discovered_devices: &[],
+                        preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                        volume_level: 0.5,
+                        volume_muted: false,
+                        diagnostics_expanded: true,
+                        doctor_copy_status: None,
+                        on_select_mode: |_| (),
+                        on_cast_mode: |_, _| (),
+                        on_volume_changed: |_| (),
+                        on_toggle_mute: (),
+                        on_max_volume: (),
+                        on_toggle_diagnostics: (),
+                        on_stop: (),
+                        on_refresh_discovery: (),
+                        on_open_direct_ip: (),
+                        on_copy_doctor: (),
+                        on_quit: (),
+                    },
+                    &disc_state,
+                );
+            }
         }
     }
 
     #[test]
     fn test_inspector_discovery_copy_states_and_zero_airplay_branding() {
-        let (sub_scan, _) = idle_discovery_header_subtitle(0, &DiscoveryState::Scanning);
+        let (sub_scan, _) =
+            idle_discovery_header_subtitle(0, &DiscoveryState::Scanning, Locale::En);
         assert_eq!(sub_scan, "Searching local network…");
-        let (head_scan, body_scan) = empty_discovery_card_copy(&DiscoveryState::Scanning);
+        let (head_scan, body_scan) =
+            empty_discovery_card_copy(&DiscoveryState::Scanning, Locale::En);
         assert_eq!(head_scan, "Searching for Displays…");
         assert_eq!(
             body_scan,
@@ -2137,9 +2149,10 @@ mod tests {
         assert!(!body_scan.to_ascii_lowercase().contains("airplay"));
         assert!(!body_scan.to_ascii_lowercase().contains("apple"));
 
-        let (sub_ready, _) = idle_discovery_header_subtitle(0, &DiscoveryState::Ready);
+        let (sub_ready, _) = idle_discovery_header_subtitle(0, &DiscoveryState::Ready, Locale::En);
         assert_eq!(sub_ready, "No wireless displays found");
-        let (head_ready, body_ready) = empty_discovery_card_copy(&DiscoveryState::Ready);
+        let (head_ready, body_ready) =
+            empty_discovery_card_copy(&DiscoveryState::Ready, Locale::En);
         assert_eq!(head_ready, "No wireless displays found");
         assert_eq!(
             body_ready,
@@ -2149,15 +2162,17 @@ mod tests {
         assert!(body_ready.contains("Connect by IP"));
         assert!(!body_ready.to_ascii_lowercase().contains("apple"));
 
-        let (sub_refresh_one, _) = idle_discovery_header_subtitle(1, &DiscoveryState::Scanning);
+        let (sub_refresh_one, _) =
+            idle_discovery_header_subtitle(1, &DiscoveryState::Scanning, Locale::En);
         assert_eq!(sub_refresh_one, "1 wireless display · Refreshing…");
-        let (sub_avail_two, _) = idle_discovery_header_subtitle(2, &DiscoveryState::Ready);
+        let (sub_avail_two, _) =
+            idle_discovery_header_subtitle(2, &DiscoveryState::Ready, Locale::En);
         assert_eq!(sub_avail_two, "2 wireless displays available");
 
         let err_state = DiscoveryState::Error("AirPlay 2 mDNS bind failed".to_string());
-        let (sub_err, _) = idle_discovery_header_subtitle(0, &err_state);
+        let (sub_err, _) = idle_discovery_header_subtitle(0, &err_state, Locale::En);
         assert_eq!(sub_err, "Network discovery unavailable");
-        let (head_err, body_err) = empty_discovery_card_copy(&err_state);
+        let (head_err, body_err) = empty_discovery_card_copy(&err_state, Locale::En);
         assert_eq!(head_err, "Network discovery unavailable");
         assert!(body_err.contains("Refresh"));
         assert!(body_err.contains("Connect by IP"));
@@ -2165,5 +2180,14 @@ mod tests {
             !body_err.to_ascii_lowercase().contains("airplay"),
             "error copy must sanitize legacy branding: {body_err}"
         );
+
+        // Verify sanitized error copy is AirPlay-free across all 8 locales
+        for &loc in Locale::all() {
+            let (_, loc_body) = empty_discovery_card_copy(&err_state, loc);
+            assert!(
+                !loc_body.to_ascii_lowercase().contains("airplay"),
+                "error copy leaked AirPlay for {loc:?}: {loc_body}"
+            );
+        }
     }
 }

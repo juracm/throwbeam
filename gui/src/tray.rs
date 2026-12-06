@@ -5,6 +5,8 @@ use ksni::{Icon, MenuItem, Status, ToolTip, Tray, TrayMethods};
 use throwbeam_core::{CaptureTargetMode, DiscoveredDevice};
 use tokio::sync::mpsc;
 
+use crate::i18n::Locale;
+
 /// Returns `true` if `s` looks like an internal Apple hardware model identifier
 /// such as `"AppleTV11,1"`, `"AppleTV 14,1"`, `"AudioAccessory5,1"`, or `"Mac14,2"`.
 fn is_apple_hardware_model_token(s: &str) -> bool {
@@ -98,28 +100,16 @@ impl CaptureModeChoice {
         Self::SingleWindow,
     ];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::PrimaryMonitor => "Mirror Display",
-            Self::Virtual1080p60 => "Extend Display",
-            Self::SingleWindow => "Share Single Window…",
-        }
+    pub fn label_for(self, locale: Locale) -> &'static str {
+        locale.mode_tray_label(self)
     }
 
-    pub fn active_badge(self) -> &'static str {
-        match self {
-            Self::PrimaryMonitor => "Mirroring",
-            Self::Virtual1080p60 => "Extended",
-            Self::SingleWindow => "Window",
-        }
+    pub fn active_badge_for(self, locale: Locale) -> &'static str {
+        locale.mode_active_badge(self)
     }
 
-    fn stop_action_verb(self) -> &'static str {
-        match self {
-            Self::PrimaryMonitor => "Stop Mirroring",
-            Self::Virtual1080p60 => "Stop Extended Display",
-            Self::SingleWindow => "Stop Window Sharing",
-        }
+    pub fn stop_action_verb_for(self, locale: Locale) -> &'static str {
+        locale.mode_stop_verb(self)
     }
 
     pub fn to_capture_target_mode(self) -> CaptureTargetMode {
@@ -164,6 +154,7 @@ pub enum TrayCommand {
     OpenInspector {
         xdg_token: Option<String>,
     },
+    SetLocale(Locale),
     Quit,
 }
 
@@ -184,6 +175,7 @@ struct TrayMenuIcons {
     ip_cyan: Vec<u8>,
     refresh_cyan: Vec<u8>,
     studio_indigo: Vec<u8>,
+    language_slate: Vec<u8>,
     quit_slate: Vec<u8>,
 }
 
@@ -212,6 +204,7 @@ impl TrayMenuIcons {
             ip_cyan: render_menu_ip_png(idle_c1, sub_c1),
             refresh_cyan: render_menu_refresh_png(sub_c1, [0x9B, 0xA5, 0xB7]),
             studio_indigo: render_menu_studio_png(idle_c1, idle_c2),
+            language_slate: render_menu_language_png(sub_c1, [0x9B, 0xA5, 0xB7]),
             quit_slate: render_menu_quit_png([0x9B, 0xA5, 0xB7]),
         }
     }
@@ -230,6 +223,7 @@ impl TrayMenuIcons {
 
 /// Live tray menu state mirrored into `ksni::Handle<ThrowBeamTray>`.
 pub struct ThrowBeamTray {
+    pub locale: Locale,
     pub discovered_devices: Vec<DiscoveredDevice>,
     pub discovery_state: DiscoveryState,
     pub active_device_id: Option<String>,
@@ -244,15 +238,16 @@ pub struct ThrowBeamTray {
 }
 
 impl ThrowBeamTray {
-    pub fn new(cmd_tx: mpsc::UnboundedSender<TrayCommand>) -> Self {
+    pub fn new(cmd_tx: mpsc::UnboundedSender<TrayCommand>, locale: Locale) -> Self {
         Self {
+            locale,
             discovered_devices: Vec::new(),
             discovery_state: DiscoveryState::Scanning,
             active_device_id: None,
             active_target_name: None,
             active_mode: CaptureModeChoice::PrimaryMonitor,
             is_casting: false,
-            status_line: "ThrowBeam · Ready".to_string(),
+            status_line: locale.tray_status_ready().to_string(),
             cmd_tx,
             idle_icons: Arc::new(vec![
                 render_tray_icon_sized(48, false),
@@ -276,7 +271,10 @@ impl Tray for ThrowBeamTray {
 
     fn title(&self) -> String {
         if let Some(ref target) = self.active_target_name {
-            format!("ThrowBeam — {target} ({})", self.active_mode.active_badge())
+            format!(
+                "ThrowBeam — {target} ({})",
+                self.active_mode.active_badge_for(self.locale)
+            )
         } else {
             "ThrowBeam".to_string()
         }
@@ -329,9 +327,9 @@ impl Tray for ThrowBeamTray {
         // 2. Discovered Wireless Receivers — clean display names + per-receiver mode dropdown
         if self.discovered_devices.is_empty() {
             let empty_label = match &self.discovery_state {
-                DiscoveryState::Scanning => "Searching for Displays…",
-                DiscoveryState::Ready => "No wireless displays found",
-                DiscoveryState::Error(_) => "Discovery unavailable — Refresh or Connect by IP",
+                DiscoveryState::Scanning => self.locale.searching_for_displays(),
+                DiscoveryState::Ready => self.locale.no_wireless_displays_found(),
+                DiscoveryState::Error(_) => self.locale.tray_discovery_unavailable(),
             };
             items.push(
                 StandardItem {
@@ -349,7 +347,10 @@ impl Tray for ThrowBeamTray {
                     self.is_casting && self.active_device_id.as_deref() == Some(dev.id.as_str());
 
                 let parent_label = if is_connected_here {
-                    format!("{name}   ·   {}", self.active_mode.active_badge())
+                    format!(
+                        "{name}   ·   {}",
+                        self.active_mode.active_badge_for(self.locale)
+                    )
                 } else {
                     name.clone()
                 };
@@ -359,10 +360,10 @@ impl Tray for ThrowBeamTray {
                     let is_this_mode_active = is_connected_here && self.active_mode == mode;
                     let item_label = match (mode, is_this_mode_active) {
                         (CaptureModeChoice::SingleWindow, true) => {
-                            "Change Shared Window…   ✓".to_string()
+                            format!("{}   ✓", self.locale.tray_change_shared_window())
                         }
-                        (_, true) => format!("{}   ✓", mode.label()),
-                        (_, false) => mode.label().to_string(),
+                        (_, true) => format!("{}   ✓", mode.label_for(self.locale)),
+                        (_, false) => mode.label_for(self.locale).to_string(),
                     };
                     let dev_clone = dev.clone();
                     sub_items.push(
@@ -385,7 +386,7 @@ impl Tray for ThrowBeamTray {
                     sub_items.push(MenuItem::Separator);
                     sub_items.push(
                         StandardItem {
-                            label: "Disconnect".to_string(),
+                            label: self.locale.tray_disconnect().to_string(),
                             icon_data: self.menu_icons.stop_coral.clone(),
                             disposition: Disposition::Warning,
                             activate: Box::new(|tray: &mut Self| {
@@ -415,7 +416,7 @@ impl Tray for ThrowBeamTray {
 
         // 3. Quick 1-click top-level Stop item ONLY when actively streaming (zero idle clutter)
         if self.is_casting {
-            let verb = self.active_mode.stop_action_verb();
+            let verb = self.active_mode.stop_action_verb_for(self.locale);
             let stop_label = match &self.active_target_name {
                 Some(t) if !t.trim().is_empty() && t != "None" => format!("{verb} ({t})"),
                 _ => verb.to_string(),
@@ -439,7 +440,7 @@ impl Tray for ThrowBeamTray {
         // 4. Network & ThrowBeam Sheet Controls
         items.push(
             StandardItem {
-                label: "Connect by IP…".to_string(),
+                label: self.locale.connect_by_ip().to_string(),
                 icon_data: self.menu_icons.ip_cyan.clone(),
                 activate: Box::new(|tray: &mut Self| {
                     let xdg_token = ksni::current_xdg_activation_token();
@@ -451,7 +452,7 @@ impl Tray for ThrowBeamTray {
         );
         items.push(
             StandardItem {
-                label: "Refresh Displays".to_string(),
+                label: self.locale.tray_refresh_displays().to_string(),
                 enabled: !matches!(self.discovery_state, DiscoveryState::Scanning),
                 icon_data: self.menu_icons.refresh_cyan.clone(),
                 activate: Box::new(|tray: &mut Self| {
@@ -463,7 +464,7 @@ impl Tray for ThrowBeamTray {
         );
         items.push(
             StandardItem {
-                label: "ThrowBeam Controls…".to_string(),
+                label: self.locale.tray_controls().to_string(),
                 icon_data: self.menu_icons.studio_indigo.clone(),
                 activate: Box::new(|tray: &mut Self| {
                     let xdg_token = ksni::current_xdg_activation_token();
@@ -474,11 +475,41 @@ impl Tray for ThrowBeamTray {
             .into(),
         );
 
+        // 5. Compact Language Submenu (live switcher for both tray & Control Sheet)
+        let lang_items: Vec<MenuItem<Self>> = Locale::all()
+            .iter()
+            .copied()
+            .map(|loc| {
+                let label = if loc == self.locale {
+                    format!("{}   ✓", loc.native_name())
+                } else {
+                    loc.native_name().to_string()
+                };
+                StandardItem {
+                    label,
+                    activate: Box::new(move |tray: &mut Self| {
+                        let _ = tray.cmd_tx.send(TrayCommand::SetLocale(loc));
+                    }),
+                    ..Default::default()
+                }
+                .into()
+            })
+            .collect();
+        items.push(
+            SubMenu {
+                label: self.locale.tray_language().to_string(),
+                icon_data: self.menu_icons.language_slate.clone(),
+                submenu: lang_items,
+                ..Default::default()
+            }
+            .into(),
+        );
+
         items.push(MenuItem::Separator);
 
         items.push(
             StandardItem {
-                label: "Quit ThrowBeam".to_string(),
+                label: self.locale.tray_quit().to_string(),
                 icon_data: self.menu_icons.quit_slate.clone(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.cmd_tx.send(TrayCommand::Quit);
@@ -495,8 +526,9 @@ impl Tray for ThrowBeamTray {
 /// Spawns the `ksni` StatusNotifierItem service on the current Tokio runtime.
 pub async fn spawn_tray_service(
     cmd_tx: mpsc::UnboundedSender<TrayCommand>,
+    locale: Locale,
 ) -> Result<ksni::Handle<ThrowBeamTray>, ksni::Error> {
-    let tray = ThrowBeamTray::new(cmd_tx);
+    let tray = ThrowBeamTray::new(cmd_tx, locale);
     tray.spawn().await
 }
 
@@ -996,6 +1028,31 @@ fn render_menu_studio_png(c1: [u8; 3], c2: [u8; 3]) -> Vec<u8> {
     })
 }
 
+fn render_menu_language_png(c1: [u8; 3], c2: [u8; 3]) -> Vec<u8> {
+    let n = MENU_ICON_SIZE as f32;
+    render_menu_canvas(|px, py| {
+        let col = lerp_rgb(c1, c2, ((px + py) / (2.0 * n)).clamp(0.0, 1.0));
+        let mut out = [0u8; 4];
+        // Twin overlapping translation cards: back top-left badge + front bottom-right badge
+        let sd_back = sd_rounded_box(px, py, 7.6, 7.6, 4.8, 4.4, 1.5);
+        let sd_front = sd_rounded_box(px, py, 12.6, 12.6, 4.8, 4.4, 1.5);
+        let back_ring = (sd_back.abs() - 0.85).max(-(sd_front - 1.15));
+        blend_over_rgba(&mut out, col, smooth_alpha(back_ring, 1.02) * 0.85);
+        // Subtle "A"-like chevron inside top-left card
+        let leg_l = sd_segment(px, py, 5.4, 9.4, 7.4, 5.4) - 0.58;
+        let leg_r = sd_segment(px, py, 7.4, 5.4, 9.4, 9.4) - 0.58;
+        let bar_a = sd_segment(px, py, 6.2, 8.1, 8.6, 8.1) - 0.52;
+        let glyph_back = leg_l.min(leg_r.min(bar_a)).max(-(sd_front - 1.15));
+        blend_over_rgba(&mut out, col, smooth_alpha(glyph_back, 0.95) * 0.90);
+        // Front bottom-right card outline + two horizontal script strokes
+        blend_over_rgba(&mut out, col, smooth_alpha(sd_front.abs() - 0.90, 1.02));
+        let line1 = sd_segment(px, py, 10.3, 11.4, 14.9, 11.4) - 0.58;
+        let line2 = sd_segment(px, py, 11.0, 13.8, 14.2, 13.8) - 0.58;
+        blend_over_rgba(&mut out, col, smooth_alpha(line1.min(line2), 0.95));
+        out
+    })
+}
+
 fn render_menu_quit_png(rgb: [u8; 3]) -> Vec<u8> {
     render_menu_canvas(|px, py| {
         let mut out = [0u8; 4];
@@ -1465,6 +1522,7 @@ mod tests {
             &icons.ip_cyan,
             &icons.refresh_cyan,
             &icons.studio_indigo,
+            &icons.language_slate,
             &icons.quit_slate,
         ] {
             assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
@@ -1480,7 +1538,7 @@ mod tests {
     #[test]
     fn test_tray_menu_per_receiver_dropdown_and_zero_idle_clutter() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mut tray = ThrowBeamTray::new(tx);
+        let mut tray = ThrowBeamTray::new(tx, Locale::En);
         let living_room = sample_device(
             "AA:BB:CC:DD:EE:01",
             "Living Room",
@@ -1495,25 +1553,44 @@ mod tests {
         );
         tray.discovered_devices = vec![living_room.clone(), bedroom];
 
-        // Idle menu: per-device SubMenus, zero global Capture Mode item, zero disabled Stop item, zero model/demo text
+        // Idle menu: per-device SubMenus, compact Language SubMenu, zero global Capture Mode item,
+        // zero disabled Stop item, zero model/demo text
         let idle_menu = tray.menu();
         let mut top_labels = Vec::new();
+        let mut saw_language_submenu = false;
         for item in &idle_menu {
             match item {
                 MenuItem::Standard(s) => top_labels.push(s.label.clone()),
                 MenuItem::SubMenu(sub) => {
                     top_labels.push(sub.label.clone());
                     assert!(!sub.icon_data.is_empty());
-                    assert_eq!(sub.submenu.len(), 3);
-                    for child in &sub.submenu {
-                        if let MenuItem::Standard(cs) = child {
-                            assert!(!cs.icon_data.is_empty());
+                    if sub.label == "Language" {
+                        saw_language_submenu = true;
+                        assert_eq!(sub.submenu.len(), Locale::all().len());
+                        let lang_labels: Vec<String> = sub
+                            .submenu
+                            .iter()
+                            .filter_map(|i| match i {
+                                MenuItem::Standard(s) => Some(s.label.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        assert!(lang_labels.iter().any(|l| l == "English   ✓"));
+                        assert!(lang_labels.iter().any(|l| l == "Español"));
+                        assert!(lang_labels.iter().any(|l| l == "日本語"));
+                    } else {
+                        assert_eq!(sub.submenu.len(), 3);
+                        for child in &sub.submenu {
+                            if let MenuItem::Standard(cs) = child {
+                                assert!(!cs.icon_data.is_empty());
+                            }
                         }
                     }
                 }
                 _ => {}
             }
         }
+        assert!(saw_language_submenu, "Language submenu must be present");
         assert_eq!(tray.title(), "ThrowBeam");
         assert!(top_labels.iter().any(|l| l == "ThrowBeam · Ready"));
         assert!(top_labels.iter().any(|l| l == "ThrowBeam Controls…"));
@@ -1568,7 +1645,7 @@ mod tests {
     #[test]
     fn test_tray_menu_empty_discovery_states_and_zero_airplay_branding() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mut tray = ThrowBeamTray::new(tx);
+        let mut tray = ThrowBeamTray::new(tx, Locale::En);
 
         let extract_standard = |menu: &[MenuItem<ThrowBeamTray>]| -> Vec<(String, bool)> {
             menu.iter()
@@ -1621,6 +1698,69 @@ mod tests {
             assert!(
                 !label.to_ascii_lowercase().contains("airplay"),
                 "unexpected legacy branding in tray label: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_tray_language_submenu_emits_set_locale_and_localizes_all_locales() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut tray = ThrowBeamTray::new(tx, Locale::En);
+        let menu = tray.menu();
+        let mut lang_sub = menu
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::SubMenu(sub) if sub.label == "Language" => Some(sub),
+                _ => None,
+            })
+            .expect("Language submenu present");
+
+        // Trigger the "Español" item and confirm TrayCommand::SetLocale(Locale::Es) is emitted
+        let es_item = lang_sub
+            .submenu
+            .iter_mut()
+            .find_map(|item| match item {
+                MenuItem::Standard(s) if s.label == "Español" => Some(s),
+                _ => None,
+            })
+            .expect("Español entry present");
+        (es_item.activate)(&mut tray);
+        let cmd = rx.try_recv().expect("SetLocale command sent");
+        assert!(matches!(cmd, TrayCommand::SetLocale(Locale::Es)));
+
+        // Every locale renders a non-empty, AirPlay-free tray menu with its active checkmark
+        for &loc in Locale::all() {
+            tray.locale = loc;
+            tray.status_line = loc.tray_status_ready().to_string();
+            let loc_menu = tray.menu();
+            let active_lang = format!("{}   ✓", loc.native_name());
+            let mut found_active = false;
+            for item in &loc_menu {
+                match item {
+                    MenuItem::Standard(s) => {
+                        assert!(!s.label.trim().is_empty());
+                        assert!(!s.label.to_ascii_lowercase().contains("airplay"));
+                    }
+                    MenuItem::SubMenu(sub) => {
+                        assert!(!sub.label.trim().is_empty());
+                        assert!(!sub.label.to_ascii_lowercase().contains("airplay"));
+                        if sub.label == loc.tray_language() {
+                            for child in &sub.submenu {
+                                if let MenuItem::Standard(cs) = child {
+                                    if cs.label == active_lang {
+                                        found_active = true;
+                                    }
+                                    assert!(!cs.label.to_ascii_lowercase().contains("airplay"));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                found_active,
+                "active locale indicator '{active_lang}' missing for {loc:?}"
             );
         }
     }

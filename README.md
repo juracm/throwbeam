@@ -69,6 +69,7 @@ I built ThrowBeam because I got tired of having to grab my MacBook just to cast 
 - ⚡ **Smooth hardware video:** Uses Intel and AMD graphics hardware (VA-API) for crisp 1080p60 video, with automatic software fallback (OpenH264) when hardware encoding isn't available.
 - 🎚️ **Live mode switching & TV volume:** Switch between mirror, window, and virtual display modes without disconnecting, and adjust TV volume directly from the Control Sheet.
 - 🪶 **Lightweight top-bar tray + CLI:** Sits quietly in your system tray when idle, paired with `throwbeam-cli` for terminal use and automation.
+- 🌍 **8 languages built in:** Automatically matches your system language (English, Español, Français, Deutsch, Português, Italiano, 简体中文, 日本語) with live switching from the tray menu or `--lang`.
 - 🔒 **Open-source Rust & zero telemetry:** Written in Rust under `GPL-3.0-or-later` with zero telemetry, no accounts, and privacy-scrubbed diagnostic reports.
 
 ## 🚀 Install

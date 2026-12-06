@@ -17,6 +17,7 @@ use throwbeam_linux::LinuxCodecBackend;
 
 use crate::dialogs::{view_direct_ip_modal, view_pin_modal};
 use crate::engine::{InspectorSnapshot, SessionPhase};
+use crate::i18n::Locale;
 use crate::inspector::{
     throwbeam_theme, view_inspector, InspectorViewProps, AP_BG_BACKDROP, AP_SHEET_GLASS,
 };
@@ -366,6 +367,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
             "streaming_initial",
             || {
                 view_inspector(InspectorViewProps {
+                    locale: Locale::En,
                     snapshot: &snap_live,
                     tray_available: true,
                     discovered_devices: &devices,
@@ -403,6 +405,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
             "idle_populated",
             || {
                 view_inspector(InspectorViewProps {
+                    locale: Locale::En,
                     snapshot: &snap_idle,
                     tray_available: true,
                     discovered_devices: &devices,
@@ -440,6 +443,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
             "idle_empty",
             || {
                 view_inspector(InspectorViewProps {
+                    locale: Locale::En,
                     snapshot: &snap_idle,
                     tray_available: true,
                     discovered_devices: &[],
@@ -477,6 +481,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
             "error_sheet",
             || {
                 view_inspector(InspectorViewProps {
+                    locale: Locale::En,
                     snapshot: &snap_err,
                     tray_available: true,
                     discovered_devices: &devices,
@@ -533,6 +538,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
             "long_names",
             || {
                 view_inspector(InspectorViewProps {
+                    locale: Locale::En,
                     snapshot: &s_long,
                     tray_available: true,
                     discovered_devices: &long_devs,
@@ -579,6 +585,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
             "diagnostics_expanded",
             || {
                 view_inspector(InspectorViewProps {
+                    locale: Locale::En,
                     snapshot: &snap_live,
                     tray_available: true,
                     discovered_devices: &devices,
@@ -629,7 +636,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
     {
         let mut surf = HeadlessWaylandSurface::new(448, 276, 1.0, AP_BG_BACKDROP);
         surf.step_and_verify_damage(&[], mouse::Cursor::Unavailable, &theme, "pin_modal", || {
-            view_pin_modal("Living Room", "3939", None, |_| (), (), ())
+            view_pin_modal(Locale::En, "Living Room", "3939", None, |_| (), (), ())
         });
         assert!(
             surf.count_primary_blue_rows() >= 28,
@@ -643,7 +650,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
             mouse::Cursor::Unavailable,
             &theme,
             "direct_ip_modal",
-            || view_direct_ip_modal("192.0.2.55", false, None, |_| (), (), ()),
+            || view_direct_ip_modal(Locale::En, "192.0.2.55", false, None, |_| (), (), ()),
         );
         assert!(
             surf_ip.count_primary_blue_rows() >= 28,
@@ -659,6 +666,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
             "pin_modal_error",
             || {
                 view_pin_modal(
+                    Locale::En,
                     "Master Bedroom Lounge 75-Inch 4K Smart TV",
                     "3939",
                     Some("Please enter all 4 digits."),
@@ -682,6 +690,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
             "direct_ip_modal_error",
             || {
                 view_direct_ip_modal(
+                    Locale::En,
                     "192.0.2.62",
                     false,
                     Some(
@@ -711,6 +720,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
             "min_width_408",
             || {
                 view_inspector(InspectorViewProps {
+                    locale: Locale::En,
                     snapshot: &s_min,
                     tray_available: true,
                     discovered_devices: &devices,
@@ -762,6 +772,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
             "init",
             || {
                 view_inspector(InspectorViewProps {
+                    locale: Locale::En,
                     snapshot: &cur_snap,
                     tray_available: true,
                     discovered_devices: &devices,
@@ -814,6 +825,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                 &format!("hover_and_tick_{step}"),
                 || {
                     view_inspector(InspectorViewProps {
+                        locale: Locale::En,
                         snapshot: &cur_snap,
                         tray_available: true,
                         discovered_devices: &devices,
@@ -837,5 +849,126 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                 },
             );
         }
+    }
+}
+
+#[test]
+fn test_headless_tiny_skia_all_eight_locales_no_overflow_or_damage_corruption() {
+    let theme = throwbeam_theme();
+    let devices = vec![
+        make_dev("AA:11", "Living Room", "AppleTV14,1", 55, false),
+        make_dev("DD:44", "Office 4K TV", "SmartTV1,1", 58, true),
+    ];
+
+    let mut snap_live = InspectorSnapshot {
+        meta_generation: 1,
+        phase: SessionPhase::Streaming,
+        active_device_id: Some("AA:11".to_string()),
+        target_name: "Living Room".to_string(),
+        active_mode: CaptureModeChoice::SingleWindow,
+        backend: Some(LinuxCodecBackend::VaApiHardware),
+        encoder_label: "Intel iHD VA-API".to_string(),
+        video_cipher: Some(MirrorCipherMode::HapDataStreamChaCha),
+        timing_mode: Some(TimingMode::PtpConfirmed),
+        clock_id: 0x0011_22FF_FE33_4455,
+        fps: 60,
+        audio_format: Some(RealtimeAudioFormat::Alac48kHz16BitStereo),
+        audio_gain_boost: false,
+        audio_label: "ThrowBeam (Living Room)".to_string(),
+        ..Default::default()
+    };
+    snap_live.telemetry.capture_is_dmabuf = true;
+    snap_live.telemetry.canvas_width = 1920;
+    snap_live.telemetry.canvas_height = 1080;
+    snap_live.telemetry.avg_encode_latency_us = 4210;
+    snap_live.telemetry.video_frames_sent = 3600;
+    snap_live.telemetry.video_bytes_sent = 28_500_000;
+    snap_live.telemetry.audio_packets_sent = 7500;
+    snap_live.telemetry.audio_active_links = 2;
+    snap_live.telemetry.audio_peak_level_permille = 680;
+
+    for &loc in Locale::all() {
+        let mut surf = HeadlessWaylandSurface::new(408, 860, 1.0, AP_BG_BACKDROP);
+        surf.step_and_verify_damage(
+            &[],
+            mouse::Cursor::Unavailable,
+            &theme,
+            &format!("locale_sheet_{}", loc.code()),
+            || {
+                view_inspector(InspectorViewProps {
+                    locale: loc,
+                    snapshot: &snap_live,
+                    tray_available: true,
+                    discovered_devices: &devices,
+                    preferred_mode: CaptureModeChoice::SingleWindow,
+                    volume_level: 0.60,
+                    volume_muted: false,
+                    diagnostics_expanded: true,
+                    doctor_copy_status: Some(loc.doctor_copy_copied()),
+                    on_select_mode: |_| (),
+                    on_cast_mode: |_, _| (),
+                    on_volume_changed: |_| (),
+                    on_toggle_mute: (),
+                    on_max_volume: (),
+                    on_toggle_diagnostics: (),
+                    on_stop: (),
+                    on_refresh_discovery: (),
+                    on_open_direct_ip: (),
+                    on_copy_doctor: (),
+                    on_quit: (),
+                })
+            },
+        );
+        // Right outer backdrop margin (x = 398..408) must stay free of text overflow
+        for y in 20..820usize {
+            for x in 398..408usize {
+                let px = surf.buffer[y * 408 + x];
+                let r = ((px >> 16) & 0xFF) as u8;
+                assert!(
+                    r < 42,
+                    "locale {} overflowed right margin at ({x}, {y}): pixel=0x{px:08X} (r={r})",
+                    loc.code()
+                );
+            }
+        }
+
+        let mut surf_pin = HeadlessWaylandSurface::new(448, 276, 1.0, AP_BG_BACKDROP);
+        surf_pin.step_and_verify_damage(
+            &[],
+            mouse::Cursor::Unavailable,
+            &theme,
+            &format!("locale_pin_{}", loc.code()),
+            || {
+                view_pin_modal(
+                    loc,
+                    "Living Room",
+                    "3939",
+                    Some(loc.pin_error_four_digits()),
+                    |_| (),
+                    (),
+                    (),
+                )
+            },
+        );
+        assert!(
+            surf_pin.count_primary_blue_rows() >= 28,
+            "locale {} PIN modal OK button crushed",
+            loc.code()
+        );
+
+        let mut surf_ip = HeadlessWaylandSurface::new(468, 284, 1.0, AP_BG_BACKDROP);
+        let macos_err = loc.direct_ip_error_macos("Studio-Laptop");
+        surf_ip.step_and_verify_damage(
+            &[],
+            mouse::Cursor::Unavailable,
+            &theme,
+            &format!("locale_ip_{}", loc.code()),
+            || view_direct_ip_modal(loc, "192.0.2.55", false, Some(&macos_err), |_| (), (), ()),
+        );
+        assert!(
+            surf_ip.count_primary_blue_rows() >= 28,
+            "locale {} Direct-IP modal Connect button crushed",
+            loc.code()
+        );
     }
 }

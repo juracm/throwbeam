@@ -1,6 +1,7 @@
 use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
 use iced::{Alignment, Background, Border, Element, Length, Shadow, Theme};
 
+use crate::i18n::Locale;
 use crate::inspector::{
     ellipsize_chars, pill_button_primary, pill_button_secondary, studio_root_style,
     studio_scrollable_style, throwbeam_input_style, AP_RED, AP_SHEET_BORDER, AP_SHEET_GLASS,
@@ -28,6 +29,7 @@ fn is_valid_four_digit_pin(pin: &str) -> bool {
 
 /// View rendered for interactive 4-digit `SessionEvent::PinRequired` ThrowBeam pairing.
 pub fn view_pin_modal<'a, Message: Clone + 'a>(
+    locale: Locale,
     device_name: &'a str,
     pin_value: &'a str,
     error_text: Option<&'a str>,
@@ -36,9 +38,9 @@ pub fn view_pin_modal<'a, Message: Clone + 'a>(
     on_cancel: Message,
 ) -> Element<'a, Message> {
     let safe_device = ellipsize_chars(device_name, 52);
-    let subtitle = format!("Enter the 4-digit code shown on “{safe_device}”.");
+    let subtitle = locale.pin_modal_subtitle(&safe_device);
     let mut col = column![
-        text("ThrowBeam Code")
+        text(locale.pin_modal_title())
             .size(18)
             .color(AP_TEXT_PRIMARY)
             .wrapping(text::Wrapping::None),
@@ -65,7 +67,9 @@ pub fn view_pin_modal<'a, Message: Clone + 'a>(
         );
     }
 
-    let submit_label = text("OK").size(13).wrapping(text::Wrapping::None);
+    let submit_label = text(locale.btn_ok())
+        .size(13)
+        .wrapping(text::Wrapping::None);
     let submit_btn = if is_valid_four_digit_pin(pin_value) {
         button(submit_label)
             .style(pill_button_primary)
@@ -80,10 +84,14 @@ pub fn view_pin_modal<'a, Message: Clone + 'a>(
     col = col.push(
         row![
             Space::new().width(Length::Fill),
-            button(text("Cancel").size(13).wrapping(text::Wrapping::None))
-                .style(pill_button_secondary)
-                .padding([8, 18])
-                .on_press(on_cancel),
+            button(
+                text(locale.btn_cancel())
+                    .size(13)
+                    .wrapping(text::Wrapping::None)
+            )
+            .style(pill_button_secondary)
+            .padding([8, 18])
+            .on_press(on_cancel),
             submit_btn,
         ]
         .spacing(8)
@@ -120,6 +128,7 @@ pub fn view_pin_modal<'a, Message: Clone + 'a>(
 
 /// View rendered for Direct-IP connection (`IP[:PORT]` unicast `GET /info` probe).
 pub fn view_direct_ip_modal<'a, Message: Clone + 'a>(
+    locale: Locale,
     ip_value: &'a str,
     busy: bool,
     error_text: Option<&'a str>,
@@ -128,11 +137,11 @@ pub fn view_direct_ip_modal<'a, Message: Clone + 'a>(
     on_cancel: Message,
 ) -> Element<'a, Message> {
     let mut col = column![
-        text("Connect to Display")
+        text(locale.direct_ip_modal_title())
             .size(18)
             .color(AP_TEXT_PRIMARY)
             .wrapping(text::Wrapping::None),
-        text("Enter the IP address of a wireless display or receiver (default port 7000).")
+        text(locale.direct_ip_modal_subtitle())
             .size(13)
             .color(AP_TEXT_SECONDARY)
             .wrapping(text::Wrapping::WordOrGlyph),
@@ -156,27 +165,43 @@ pub fn view_direct_ip_modal<'a, Message: Clone + 'a>(
     }
 
     let submit_btn = if !busy && !ip_value.trim().is_empty() {
-        button(text("Connect").size(13).wrapping(text::Wrapping::None))
-            .style(pill_button_primary)
-            .padding([8, 20])
-            .on_press(on_submit)
+        button(
+            text(locale.btn_connect())
+                .size(13)
+                .wrapping(text::Wrapping::None),
+        )
+        .style(pill_button_primary)
+        .padding([8, 20])
+        .on_press(on_submit)
     } else if busy {
-        button(text("Connecting…").size(13).wrapping(text::Wrapping::None))
-            .style(pill_button_primary)
-            .padding([8, 20])
+        button(
+            text(locale.status_connecting())
+                .size(13)
+                .wrapping(text::Wrapping::None),
+        )
+        .style(pill_button_primary)
+        .padding([8, 20])
     } else {
-        button(text("Connect").size(13).wrapping(text::Wrapping::None))
-            .style(pill_button_primary)
-            .padding([8, 20])
+        button(
+            text(locale.btn_connect())
+                .size(13)
+                .wrapping(text::Wrapping::None),
+        )
+        .style(pill_button_primary)
+        .padding([8, 20])
     };
 
     col = col.push(
         row![
             Space::new().width(Length::Fill),
-            button(text("Cancel").size(13).wrapping(text::Wrapping::None))
-                .style(pill_button_secondary)
-                .padding([8, 18])
-                .on_press(on_cancel),
+            button(
+                text(locale.btn_cancel())
+                    .size(13)
+                    .wrapping(text::Wrapping::None)
+            )
+            .style(pill_button_secondary)
+            .padding([8, 18])
+            .on_press(on_cancel),
             submit_btn,
         ]
         .spacing(8)

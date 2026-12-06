@@ -11,6 +11,7 @@
 
 mod dialogs;
 mod engine;
+mod i18n;
 mod inspector;
 #[cfg(test)]
 mod render_audit;
@@ -43,6 +44,7 @@ use crate::dialogs::{view_direct_ip_modal, view_pin_modal};
 use crate::engine::{
     CastEngineController, EngineEvent, InspectorSnapshot, SessionPhase, StartCastRequest,
 };
+use crate::i18n::Locale;
 use crate::inspector::{throwbeam_theme, view_inspector_with_discovery, InspectorViewProps};
 use crate::tray::{
     friendly_device_name, render_throwbeam_window_icon_rgba, spawn_tray_service, CaptureModeChoice,
@@ -93,15 +95,20 @@ fn single_instance_socket_path() -> Option<PathBuf> {
     )
 }
 
-fn send_single_instance_command(mut stream: UnixStream, open_inspector: bool) -> io::Result<bool> {
+fn send_single_instance_command(
+    mut stream: UnixStream,
+    open_inspector: bool,
+    locale_override: Option<Locale>,
+) -> io::Result<bool> {
     stream.set_read_timeout(Some(SINGLE_INSTANCE_IPC_TIMEOUT))?;
     stream.set_write_timeout(Some(SINGLE_INSTANCE_IPC_TIMEOUT))?;
-    let payload: &[u8] = if open_inspector {
-        b"SHOW_CONTROLS\n"
-    } else {
-        b"PING\n"
+    let payload: String = match (open_inspector, locale_override) {
+        (true, Some(loc)) => format!("SHOW_CONTROLS {}\n", loc.code()),
+        (true, None) => "SHOW_CONTROLS\n".to_string(),
+        (false, Some(loc)) => format!("PING {}\n", loc.code()),
+        (false, None) => "PING\n".to_string(),
     };
-    stream.write_all(payload)?;
+    stream.write_all(payload.as_bytes())?;
     stream.flush()?;
 
     let mut response = String::new();
@@ -112,13 +119,22 @@ fn send_single_instance_command(mut stream: UnixStream, open_inspector: bool) ->
 
 /// Acquires the single-instance Unix socket at `sock_path` or activates an already-running
 /// ThrowBeam GUI instance listening on it.
+#[cfg(test)]
 fn acquire_single_instance_at(
     sock_path: &Path,
     open_inspector: bool,
 ) -> io::Result<SingleInstanceAcquire> {
+    acquire_single_instance_at_with_locale(sock_path, open_inspector, None)
+}
+
+fn acquire_single_instance_at_with_locale(
+    sock_path: &Path,
+    open_inspector: bool,
+    locale_override: Option<Locale>,
+) -> io::Result<SingleInstanceAcquire> {
     match UnixStream::connect(sock_path) {
         Ok(stream) => {
-            if send_single_instance_command(stream, open_inspector)? {
+            if send_single_instance_command(stream, open_inspector, locale_override)? {
                 return Ok(SingleInstanceAcquire::ActivatedExisting);
             }
             return Err(io::Error::new(
@@ -150,7 +166,7 @@ fn acquire_single_instance_at(
         Ok(listener) => listener,
         Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
             let stream = UnixStream::connect(sock_path)?;
-            if send_single_instance_command(stream, open_inspector)? {
+            if send_single_instance_command(stream, open_inspector, locale_override)? {
                 return Ok(SingleInstanceAcquire::ActivatedExisting);
             }
             return Err(err);
@@ -167,11 +183,14 @@ fn acquire_single_instance_at(
     }))
 }
 
-fn acquire_single_instance(open_inspector: bool) -> SingleInstanceOutcome {
+fn acquire_single_instance(
+    open_inspector: bool,
+    locale_override: Option<Locale>,
+) -> SingleInstanceOutcome {
     let Some(sock_path) = single_instance_socket_path() else {
         return SingleInstanceOutcome::Disabled;
     };
-    match acquire_single_instance_at(&sock_path, open_inspector) {
+    match acquire_single_instance_at_with_locale(&sock_path, open_inspector, locale_override) {
         Ok(SingleInstanceAcquire::Primary(primary)) => SingleInstanceOutcome::Primary(primary),
         Ok(SingleInstanceAcquire::ActivatedExisting) => SingleInstanceOutcome::ActivatedExisting,
         Err(err) => {
@@ -199,8 +218,16 @@ fn handle_single_instance_client(
         }
     }
 
-    let trimmed = line.trim();
-    if trimmed.starts_with("SHOW_CONTROLS") {
+    let mut tokens = line.split_whitespace();
+    let command = tokens.next().unwrap_or("");
+    if let Some(locale_tok) = tokens.next() {
+        if let Some(loc) = Locale::from_tag(locale_tok) {
+            if tray_tx.send(TrayCommand::SetLocale(loc)).is_err() {
+                return false;
+            }
+        }
+    }
+    if command == "SHOW_CONTROLS" {
         if tray_tx
             .send(TrayCommand::OpenInspector { xdg_token: None })
             .is_err()
@@ -844,7 +871,14 @@ fn upsert_device(devices: &mut Vec<DiscoveredDevice>, mut dev: DiscoveredDevice)
 /// `wpctl get-volume` syncs while the ThrowBeam sheet window is open.
 const VOLUME_POLL_EVERY_TICKS: u8 = 8;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DoctorCopyState {
+    Collecting,
+    Copied,
+}
+
 struct ThrowBeamApp {
+    locale: Locale,
     windows: BTreeMap<window::Id, WindowKind>,
     tray_available: bool,
     tray_handle: Option<TrayHandle>,
@@ -870,11 +904,11 @@ struct ThrowBeamApp {
     pending_volume_action: Option<(VolumeTarget, PendingVolumeAction)>,
     volume_user_hold: Option<(VolumeTarget, Instant)>,
     pin_input: String,
-    pin_error: Option<String>,
+    pin_error_missing_digits: bool,
     direct_ip_input: String,
     direct_ip_busy: bool,
     direct_ip_error: Option<String>,
-    doctor_copy_status: Option<String>,
+    doctor_copy_status: Option<DoctorCopyState>,
     quitting: bool,
     tray_rx_slot: Arc<Mutex<Option<mpsc::UnboundedReceiver<TrayCommand>>>>,
     engine_rx_slot: Arc<Mutex<Option<mpsc::UnboundedReceiver<EngineEvent>>>>,
@@ -884,6 +918,7 @@ struct ThrowBeamApp {
 impl ThrowBeamApp {
     fn boot_with_flags(
         open_inspector_on_boot: bool,
+        locale: Locale,
         ipc_listener: Option<UnixListener>,
     ) -> (Self, Task<Message>) {
         let (tray_cmd_tx, tray_cmd_rx) = mpsc::unbounded_channel();
@@ -894,6 +929,7 @@ impl ThrowBeamApp {
         let engine = Arc::new(CastEngineController::new(engine_ev_tx));
 
         let mut app = Self {
+            locale,
             windows: BTreeMap::new(),
             tray_available: false,
             tray_handle: None,
@@ -919,7 +955,7 @@ impl ThrowBeamApp {
             pending_volume_action: None,
             volume_user_hold: None,
             pin_input: String::new(),
-            pin_error: None,
+            pin_error_missing_digits: false,
             direct_ip_input: String::new(),
             direct_ip_busy: false,
             direct_ip_error: None,
@@ -934,7 +970,7 @@ impl ThrowBeamApp {
             async move {
                 let sni_present = is_status_notifier_watcher_available().await;
                 let handle = if sni_present {
-                    spawn_tray_service(tray_cmd_tx)
+                    spawn_tray_service(tray_cmd_tx, locale)
                         .await
                         .ok()
                         .map(|h| TrayHandle(Arc::new(h)))
@@ -1098,6 +1134,7 @@ impl ThrowBeamApp {
         let applied_seq = Arc::clone(&self.tray_applied_seq);
         let update_lock = Arc::clone(&self.tray_update_lock);
 
+        let locale = self.locale;
         let devices = self.discovered_devices.clone();
         let discovery_state = self.discovery_state.clone();
         let is_casting = self.is_casting_active();
@@ -1109,17 +1146,19 @@ impl ThrowBeamApp {
             None
         };
         let status_line = match &self.snapshot.phase {
-            SessionPhase::Idle => "ThrowBeam · Ready".to_string(),
-            SessionPhase::WaitingPortal => "Choose Display or Window…".to_string(),
-            SessionPhase::Connecting => format!("Connecting to {}…", self.snapshot.target_name),
-            SessionPhase::WaitingPin { device_name } => format!("Code Required — {device_name}"),
+            SessionPhase::Idle => locale.tray_status_ready().to_string(),
+            SessionPhase::WaitingPortal => locale.tray_status_choose_display().to_string(),
+            SessionPhase::Connecting => locale.tray_status_connecting(&self.snapshot.target_name),
+            SessionPhase::WaitingPin { device_name } => {
+                locale.tray_status_code_required(device_name)
+            }
             SessionPhase::Streaming => format!(
                 "ThrowBeam · {} ({})",
                 self.snapshot.target_name,
-                active_mode.active_badge()
+                active_mode.active_badge_for(locale)
             ),
-            SessionPhase::Stopping => "Disconnecting…".to_string(),
-            SessionPhase::Error(e) => format!("Error: {e}"),
+            SessionPhase::Stopping => locale.status_disconnecting().to_string(),
+            SessionPhase::Error(e) => locale.tray_status_error(e),
         };
 
         Task::perform(
@@ -1131,6 +1170,7 @@ impl ThrowBeamApp {
                 applied_seq.store(seq, Ordering::Release);
                 let _ = handle
                     .update(move |tray| {
+                        tray.locale = locale;
                         tray.discovered_devices = devices;
                         tray.discovery_state = discovery_state;
                         tray.active_device_id = active_device_id;
@@ -1306,6 +1346,13 @@ impl ThrowBeamApp {
                     Task::batch([open_task.map(|_| Message::NoOp), attention])
                 }
                 TrayCommand::OpenInspector { xdg_token } => self.open_inspector_window(xdg_token),
+                TrayCommand::SetLocale(locale) => {
+                    if self.locale != locale {
+                        self.locale = locale;
+                        return self.sync_tray_task();
+                    }
+                    Task::none()
+                }
                 TrayCommand::Quit => self.begin_graceful_quit(),
             },
             Message::SelectCaptureMode(mode) => {
@@ -1435,7 +1482,7 @@ impl ThrowBeamApp {
                 EngineEvent::PinRequired { device_name } => {
                     self.engine.refresh_snapshot(&mut self.snapshot);
                     self.pin_input.clear();
-                    self.pin_error = None;
+                    self.pin_error_missing_digits = false;
                     if let Some(existing) =
                         self.find_window(|k| matches!(k, WindowKind::PinModal { .. }))
                     {
@@ -1512,13 +1559,13 @@ impl ThrowBeamApp {
             }
             Message::PinInputChanged(val) => {
                 self.pin_input = val.chars().filter(char::is_ascii_digit).take(4).collect();
-                self.pin_error = None;
+                self.pin_error_missing_digits = false;
                 Task::none()
             }
             Message::PinSubmitted => {
                 let pin = self.pin_input.trim().to_string();
                 if pin.len() != 4 {
-                    self.pin_error = Some("Please enter all 4 digits.".to_string());
+                    self.pin_error_missing_digits = true;
                     return Task::none();
                 }
                 self.engine.submit_pin(pin);
@@ -1540,11 +1587,12 @@ impl ThrowBeamApp {
                 }
                 self.direct_ip_busy = true;
                 self.direct_ip_error = None;
+                let locale = self.locale;
                 Task::perform(
                     async move {
                         probe_direct_ip_async(&addr, Duration::from_secs(3))
                             .await
-                            .map_err(|e| format!("Probe failed: {e}"))
+                            .map_err(|e| locale.direct_ip_probe_failed(&e.to_string()))
                     },
                     Message::DirectIpProbeResult,
                 )
@@ -1554,17 +1602,17 @@ impl ThrowBeamApp {
                 match res {
                     Ok(dev) => {
                         if dev.is_macos_receiver() {
-                            self.direct_ip_error = Some(format!(
-                                "{} is a macOS computer (unsupported as a ThrowBeam display target).",
-                                friendly_device_name(&dev)
-                            ));
+                            self.direct_ip_error = Some(
+                                self.locale
+                                    .direct_ip_error_macos(&friendly_device_name(&dev)),
+                            );
                             return Task::none();
                         }
                         if !dev.can_screen_mirror() {
-                            self.direct_ip_error = Some(format!(
-                                "{} does not advertise screen mirroring.",
-                                friendly_device_name(&dev)
-                            ));
+                            self.direct_ip_error = Some(
+                                self.locale
+                                    .direct_ip_error_no_mirror(&friendly_device_name(&dev)),
+                            );
                             return Task::none();
                         }
                         self.missed_discovery_sweeps
@@ -1590,7 +1638,7 @@ impl ThrowBeamApp {
                 self.close_windows_matching(|k| matches!(k, WindowKind::DirectIpModal))
             }
             Message::CopyDoctorBundleRequested => {
-                self.doctor_copy_status = Some("Collecting privacy-redacted report…".to_string());
+                self.doctor_copy_status = Some(DoctorCopyState::Collecting);
                 Task::perform(
                     async move {
                         let report = collect_doctor_report().await;
@@ -1600,8 +1648,7 @@ impl ThrowBeamApp {
                 )
             }
             Message::DoctorBundleReady(bundle) => {
-                self.doctor_copy_status =
-                    Some("Copied diagnostic report to clipboard.".to_string());
+                self.doctor_copy_status = Some(DoctorCopyState::Copied);
                 iced::clipboard::write(bundle)
             }
             Message::QuitFinished => iced::exit(),
@@ -1612,8 +1659,8 @@ impl ThrowBeamApp {
     fn title(&self, id: window::Id) -> String {
         match self.windows.get(&id) {
             Some(WindowKind::Inspector) => "ThrowBeam".to_string(),
-            Some(WindowKind::PinModal { device_name }) => format!("ThrowBeam — Pair {device_name}"),
-            Some(WindowKind::DirectIpModal) => "ThrowBeam — Connect to Display".to_string(),
+            Some(WindowKind::PinModal { device_name }) => self.locale.window_title_pin(device_name),
+            Some(WindowKind::DirectIpModal) => self.locale.window_title_direct_ip().to_string(),
             None => "ThrowBeam".to_string(),
         }
     }
@@ -1646,45 +1693,58 @@ impl ThrowBeamApp {
     }
 
     fn view(&self, id: window::Id) -> Element<'_, Message> {
+        let locale = self.locale;
         match self.windows.get(&id) {
-            Some(WindowKind::Inspector) => view_inspector_with_discovery(
-                InspectorViewProps {
-                    snapshot: &self.snapshot,
-                    tray_available: self.tray_available,
-                    discovered_devices: &self.discovered_devices,
-                    preferred_mode: self.preferred_mode,
-                    volume_level: self.volume_level,
-                    volume_muted: self.volume_muted,
-                    diagnostics_expanded: self.diagnostics_expanded,
-                    doctor_copy_status: self.doctor_copy_status.as_deref(),
-                    on_select_mode: Message::SelectCaptureMode,
-                    on_cast_mode: |device, mode| {
-                        Message::Tray(TrayCommand::CastWithMode {
-                            device: Box::new(device),
-                            mode,
-                        })
+            Some(WindowKind::Inspector) => {
+                let doctor_copy_status = self.doctor_copy_status.map(|state| match state {
+                    DoctorCopyState::Collecting => locale.doctor_copy_collecting(),
+                    DoctorCopyState::Copied => locale.doctor_copy_copied(),
+                });
+                view_inspector_with_discovery(
+                    InspectorViewProps {
+                        locale,
+                        snapshot: &self.snapshot,
+                        tray_available: self.tray_available,
+                        discovered_devices: &self.discovered_devices,
+                        preferred_mode: self.preferred_mode,
+                        volume_level: self.volume_level,
+                        volume_muted: self.volume_muted,
+                        diagnostics_expanded: self.diagnostics_expanded,
+                        doctor_copy_status,
+                        on_select_mode: Message::SelectCaptureMode,
+                        on_cast_mode: |device, mode| {
+                            Message::Tray(TrayCommand::CastWithMode {
+                                device: Box::new(device),
+                                mode,
+                            })
+                        },
+                        on_volume_changed: Message::VolumeChanged,
+                        on_toggle_mute: Message::ToggleVolumeMute,
+                        on_max_volume: Message::MaxVolumeRequested,
+                        on_toggle_diagnostics: Message::ToggleDiagnostics,
+                        on_stop: Message::Tray(TrayCommand::StopCasting),
+                        on_refresh_discovery: Message::Tray(TrayCommand::RefreshDiscovery),
+                        on_open_direct_ip: Message::Tray(TrayCommand::OpenDirectIp {
+                            xdg_token: None,
+                        }),
+                        on_copy_doctor: Message::CopyDoctorBundleRequested,
+                        on_quit: Message::Tray(TrayCommand::Quit),
                     },
-                    on_volume_changed: Message::VolumeChanged,
-                    on_toggle_mute: Message::ToggleVolumeMute,
-                    on_max_volume: Message::MaxVolumeRequested,
-                    on_toggle_diagnostics: Message::ToggleDiagnostics,
-                    on_stop: Message::Tray(TrayCommand::StopCasting),
-                    on_refresh_discovery: Message::Tray(TrayCommand::RefreshDiscovery),
-                    on_open_direct_ip: Message::Tray(TrayCommand::OpenDirectIp { xdg_token: None }),
-                    on_copy_doctor: Message::CopyDoctorBundleRequested,
-                    on_quit: Message::Tray(TrayCommand::Quit),
-                },
-                &self.discovery_state,
-            ),
+                    &self.discovery_state,
+                )
+            }
             Some(WindowKind::PinModal { device_name }) => view_pin_modal(
+                locale,
                 device_name,
                 &self.pin_input,
-                self.pin_error.as_deref(),
+                self.pin_error_missing_digits
+                    .then(|| locale.pin_error_four_digits()),
                 Message::PinInputChanged,
                 Message::PinSubmitted,
                 Message::PinCancelled,
             ),
             Some(WindowKind::DirectIpModal) => view_direct_ip_modal(
+                locale,
                 &self.direct_ip_input,
                 self.direct_ip_busy,
                 self.direct_ip_error.as_deref(),
@@ -1735,32 +1795,97 @@ fn engine_event_stream(
     .boxed()
 }
 
-fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    Version,
+    Run {
+        open_inspector: bool,
+        locale_override: Option<Locale>,
+    },
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!(
-            "ThrowBeam (v{}) — Native Top-Bar Menu & Desktop Control Sheet\n\n\
-             USAGE:\n    throwbeam-gui [--inspector | --controls]\n\n\
-             OPTIONS:\n    --inspector, --controls    Open the ThrowBeam Control Sheet immediately on launch\n    -h, --help                 Print help information\n    -V, --version              Print version information\n",
-            env!("CARGO_PKG_VERSION")
-        );
-        return Ok(());
+        return Ok(CliAction::Help);
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("ThrowBeam v{}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+        return Ok(CliAction::Version);
     }
 
-    let open_inspector = args.iter().any(|a| a == "--inspector" || a == "--controls");
+    let mut open_inspector = false;
+    let mut locale_override = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--inspector" || arg == "--controls" {
+            open_inspector = true;
+        } else if arg == "--lang" {
+            let Some(raw) = iter.next() else {
+                return Err(
+                    "Missing value for --lang. Supported codes: en, es, fr, de, pt, it, zh, ja"
+                        .to_string(),
+                );
+            };
+            let Some(loc) = Locale::from_tag(raw) else {
+                return Err(format!(
+                    "Unsupported language '{raw}'. Supported codes: en, es, fr, de, pt, it, zh, ja"
+                ));
+            };
+            locale_override = Some(loc);
+        } else if let Some(raw) = arg.strip_prefix("--lang=") {
+            let Some(loc) = Locale::from_tag(raw) else {
+                return Err(format!(
+                    "Unsupported language '{raw}'. Supported codes: en, es, fr, de, pt, it, zh, ja"
+                ));
+            };
+            locale_override = Some(loc);
+        }
+    }
 
-    let (ipc_listener, single_instance_guard) = match acquire_single_instance(open_inspector) {
-        SingleInstanceOutcome::ActivatedExisting => {
-            println!("[ThrowBeam] Activated existing ThrowBeam instance.");
+    Ok(CliAction::Run {
+        open_inspector,
+        locale_override,
+    })
+}
+
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (open_inspector, locale_override) = match parse_cli_args(&args) {
+        Ok(CliAction::Help) => {
+            println!(
+                "ThrowBeam (v{}) — Native Top-Bar Menu & Desktop Control Sheet\n\n\
+                 USAGE:\n    throwbeam-gui [--inspector | --controls] [--lang <CODE>]\n\n\
+                 OPTIONS:\n    --inspector, --controls    Open the ThrowBeam Control Sheet immediately on launch\n    --lang <CODE>              Override UI language (en, es, fr, de, pt, it, zh, ja)\n    -h, --help                 Print help information\n    -V, --version              Print version information\n",
+                env!("CARGO_PKG_VERSION")
+            );
             return Ok(());
         }
-        SingleInstanceOutcome::Primary(primary) => (Some(primary.listener), Some(primary.guard)),
-        SingleInstanceOutcome::Disabled => (None, None),
+        Ok(CliAction::Version) => {
+            println!("ThrowBeam v{}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Ok(CliAction::Run {
+            open_inspector,
+            locale_override,
+        }) => (open_inspector, locale_override),
+        Err(err) => {
+            return Err(anyhow::anyhow!(err));
+        }
     };
+
+    let initial_locale = locale_override.unwrap_or_else(Locale::detect_from_env);
+
+    let (ipc_listener, single_instance_guard) =
+        match acquire_single_instance(open_inspector, locale_override) {
+            SingleInstanceOutcome::ActivatedExisting => {
+                println!("[ThrowBeam] Activated existing ThrowBeam instance.");
+                return Ok(());
+            }
+            SingleInstanceOutcome::Primary(primary) => {
+                (Some(primary.listener), Some(primary.guard))
+            }
+            SingleInstanceOutcome::Disabled => (None, None),
+        };
 
     let ipc_listener_slot = Arc::new(Mutex::new(ipc_listener));
     let boot_listener_slot = Arc::clone(&ipc_listener_slot);
@@ -1771,7 +1896,7 @@ fn main() -> anyhow::Result<()> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
-            ThrowBeamApp::boot_with_flags(open_inspector, listener)
+            ThrowBeamApp::boot_with_flags(open_inspector, initial_locale, listener)
         },
         ThrowBeamApp::update,
         ThrowBeamApp::view,
@@ -1822,6 +1947,7 @@ mod tests {
         let (eng_tx, eng_rx) = mpsc::unbounded_channel();
         drop(tray_tx);
         ThrowBeamApp {
+            locale: Locale::En,
             windows: BTreeMap::new(),
             tray_available: true,
             tray_handle: None,
@@ -1847,7 +1973,7 @@ mod tests {
             pending_volume_action: None,
             volume_user_hold: None,
             pin_input: String::new(),
-            pin_error: None,
+            pin_error_missing_digits: false,
             direct_ip_input: String::new(),
             direct_ip_busy: false,
             direct_ip_error: None,
@@ -2756,6 +2882,19 @@ mod tests {
             TrayCommand::OpenInspector { xdg_token: None }
         ));
 
+        // Secondary with --lang es --controls forwards SetLocale(Es) followed by OpenInspector
+        let lang_res = acquire_single_instance_at_with_locale(&sock_path, true, Some(Locale::Es))
+            .expect("secondary SHOW_CONTROLS with locale should activate existing primary");
+        assert!(matches!(lang_res, SingleInstanceAcquire::ActivatedExisting));
+        assert!(matches!(
+            tray_rx.try_recv().expect("SetLocale forwarded"),
+            TrayCommand::SetLocale(Locale::Es)
+        ));
+        assert!(matches!(
+            tray_rx.try_recv().expect("OpenInspector forwarded"),
+            TrayCommand::OpenInspector { xdg_token: None }
+        ));
+
         // Dropping owning primary guard cleans up the socket file
         drop(primary.guard);
         assert!(
@@ -2802,5 +2941,77 @@ mod tests {
             !sock_path.exists(),
             "SingleInstanceGuard drop must remove recovered socket file"
         );
+    }
+
+    #[test]
+    fn test_cli_args_lang_override_and_validation() {
+        let to_vec =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        assert_eq!(
+            parse_cli_args(&to_vec(&[])),
+            Ok(CliAction::Run {
+                open_inspector: false,
+                locale_override: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&to_vec(&["--lang", "es", "--controls"])),
+            Ok(CliAction::Run {
+                open_inspector: true,
+                locale_override: Some(Locale::Es),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&to_vec(&["--inspector", "--lang=de"])),
+            Ok(CliAction::Run {
+                open_inspector: true,
+                locale_override: Some(Locale::De),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&to_vec(&["--lang=zh_CN.UTF-8"])),
+            Ok(CliAction::Run {
+                open_inspector: false,
+                locale_override: Some(Locale::Zh),
+            })
+        );
+        assert_eq!(parse_cli_args(&to_vec(&["--help"])), Ok(CliAction::Help));
+        assert_eq!(parse_cli_args(&to_vec(&["-V"])), Ok(CliAction::Version));
+
+        // Invalid & missing --lang values surface clean errors
+        assert!(parse_cli_args(&to_vec(&["--lang"])).is_err());
+        assert!(parse_cli_args(&to_vec(&["--lang", "xx"])).is_err());
+        assert!(parse_cli_args(&to_vec(&["--lang=C"])).is_err());
+        assert!(parse_cli_args(&to_vec(&["--lang="])).is_err());
+        assert!(parse_cli_args(&to_vec(&["--lang", "--controls"])).is_err());
+    }
+
+    #[test]
+    fn test_tray_set_locale_updates_app_locale_and_window_titles() {
+        let mut app = sample_test_app();
+        let pin_id = window::Id::unique();
+        let ip_id = window::Id::unique();
+        app.windows.insert(
+            pin_id,
+            WindowKind::PinModal {
+                device_name: "Living Room".to_string(),
+            },
+        );
+        app.windows.insert(ip_id, WindowKind::DirectIpModal);
+
+        assert_eq!(app.locale, Locale::En);
+        assert_eq!(app.title(pin_id), "ThrowBeam — Pair Living Room");
+        assert_eq!(app.title(ip_id), "ThrowBeam — Connect to Display");
+
+        let _ = app.update(Message::Tray(TrayCommand::SetLocale(Locale::Es)));
+        assert_eq!(app.locale, Locale::Es);
+        assert_eq!(app.title(pin_id), "ThrowBeam — Vincular Living Room");
+        assert_eq!(app.title(ip_id), "ThrowBeam — Conectar a pantalla");
+
+        let _ = app.update(Message::Tray(TrayCommand::SetLocale(Locale::Ja)));
+        assert_eq!(app.locale, Locale::Ja);
+        assert_eq!(app.title(pin_id), "ThrowBeam — Living Room とペアリング");
+        assert_eq!(app.title(ip_id), "ThrowBeam — ディスプレイに接続");
     }
 }
