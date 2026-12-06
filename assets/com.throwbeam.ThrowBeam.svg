@@ -1,17 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
   <defs>
-    <clipPath id="tile-clip">
-      <rect x="5" y="5" width="118" height="118" rx="29"/>
-    </clipPath>
+    <linearGradient id="bg" x1="16" y1="8" x2="114" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A2D50"/>
+      <stop offset="100%" stop-color="#0E1A30"/>
+    </linearGradient>
+    <linearGradient id="beam-lower" x1="36" y1="88" x2="92" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0A84FF"/>
+      <stop offset="100%" stop-color="#1E9EFF"/>
+    </linearGradient>
+    <linearGradient id="beam-upper" x1="36" y1="88" x2="92" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2BB5FF"/>
+      <stop offset="100%" stop-color="#5EE2FF"/>
+    </linearGradient>
   </defs>
-  <rect x="4" y="4" width="120" height="120" rx="30" fill="#0A84FF"/>
-  <g clip-path="url(#tile-clip)">
-    <circle cx="34" cy="32" r="40" fill="#2894FF"/>
-    <circle cx="98" cy="98" r="38" fill="#0670E0"/>
-  </g>
-  <rect x="4" y="4" width="120" height="120" rx="30" stroke="#66B2FF" stroke-width="2.5"/>
-  <rect x="26" y="34" width="76" height="60" rx="12" fill="#086DDA" stroke="#FFFFFF" stroke-width="6.5"/>
-  <circle cx="46" cy="77" r="5.5" fill="#FFFFFF"/>
-  <path d="M46 59.5A17.5 17.5 0 0 1 63.5 77" stroke="#E6F3FF" stroke-width="5.8" stroke-linecap="round"/>
-  <path d="M46 46A31 31 0 0 1 77 77" stroke="#B3DAFF" stroke-width="5.8" stroke-linecap="round"/>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)"/>
+  <circle cx="27.91" cy="95.49" r="7.5" fill="#38BDF8"/>
+  <path d="M88.75 42.90L89.14 43.36A5.50 5.50 0 0 1 90.75 47.25V62.00Q90.75 66.00 87.11 67.65L43.73 87.32A4.20 4.20 0 0 1 38.80 86.22L38.41 85.77Z" fill="url(#beam-lower)"/>
+  <path d="M38.80 86.22A4.20 4.20 0 0 1 38.11 81.91L52.99 45.45Q54.50 41.75 58.50 41.75H85.25A5.50 5.50 0 0 1 89.14 43.36L38.80 86.22Z" fill="url(#beam-upper)"/>
+  <path d="M29.5 65.5V41.5A11.5 11.5 0 0 1 41.0 30.0H91.0A11.5 11.5 0 0 1 102.5 41.5V74.0A11.5 11.5 0 0 1 91.0 85.5H76.5" stroke="#FFFFFF" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
