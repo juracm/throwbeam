@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Privacy-safe Linux host diagnostics and deterministic PII/secret scrubbing.
 //!
 //! Collects Wayland/D-Bus session health, PipeWire versions, DRM render nodes, VA-API and

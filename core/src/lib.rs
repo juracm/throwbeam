@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! ThrowBeam pure-Rust `sans-I/O` wireless display protocol engine (`throwbeam_core`).
 //!
 //! This crate implements a deterministic, socketless AirPlay 2 sender stack alongside zero-copy

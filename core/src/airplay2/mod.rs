@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! AirPlay 2 wireless display protocol engine (`sans-I/O` [`AirPlay2Session`] and submodules).
 //!
 //! Organizes HAP pairing/verification ([`srp`], [`verify`], [`tlv8`], [`hap`]), RTSP signaling

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Real-time PipeWire video capture with zero-copy `DMA-BUF` modifier negotiation.
 //!
 //! Connects to a Wayland `ScreenCast` PipeWire node, performs GNOME Mutter two-pod DRM format

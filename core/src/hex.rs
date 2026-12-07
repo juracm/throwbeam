@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Dependency-free hexadecimal encoding and fixed/variable-length decoding utilities.
 
 /// Encodes a byte slice as lowercase hexadecimal.

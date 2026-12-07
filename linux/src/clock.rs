@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Shared Linux `CLOCK_MONOTONIC` nanosecond timebase for PipeWire video, PipeWire audio,
 //! and protocol timing synchronization.
 //!

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 use std::sync::Arc;
 
 use ksni::menu::{Disposition, StandardItem, SubMenu};

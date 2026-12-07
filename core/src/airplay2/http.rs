@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Incremental, allocation-bounded HTTP/1.1 and RTSP/1.0 message decoder.
 
 use std::collections::BTreeMap;

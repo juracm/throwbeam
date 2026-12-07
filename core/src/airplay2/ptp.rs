@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! AirPlay 2 unprivileged NTP (`0xD2`/`0xD3`/`0xD4`) and PTP (`0xD7`) clock synchronization.
 
 use std::collections::{BTreeMap, VecDeque};

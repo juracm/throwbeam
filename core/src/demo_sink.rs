@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! In-process loopback AirPlay 2 receiver (`DemoLoopbackReceiver`) for zero-hardware testing and demos.
 
 use std::collections::BTreeMap;

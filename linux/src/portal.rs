@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Wayland `xdg-desktop-portal` `ScreenCast` session management and restore-token storage.
 //!
 //! Uses `ashpd` to request monitor, single-window, or virtual extended display PipeWire streams

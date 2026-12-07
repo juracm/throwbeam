@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! No-op NVENC H.264 encoder backend stub.
 //!
 //! Preserves the [`super::H264VideoEncoder`] trait boundary for future NVIDIA NVENC support

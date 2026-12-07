@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Asynchronous Tokio socket driver ([`TokioAirPlay2Client`]), async discovery helpers, and WMM QoS tuning.
 
 use std::collections::VecDeque;

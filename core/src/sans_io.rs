@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Pure `sans-I/O` protocol trait ([`SansIoProtocol`]), I/O event enums, and injectable RNG sources.
 
 use crate::airplay2::srp::DeviceCredential;

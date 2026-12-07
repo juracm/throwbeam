@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Platform-agnostic media frame descriptors, capture targets, and sink transport traits.
 
 use serde::{Deserialize, Serialize};

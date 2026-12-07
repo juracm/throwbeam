@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Receiver discovery via RFC 6762 mDNS multicast (`_airplay._tcp` / `_raop._tcp`) and
 //! Direct-IP Travel Mode `GET /info` binary-plist probing.
 

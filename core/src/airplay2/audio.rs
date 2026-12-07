@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! AirPlay 2 realtime audio (`streamType = 96`): ALAC verbatim/LPCM framing, ChaCha20-Poly1305 AEAD,
 //! RFC 2198 RED redundancy, and NACK retransmission ring buffer.
 

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Unified error definitions ([`CoreError`]) for the `throwbeam_core` protocol and transport engine.
 
 use thiserror::Error;

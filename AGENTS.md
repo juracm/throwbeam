@@ -23,15 +23,16 @@ All four workspace crates are licensed under `GPL-3.0-or-later` (`Copyright (c) 
   - Subcommands: `discover`, `pair`, `test-pattern`, `cast` (`AirPlay2Session` + `TokioAirPlay2Client`, including `--demo-sink`), `audio-targets`, and `doctor` (`throwbeam-cli doctor --bundle` / `--json`). Supports `THROWBEAM_TIMING_PROTOCOL` override.
 - **`gui/` (`throwbeam-gui`):**
   - Pure-Rust two-tier Linux desktop UI built on `ksni 0.3.7` (`org.kde.StatusNotifierItem` + `DBusMenu`) and `iced 0.14` (`default-features = false, features = ["tokio", "tiny-skia", "wayland", "svg", "crisp"]` — zero `wgpu`, zero GTK/C bindings), driving `AirPlay2Session` + `TokioAirPlay2Client` exclusively.
-  - **Tier 1 (Tray daemon):** Runs windowless in the system top bar with 0 MB VRAM and 0 idle ticks/sec.
+  - **Tier 1 (Tray daemon & single-instance activation):** Runs windowless in the system top bar with 0 MB VRAM and 0 idle ticks/sec, using single-instance Unix-socket activation (`$XDG_RUNTIME_DIR/throwbeam/gui.sock`) so re-launching raises the existing Control Sheet instead of spawning a duplicate tray daemon.
   - **Tier 2 (ThrowBeam Control Sheet & Modals):** On-demand `iced` windows for the Control Sheet (`--inspector` / `--controls`: live receiver list, live capture-mode hot-swap, single-window close auto-fallback to Mirror Display, PipeWire volume slider via `wpctl`/`pactl`, expandable 4 Hz Stream Diagnostics drawer, Copy Doctor Bundle), Direct-IP Connect modal, 4-digit PIN entry modal, and automatic launch fallback when `org.kde.StatusNotifierWatcher` is absent.
+  - **Localization (`gui/src/i18n.rs`):** Compile-time exhaustive 8-language desktop UI localization (`en`, `es`, `fr`, `de`, `pt`, `it`, `zh`, `ja`) with automatic POSIX/XDG locale detection, live tray switcher, and `--lang` override.
 
 ---
 
 ## 2. Explicit Scope Boundaries & Non-Goals
 
 - **No license-key gating or DRM:** No license keys, hardware fingerprinting, trial timers, or DRM circumvention in the open-source codebase.
-- **No GTK/C GUI toolkits, `.rpm`, or Flatpak packaging:** Pure-Rust `ksni` + `iced` (`tiny-skia`) is the sole GUI stack. Ubuntu `.deb` packaging (`scripts/build-deb.sh` and `.github/workflows/release.yml`) is in scope for `v0.1.0`; `.rpm` and Flatpak packaging remain out of scope for `v0.1.0`.
+- **No GTK/C GUI toolkits or `.rpm` packaging:** Pure-Rust `ksni` + `iced` (`tiny-skia`) is the sole GUI stack. Ubuntu `.deb` packaging (`amd64` + `arm64`, `scripts/build-deb.sh` + `.github/workflows/release.yml`) and Flathub-ready Flatpak packaging (`x86_64` + `aarch64`, `packaging/flatpak/` + `.github/workflows/flatpak.yml`) are in scope for `v0.1.0`; `.rpm` packaging remains out of scope.
 - **Linux Wayland/PipeWire only:** No Windows, macOS, Android, or iOS capture backends.
 
 ---

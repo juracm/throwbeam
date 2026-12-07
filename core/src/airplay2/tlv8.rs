@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! HomeKit Accessory Protocol (HAP) TLV8 encoder/decoder and OPACK `ScreenCapture` ACL token.
 
 use std::collections::BTreeMap;

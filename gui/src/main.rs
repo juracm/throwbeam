@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Pure-Rust two-tier Linux desktop tray and Control Sheet (`throwbeam-gui`).
 //!
 //! Pairs a windowless `ksni` top-bar StatusNotifierItem tray daemon with an on-demand

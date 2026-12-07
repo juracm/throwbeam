@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! End-to-end Linux screen-mirroring capture, encoding, and AirPlay 2 streaming pipeline.
 //!
 //! [`LinuxCastPipeline`] coordinates Wayland `ScreenCast` portals, PipeWire video/audio capture,

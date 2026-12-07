@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Runtime-loaded Cisco BSD-licensed `libopenh264` software H.264 encoder fallback.
 //!
 //! Dynamically opens `libopenh264.so.8` (`OpenH264 >= 2.6`, or unversioned `libopenh264.so`

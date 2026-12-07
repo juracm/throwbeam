@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! RFC 5054 3072-bit SRP-6a HomeKit HAP `Pair-Setup` (`M1`–`M6` persistent and `3939` transient)
 //! state machine and JSON credential vault persistence.
 

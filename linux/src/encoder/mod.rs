@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Patent-clean Linux H.264 video encoder abstraction, letterboxing, and AVCC normalization.
 //!
 //! Defines the [`H264VideoEncoder`] trait and factory ([`create_h264_encoder`]) selecting

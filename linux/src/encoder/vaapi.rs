@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Runtime-loaded `libva` / `libva-drm` hardware H.264 encoder and GPU VPP letterboxer.
 //!
 //! Dynamically loads `libva.so.2` and `libva-drm.so.2` via `dlopen`, opens a DRM render node

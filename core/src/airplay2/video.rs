@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! AirPlay 2 screen mirroring (`streamType = 110`): Annex-B to AVCC conversion, 128-byte packet
 //! headers, HAP/AES-CTR cipher probing, and synthetic H.264 test-pattern generation.
 

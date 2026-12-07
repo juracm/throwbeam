@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! HomeKit Accessory Protocol (HAP) ChaCha20-Poly1305 framing and HKDF-SHA512 key derivation.
 
 use std::io::{self, Read, Write};

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Lock-free, cache-line-padded SPSC ring buffers and pre-allocated zero-allocation frame pools.
 
 use std::cell::UnsafeCell;

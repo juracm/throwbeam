@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! ThrowBeam Linux platform layer: Wayland `xdg-desktop-portal` ScreenCast capture, PipeWire
 //! zero-copy `DMA-BUF` video and per-application audio isolation, patent-clean H.264 encoding,
 //! Avahi D-Bus discovery, and privacy-redacted host diagnostics.

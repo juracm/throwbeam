@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 juracm
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Build a unified Debian/Ubuntu .deb package for ThrowBeam (throwbeam-gui + throwbeam-cli).
 # Output: target/debian/throwbeam_<version>_<arch>.deb and target/debian/SHA256SUMS.txt
 

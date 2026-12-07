@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! PipeWire per-application audio isolation and virtual output sink capture.
 //!
 //! Discovers active `Stream/Output/Audio` playback nodes, matches target applications by name,

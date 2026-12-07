@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Compile-time exhaustive localization for `throwbeam-gui`.
 //!
 //! Supports the 8 most common desktop languages (`English`, `Español`, `Français`, `Deutsch`,

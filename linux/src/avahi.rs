@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Linux `avahi-daemon` D-Bus fast-path wireless display discovery.
 //!
 //! Queries the system `org.freedesktop.Avahi` daemon over D-Bus (reusing `ashpd::zbus`)

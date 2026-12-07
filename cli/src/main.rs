@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! ThrowBeam CLI (`throwbeam-cli`): unified async wireless display discovery, HomeKit HAP
 //! pairing, synthetic H.264/ALAC test-pattern diagnostics, and zero-copy Wayland/PipeWire
 //! screen & per-application audio casting.

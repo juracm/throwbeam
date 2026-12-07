@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 juracm
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # ThrowBeam developer environment helper.
 # Source this file in your shell:  source scripts/dev-env.sh
 # Or execute a command through it: ./scripts/dev-env.sh cargo test --workspace --all-features

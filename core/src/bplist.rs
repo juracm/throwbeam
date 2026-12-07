@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Clean-room Apple Binary Property List (`bplist00`) encoder and hardened decoder.
 
 use std::collections::BTreeMap;

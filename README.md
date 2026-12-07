@@ -149,4 +149,4 @@ ThrowBeam is licensed under the **GNU General Public License v3.0 or later (`GPL
 
 **Commercial Licensing:** Commercial licensing options are available for embedding ThrowBeam in proprietary or non-GPL products — please inquire via [GitHub](https://github.com/juracm/throwbeam).
 
-*ThrowBeam is an independent project and is not affiliated with, endorsed by, or sponsored by Apple Inc. AirPlay and Apple TV are trademarks of Apple Inc.*
+*ThrowBeam is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Apple Inc. AirPlay, Apple TV, and MacBook are trademarks of Apple Inc., registered in the U.S. and other countries. All other trademarks are the property of their respective owners.*

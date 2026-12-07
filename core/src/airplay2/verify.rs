@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! HomeKit Accessory Protocol (HAP) X25519 + Ed25519 `Pair-Verify` (`V1`–`V4`) state machine.
 
 use std::collections::VecDeque;

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 /* ThrowBeam — throwbeam.com
  * Zero external dependencies · zero cookies · zero tracking
  */

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 juracm
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! AirPlay 2 multi-phase RTSP/1.0 signaling state machine (`OPTIONS`, `SETUP`, `RECORD`, `feedback`,
 //! `EventTcp` plist notifications, and dual `TEARDOWN`).
 
