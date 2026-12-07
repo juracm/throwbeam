@@ -36,7 +36,6 @@ Build the OSTree repository and standalone `.flatpak` bundle completely offline 
 ```bash
 flatpak-builder \
   --force-clean \
-  --sandbox \
   --repo=repo \
   builddir \
   packaging/flatpak/com.throwbeam.ThrowBeam.yml

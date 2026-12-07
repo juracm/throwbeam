@@ -79,7 +79,6 @@ jobs:
           flatpak-builder \
             --force-clean \
             --disable-rofiles-fuse \
-            --sandbox \
             --state-dir=/tmp/flatpak-work/state \
             --repo=/tmp/flatpak-work/repo \
             /tmp/flatpak-work/builddir \
