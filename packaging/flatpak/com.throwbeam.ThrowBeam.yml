@@ -1,0 +1,50 @@
+# Copyright (c) 2026 juracm
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+id: com.throwbeam.ThrowBeam
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.llvm21
+command: throwbeam-gui
+
+finish-args:
+  - --socket=wayland
+  - --share=network
+  - --device=dri
+  - --filesystem=xdg-run/pipewire-0
+  - --talk-name=org.kde.StatusNotifierWatcher
+  - --system-talk-name=org.freedesktop.Avahi
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm21/bin
+  prepend-ld-library-path: /usr/lib/sdk/llvm21/lib
+  env:
+    CARGO_HOME: /run/build/throwbeam/cargo
+    LIBCLANG_PATH: /usr/lib/sdk/llvm21/lib
+
+modules:
+  - name: throwbeam
+    buildsystem: simple
+    build-commands:
+      - cargo --offline build --release --locked -p throwbeam-gui -p throwbeam-cli
+      - install -Dm755 target/release/throwbeam-gui /app/bin/throwbeam-gui
+      - install -Dm755 target/release/throwbeam-cli /app/bin/throwbeam-cli
+      - install -Dm644 assets/com.throwbeam.ThrowBeam.svg /app/share/icons/hicolor/scalable/apps/com.throwbeam.ThrowBeam.svg
+      - install -Dm644 assets/com.throwbeam.ThrowBeam.desktop /app/share/applications/com.throwbeam.ThrowBeam.desktop
+      - sed -i 's|^Exec=/usr/bin/throwbeam-gui|Exec=throwbeam-gui|' /app/share/applications/com.throwbeam.ThrowBeam.desktop
+      - install -Dm644 packaging/deb/com.throwbeam.ThrowBeam.metainfo.xml /app/share/metainfo/com.throwbeam.ThrowBeam.metainfo.xml
+      - install -Dm644 LICENSE /app/share/licenses/throwbeam/LICENSE
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - .git
+          - target
+          - builddir
+          - .flatpak-builder
+          - repo
+          - dist-flatpak
+      - cargo-sources.json

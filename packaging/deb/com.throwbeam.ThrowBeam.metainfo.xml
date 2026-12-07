@@ -28,7 +28,7 @@
     </ul>
   </description>
 
-  <developer id="io.github.juracm">
+  <developer id="com.throwbeam">
     <name>juracm</name>
   </developer>
 
@@ -50,6 +50,25 @@
   </categories>
 
   <content_rating type="oars-1.1" />
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>Control Sheet actively casting with live mode switching and audio controls</caption>
+      <image type="source" width="476" height="680">https://raw.githubusercontent.com/juracm/throwbeam/v0.1.0/assets/screenshots/control-sheet-streaming.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Control Sheet listing discovered receivers on the local network</caption>
+      <image type="source" width="476" height="640">https://raw.githubusercontent.com/juracm/throwbeam/v0.1.0/assets/screenshots/control-sheet-idle.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Expandable Stream Diagnostics drawer showing real-time encoder telemetry</caption>
+      <image type="source" width="476" height="860">https://raw.githubusercontent.com/juracm/throwbeam/v0.1.0/assets/screenshots/diagnostics-drawer.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Pairing dialog for entering a receiver verification PIN</caption>
+      <image type="source" width="448" height="276">https://raw.githubusercontent.com/juracm/throwbeam/v0.1.0/assets/screenshots/pin-modal.png</image>
+    </screenshot>
+  </screenshots>
 
   <releases>
     <release version="0.1.0" date="2026-12-06">
