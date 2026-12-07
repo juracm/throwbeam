@@ -102,11 +102,14 @@ jobs:
       - name: Smoke-test Flatpak binaries inside runtime sandbox
         run: |
           set -euo pipefail
-          flatpak-builder --run /tmp/flatpak-work/builddir packaging/flatpak/com.throwbeam.ThrowBeam.yml \
+          flatpak-builder --disable-rofiles-fuse --run \
+            /tmp/flatpak-work/builddir packaging/flatpak/com.throwbeam.ThrowBeam.yml \
             throwbeam-cli --version
-          flatpak-builder --run /tmp/flatpak-work/builddir packaging/flatpak/com.throwbeam.ThrowBeam.yml \
+          flatpak-builder --disable-rofiles-fuse --run \
+            /tmp/flatpak-work/builddir packaging/flatpak/com.throwbeam.ThrowBeam.yml \
             throwbeam-gui --version
-          flatpak-builder --run /tmp/flatpak-work/builddir packaging/flatpak/com.throwbeam.ThrowBeam.yml \
+          flatpak-builder --disable-rofiles-fuse --run \
+            /tmp/flatpak-work/builddir packaging/flatpak/com.throwbeam.ThrowBeam.yml \
             throwbeam-cli test-pattern --demo-sink --duration-secs 1
 
       - name: Validate exported AppStream metadata, desktop entry, and flatpak-builder-lint
@@ -198,12 +201,23 @@ jobs:
               errors = set(payload.get("errors", []))
               unexpected = sorted(errors - allowed_private_errors)
               allowed_hit = sorted(errors & allowed_private_errors)
+              if "appstream-failed-validation" in allowed_hit:
+                  # Ensure every reported AppStream validation failure is strictly
+                  # due to private screenshot URLs returning 404 before repo goes public.
+                  appstream_msgs = payload.get("appstream", [])
+                  non_screenshot_msgs = [
+                      m for m in appstream_msgs
+                      if not any(tok in m.lower() for tok in ("screenshot", "404", "raw.githubusercontent.com"))
+                  ]
+                  if non_screenshot_msgs:
+                      print(f"FAIL ({target_type}): non-screenshot AppStream errors: {non_screenshot_msgs}", file=sys.stderr)
+                      failed = True
               if allowed_hit:
                   print(f"NOTE ({target_type}): expected private/in-repo lint items: {allowed_hit}")
               if unexpected:
                   print(f"FAIL ({target_type}): unexpected lint errors: {unexpected}", file=sys.stderr)
                   failed = True
-              else:
+              elif not failed:
                   print(f"OK ({target_type}): zero unexpected errors")
 
           if failed:
