@@ -2,20 +2,31 @@
 
 This directory contains the Flatpak manifest (`com.throwbeam.ThrowBeam.yml`) and offline Rust crate source manifest (`cargo-sources.json`) for **ThrowBeam** (`com.throwbeam.ThrowBeam`, `GPL-3.0-or-later`).
 
-## Installing a Local `.flatpak` Bundle
+## Installing a `.flatpak` Bundle
 
-Download `throwbeam_<version>_x86_64.flatpak` and `SHA256SUMS-flatpak.txt` from CI artifacts (or build locally below), then verify and install:
+Official prebuilt dual-arch Flatpak bundles (`x86_64` and `aarch64`) and [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.1.0/SHA256SUMS.txt) are published on the [GitHub Releases](https://github.com/juracm/throwbeam/releases/tag/v0.1.0) page:
 
 ```bash
-sha256sum -c SHA256SUMS-flatpak.txt
+# One-time setup: add Flathub remote for the Freedesktop 25.08 runtime
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+
+# Intel / AMD (x86_64)
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.0/throwbeam_0.1.0_x86_64.flatpak
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.0/SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
 flatpak install --user --bundle ./throwbeam_0.1.0_x86_64.flatpak
+
+# ARM64 (aarch64)
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.0/throwbeam_0.1.0_aarch64.flatpak
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.0/SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
+flatpak install --user --bundle ./throwbeam_0.1.0_aarch64.flatpak
 ```
 
 Launch the desktop tray & Control Sheet or invoke the CLI inside the sandbox:
 
 ```bash
-flatpak run com.throwbeam.ThrowBeam
+flatpak run com.throwbeam.ThrowBeam --inspector
 flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam doctor --json
 ```
 

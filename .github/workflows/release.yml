@@ -90,9 +90,205 @@ jobs:
           path: target/debian/throwbeam_*_${{ matrix.arch }}.deb
           if-no-files-found: error
 
+  build-flatpak:
+    name: Build & Verify Flatpak Bundle (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
+      options: --privileged
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify cargo-sources.json matches Cargo.lock
+        run: python3 scripts/gen-flatpak-cargo-sources.py --check
+
+      - name: Ensure Freedesktop 25.08 SDK extensions are installed
+        run: |
+          set -euo pipefail
+          flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          for ext in \
+            org.freedesktop.Sdk.Extension.rust-stable//25.08 \
+            org.freedesktop.Sdk.Extension.llvm21//25.08; do
+            if ! flatpak info "${ext}" >/dev/null 2>&1; then
+              flatpak install -y --noninteractive flathub "${ext}"
+            fi
+          done
+          flatpak list --columns=application,branch,arch
+
+      - name: Build offline Flatpak repository and .flatpak bundle
+        env:
+          FLATPAK_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          VERSION="$(awk '
+            /^\[workspace\.package\]/ { in_section = 1; next }
+            /^\[/ { in_section = 0 }
+            in_section && /^[[:space:]]*version[[:space:]]*=/ {
+              sub(/^[^"]*"/, "")
+              sub(/".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)"
+          if [ -z "${VERSION}" ]; then
+            echo "Error: failed to parse [workspace.package] version from Cargo.toml" >&2
+            exit 1
+          fi
+          echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
+
+          rm -rf /tmp/flatpak-work dist-flatpak
+          mkdir -p /tmp/flatpak-work dist-flatpak
+
+          flatpak-builder \
+            --force-clean \
+            --disable-rofiles-fuse \
+            --state-dir=/tmp/flatpak-work/state \
+            --repo=/tmp/flatpak-work/repo \
+            /tmp/flatpak-work/builddir \
+            packaging/flatpak/com.throwbeam.ThrowBeam.yml
+
+          BUNDLE="throwbeam_${VERSION}_${FLATPAK_ARCH}.flatpak"
+          SUMS="SHA256SUMS-flatpak-${FLATPAK_ARCH}.txt"
+          flatpak build-bundle \
+            --arch="${FLATPAK_ARCH}" \
+            --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
+            /tmp/flatpak-work/repo \
+            "dist-flatpak/${BUNDLE}" \
+            com.throwbeam.ThrowBeam
+
+          (
+            cd dist-flatpak
+            sha256sum "${BUNDLE}" > "${SUMS}"
+            sha256sum -c "${SUMS}"
+          )
+          ls -lh "dist-flatpak/${BUNDLE}" "dist-flatpak/${SUMS}"
+          stat -c '%s bytes  %n' "dist-flatpak/${BUNDLE}"
+          cat "dist-flatpak/${SUMS}"
+
+      - name: Validate exported AppStream metadata, desktop entry, and flatpak-builder-lint
+        run: |
+          set -euo pipefail
+          METAINFO="/tmp/flatpak-work/builddir/files/share/metainfo/com.throwbeam.ThrowBeam.metainfo.xml"
+          DESKTOP="/tmp/flatpak-work/builddir/files/share/applications/com.throwbeam.ThrowBeam.desktop"
+
+          echo "==> Checking exported desktop entry"
+          grep -E '^Exec=throwbeam-gui( |$)' "${DESKTOP}"
+          if command -v desktop-file-validate >/dev/null 2>&1; then
+            desktop-file-validate "${DESKTOP}"
+          fi
+
+          echo "==> Running appstreamcli validate --no-net"
+          appstreamcli validate --no-net "${METAINFO}"
+
+          echo "==> Running flatpak-builder-lint"
+          if command -v flatpak-builder-lint >/dev/null 2>&1; then
+            LINT_CMD="flatpak-builder-lint"
+          elif flatpak info org.flatpak.Builder >/dev/null 2>&1; then
+            LINT_CMD="flatpak run --command=flatpak-builder-lint org.flatpak.Builder"
+          else
+            LINT_CMD=""
+          fi
+
+          if [ -z "${LINT_CMD}" ]; then
+            echo "Note: flatpak-builder-lint is not preinstalled in this image; appstreamcli validation passed."
+            exit 0
+          fi
+
+          python3 - "${LINT_CMD}" <<'PY'
+          import json
+          import shlex
+          import subprocess
+          import sys
+
+          lint_cmd = shlex.split(sys.argv[1])
+
+          checks = [
+              (
+                  "manifest",
+                  "packaging/flatpak/com.throwbeam.ThrowBeam.yml",
+                  set(),
+              ),
+              (
+                  "repo",
+                  "/tmp/flatpak-work/repo",
+                  # Local OSTree builds outside Flathub's buildbot do not mirror
+                  # external AppStream screenshots into the OSTree commit.
+                  {
+                      "appstream-external-screenshot-url",
+                      "appstream-missing-screenshots",
+                      "appstream-screenshots-not-mirrored-in-ostree",
+                  },
+              ),
+          ]
+
+          failed = False
+          for target_type, target_path, allowed_errors in checks:
+              cmd = [*lint_cmd, target_type, target_path]
+              print(f"==> Running: {' '.join(cmd)}")
+              proc = subprocess.run(cmd, capture_output=True, text=True)
+              if proc.stdout.strip():
+                  print(proc.stdout.strip())
+              if proc.stderr.strip():
+                  print(proc.stderr.strip(), file=sys.stderr)
+
+              try:
+                  payload = json.loads(proc.stdout) if proc.stdout.strip() else {}
+              except json.JSONDecodeError:
+                  if proc.returncode != 0:
+                      print(f"FAIL: {target_type} returned {proc.returncode} with non-JSON output", file=sys.stderr)
+                      failed = True
+                  continue
+
+              errors = set(payload.get("errors", []))
+              unexpected = sorted(errors - allowed_errors)
+              allowed_hit = sorted(errors & allowed_errors)
+              if allowed_hit:
+                  print(f"NOTE ({target_type}): expected non-Flathub repo screenshot lint items: {allowed_hit}")
+              if unexpected:
+                  print(f"FAIL ({target_type}): unexpected lint errors: {unexpected}", file=sys.stderr)
+                  failed = True
+              else:
+                  print(f"OK ({target_type}): zero unexpected errors")
+
+          if failed:
+              sys.exit(1)
+          PY
+
+      - name: Smoke-test installed .flatpak bundle inside runtime sandbox
+        env:
+          FLATPAK_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          BUNDLE="dist-flatpak/throwbeam_${VERSION}_${FLATPAK_ARCH}.flatpak"
+          flatpak install -y --noninteractive --bundle "${BUNDLE}"
+          flatpak info com.throwbeam.ThrowBeam
+          flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam --version
+          flatpak run --command=throwbeam-gui com.throwbeam.ThrowBeam --version
+          flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam test-pattern --demo-sink --duration-secs 1
+
+      - name: Upload Flatpak bundle and checksum artifacts (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: throwbeam-flatpak-${{ matrix.arch }}
+          path: |
+            dist-flatpak/throwbeam_*_${{ matrix.arch }}.flatpak
+            dist-flatpak/SHA256SUMS-flatpak-${{ matrix.arch }}.txt
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release
-    needs: build-ubuntu-deb
+    needs:
+      - build-ubuntu-deb
+      - build-flatpak
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -105,19 +301,98 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate combined SHA256SUMS.txt
+      - name: Download Flatpak bundle artifacts (x86_64 + aarch64)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: throwbeam-flatpak-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt and release notes
         run: |
           set -euo pipefail
           cd dist
-          ls -lh throwbeam_*_amd64.deb throwbeam_*_arm64.deb
-          LC_ALL=C ls -1 throwbeam_*.deb | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS-flatpak-x86_64.txt SHA256SUMS-flatpak-aarch64.txt
+          rm -f SHA256SUMS-flatpak-*.txt
+
+          ls -lh throwbeam_*_amd64.deb throwbeam_*_arm64.deb throwbeam_*_x86_64.flatpak throwbeam_*_aarch64.flatpak
+          LC_ALL=C ls -1 throwbeam_*.deb throwbeam_*.flatpak | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+          TAG="${GITHUB_REF_NAME}"
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          DEB_AMD64="$(ls -1 throwbeam_*_amd64.deb | head -n 1)"
+          DEB_ARM64="$(ls -1 throwbeam_*_arm64.deb | head -n 1)"
+          FLATPAK_X86_64="$(ls -1 throwbeam_*_x86_64.flatpak | head -n 1)"
+          FLATPAK_AARCH64="$(ls -1 throwbeam_*_aarch64.flatpak | head -n 1)"
+
+          CHECKSUM_LIST="$(awk '{ printf "- `%s`: `%s`\n", $2, $1 }' SHA256SUMS.txt)"
+
+          cat <<EOF > release-body.md
+          🌐 **Website:** [throwbeam.com](https://throwbeam.com)
+
+          ## 🐧 Install on Ubuntu 24.04 – 26.10 (\`amd64\` & \`arm64\`)
+
+          Native packages for **Intel/AMD (\`amd64\`)** and **ARM64 Linux laptops (\`arm64\`, e.g., Snapdragon X / Asahi)** — includes both the desktop app (\`throwbeam-gui\`) and command-line tool (\`throwbeam-cli\`):
+
+          \`\`\`bash
+          # Intel / AMD (amd64)
+          curl -fsSLO ${BASE_URL}/${DEB_AMD64}
+          sudo apt install ./${DEB_AMD64}
+
+          # ARM64 Linux laptops (e.g., Snapdragon X / Asahi)
+          curl -fsSLO ${BASE_URL}/${DEB_ARM64}
+          sudo apt install ./${DEB_ARM64}
+          \`\`\`
+
+          > [!TIP]
+          > Requires a Wayland session with \`xdg-desktop-portal\` and PipeWire. On ARM64 devices without hardware VA-API encoding, install \`libopenh264-8\` (\`sudo apt install libopenh264-8\`) for automatic software fallback. On GNOME, the AppIndicator extension shows the top-bar icon; without it, launching ThrowBeam opens the Control Sheet directly.
+
+          ## 📦 Install on Any Linux Distro (Flatpak — x86_64 & aarch64)
+
+          Self-contained Flatpak bundles for **Fedora, Arch Linux, Linux Mint, SteamOS, openSUSE, and Ubuntu** — includes both the desktop app and \`throwbeam-cli\`:
+
+          \`\`\`bash
+          # One-time setup: add Flathub remote for the Freedesktop 25.08 runtime
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+
+          # Intel / AMD (x86_64)
+          curl -fsSLO ${BASE_URL}/${FLATPAK_X86_64}
+          flatpak install --user --bundle ./${FLATPAK_X86_64}
+
+          # ARM64 (aarch64)
+          curl -fsSLO ${BASE_URL}/${FLATPAK_AARCH64}
+          flatpak install --user --bundle ./${FLATPAK_AARCH64}
+          \`\`\`
+
+          Launch **ThrowBeam** from your application menu, open the Control Sheet directly, or run the CLI inside the sandbox:
+
+          \`\`\`bash
+          flatpak run com.throwbeam.ThrowBeam --inspector
+          flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam doctor
+          \`\`\`
+
+          ## 🔐 Verification (SHA-256)
+
+          \`\`\`bash
+          curl -fsSLO ${BASE_URL}/SHA256SUMS.txt && sha256sum -c --ignore-missing SHA256SUMS.txt
+          \`\`\`
+
+          ${CHECKSUM_LIST}
+
+          ---
+
+          *ThrowBeam is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Apple Inc. AirPlay, Apple TV, and MacBook are trademarks of Apple Inc., registered in the U.S. and other countries. All other trademarks are the property of their respective owners.*
+          EOF
+          cat release-body.md
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: dist/release-body.md
           generate_release_notes: true
           files: |
             dist/throwbeam_*.deb
+            dist/throwbeam_*.flatpak
             dist/SHA256SUMS.txt
