@@ -86,6 +86,7 @@ jobs:
 
           BUNDLE="throwbeam_${VERSION}_x86_64.flatpak"
           flatpak build-bundle \
+            --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
             /tmp/flatpak-work/repo \
             "dist-flatpak/${BUNDLE}" \
             com.throwbeam.ThrowBeam
@@ -98,19 +99,6 @@ jobs:
           ls -lh "dist-flatpak/${BUNDLE}" dist-flatpak/SHA256SUMS-flatpak.txt
           stat -c '%s bytes  %n' "dist-flatpak/${BUNDLE}"
           cat dist-flatpak/SHA256SUMS-flatpak.txt
-
-      - name: Smoke-test Flatpak binaries inside runtime sandbox
-        run: |
-          set -euo pipefail
-          flatpak-builder --disable-rofiles-fuse --run \
-            /tmp/flatpak-work/builddir packaging/flatpak/com.throwbeam.ThrowBeam.yml \
-            throwbeam-cli --version
-          flatpak-builder --disable-rofiles-fuse --run \
-            /tmp/flatpak-work/builddir packaging/flatpak/com.throwbeam.ThrowBeam.yml \
-            throwbeam-gui --version
-          flatpak-builder --disable-rofiles-fuse --run \
-            /tmp/flatpak-work/builddir packaging/flatpak/com.throwbeam.ThrowBeam.yml \
-            throwbeam-cli test-pattern --demo-sink --duration-secs 1
 
       - name: Validate exported AppStream metadata, desktop entry, and flatpak-builder-lint
         run: |
@@ -223,6 +211,16 @@ jobs:
           if failed:
               sys.exit(1)
           PY
+
+      - name: Smoke-test installed .flatpak bundle inside runtime sandbox
+        run: |
+          set -euo pipefail
+          BUNDLE="dist-flatpak/throwbeam_${VERSION}_x86_64.flatpak"
+          flatpak install -y --noninteractive --bundle "${BUNDLE}"
+          flatpak info com.throwbeam.ThrowBeam
+          flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam --version
+          flatpak run --command=throwbeam-gui com.throwbeam.ThrowBeam --version
+          flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam test-pattern --demo-sink --duration-secs 1
 
       - name: Upload Flatpak bundle and checksum artifacts
         uses: actions/upload-artifact@v4

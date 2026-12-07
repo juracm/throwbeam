@@ -40,7 +40,9 @@ flatpak-builder \
   builddir \
   packaging/flatpak/com.throwbeam.ThrowBeam.yml
 
-flatpak build-bundle repo throwbeam_0.1.0_x86_64.flatpak com.throwbeam.ThrowBeam
+flatpak build-bundle \
+  --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
+  repo throwbeam_0.1.0_x86_64.flatpak com.throwbeam.ThrowBeam
 ```
 
 ## Regenerating `cargo-sources.json`
