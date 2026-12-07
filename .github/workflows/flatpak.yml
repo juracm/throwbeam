@@ -129,41 +129,30 @@ jobs:
             exit 0
           fi
 
-          python3 - "${LINT_CMD}" "${METAINFO}" <<'PY'
+          python3 - "${LINT_CMD}" <<'PY'
           import json
           import shlex
           import subprocess
           import sys
 
           lint_cmd = shlex.split(sys.argv[1])
-          metainfo = sys.argv[2]
 
           checks = [
               (
                   "manifest",
                   "packaging/flatpak/com.throwbeam.ThrowBeam.yml",
-                  # In-repo CI builds the current checkout via type: dir;
-                  # Flathub submission swaps this to a pinned type: git tag.
-                  {"module-throwbeam-source-dir-not-allowed"},
-              ),
-              (
-                  "appstream",
-                  metainfo,
-                  # Private repo raw GitHub screenshot URLs return 404 until public.
-                  {
-                      "appstream-external-screenshot-url",
-                      "appstream-failed-validation",
-                  },
+                  set(),
               ),
               (
                   "repo",
                   "/tmp/flatpak-work/repo",
-                  # Private repo raw GitHub screenshots cannot be mirrored until public.
+                  # While the repository is PRIVATE, raw.githubusercontent.com
+                  # screenshot URLs return 404 so screenshots cannot be mirrored
+                  # into OSTree until the repo is flipped public.
                   {
                       "appstream-external-screenshot-url",
-                      "appstream-screenshots-not-mirrored-in-ostree",
                       "appstream-missing-screenshots",
-                      "appstream-failed-validation",
+                      "appstream-screenshots-not-mirrored-in-ostree",
                   },
               ),
           ]
@@ -189,23 +178,12 @@ jobs:
               errors = set(payload.get("errors", []))
               unexpected = sorted(errors - allowed_private_errors)
               allowed_hit = sorted(errors & allowed_private_errors)
-              if "appstream-failed-validation" in allowed_hit:
-                  # Ensure every reported AppStream validation failure is strictly
-                  # due to private screenshot URLs returning 404 before repo goes public.
-                  appstream_msgs = payload.get("appstream", [])
-                  non_screenshot_msgs = [
-                      m for m in appstream_msgs
-                      if not any(tok in m.lower() for tok in ("screenshot", "404", "raw.githubusercontent.com"))
-                  ]
-                  if non_screenshot_msgs:
-                      print(f"FAIL ({target_type}): non-screenshot AppStream errors: {non_screenshot_msgs}", file=sys.stderr)
-                      failed = True
               if allowed_hit:
-                  print(f"NOTE ({target_type}): expected private/in-repo lint items: {allowed_hit}")
+                  print(f"NOTE ({target_type}): expected private-repo screenshot lint items: {allowed_hit}")
               if unexpected:
                   print(f"FAIL ({target_type}): unexpected lint errors: {unexpected}", file=sys.stderr)
                   failed = True
-              elif not failed:
+              else:
                   print(f"OK ({target_type}): zero unexpected errors")
 
           if failed:
