@@ -4,8 +4,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ThrowBeam — Cast Your Linux Screen &amp; Audio Wirelessly</title>
-  <meta name="description" content="Open-source Linux app in Rust for wireless screen mirroring, virtual displays, and synced audio to Apple TV and AirPlay 2 TVs on Wayland and PipeWire.">
+  <title>ThrowBeam — Cast Linux to Apple TV &amp; AirPlay 2 TVs (Wayland)</title>
+  <meta name="description" content="Cast or mirror your Linux desktop (Ubuntu, Fedora, Arch) with synced audio to Apple TV and AirPlay 2 TVs — open-source Rust app for Wayland and PipeWire.">
   <meta name="theme-color" content="#0A84FF">
   <meta name="color-scheme" content="dark">
 
@@ -16,7 +16,7 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="ThrowBeam">
   <meta property="og:url" content="https://throwbeam.com/">
-  <meta property="og:title" content="ThrowBeam — Cast Your Linux Screen &amp; Audio Wirelessly">
+  <meta property="og:title" content="ThrowBeam — Cast Linux to Apple TV &amp; AirPlay 2 TVs (Wayland)">
   <meta property="og:description" content="Wirelessly mirror or extend your Linux screen and audio to an Apple TV or AirPlay 2 TV — built natively in Rust for Wayland and PipeWire.">
   <meta property="og:image" content="https://throwbeam.com/assets/social-preview.png">
   <meta property="og:image:type" content="image/png">
@@ -25,13 +25,90 @@
   <meta property="og:image:alt" content="ThrowBeam — Cast your Linux screen and audio wirelessly to Apple TV and AirPlay 2 TVs on Wayland and PipeWire">
 
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="ThrowBeam — Cast Your Linux Screen &amp; Audio Wirelessly">
+  <meta name="twitter:title" content="ThrowBeam — Cast Linux to Apple TV &amp; AirPlay 2 TVs (Wayland)">
   <meta name="twitter:description" content="Open-source Linux app for wireless screen mirroring, virtual displays, and synced audio to Apple TV and AirPlay 2 TVs.">
   <meta name="twitter:image" content="https://throwbeam.com/assets/social-preview.png">
   <meta name="twitter:image:alt" content="ThrowBeam — Cast your Linux screen and audio wirelessly to Apple TV and AirPlay 2 TVs on Wayland and PipeWire">
 
   <link rel="stylesheet" href="./styles.css">
   <script src="./app.js" defer></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "ThrowBeam",
+        "applicationCategory": "MultimediaApplication",
+        "operatingSystem": "Linux (Ubuntu, Fedora, Arch Linux, Linux Mint, SteamOS, openSUSE — Wayland & PipeWire)",
+        "softwareVersion": "0.1.0",
+        "url": "https://throwbeam.com/",
+        "downloadUrl": "https://github.com/juracm/throwbeam/releases/tag/v0.1.0",
+        "codeRepository": "https://github.com/juracm/throwbeam",
+        "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+        "isAccessibleForFree": true,
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "image": "https://throwbeam.com/assets/social-preview.png",
+        "screenshot": [
+          "https://throwbeam.com/assets/screenshots/control-sheet-streaming.png",
+          "https://throwbeam.com/assets/screenshots/control-sheet-idle.png",
+          "https://throwbeam.com/assets/screenshots/diagnostics-drawer.png",
+          "https://throwbeam.com/assets/screenshots/pin-modal.png"
+        ],
+        "description": "Cast or mirror your Linux desktop (Ubuntu, Fedora, Arch) with synced audio to Apple TV and AirPlay 2 TVs — open-source Rust app for Wayland and PipeWire."
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "How do I cast or AirPlay from Linux to an Apple TV?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Install the .deb package on Ubuntu 24.04–26.10 or the universal Flatpak bundle on Fedora, Arch, Linux Mint, SteamOS, or openSUSE, launch ThrowBeam from your application menu or top bar, pick your Apple TV on the same Wi-Fi network, and enter the 4-digit on-screen PIN if prompted."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Can I use an Apple TV as a wireless second monitor on Linux?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. Choose Extend in the Control Sheet to create a virtual Wayland display on your TV separate from your laptop screen, or switch live between Mirror, Window, and Extend without disconnecting."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does ThrowBeam work with AirPlay 2 smart TVs and synced audio?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. ThrowBeam works with Apple TV and compatible AirPlay 2 smart TVs (such as supported Samsung, LG, Sony, and Roku TVs) with automatic Wi-Fi discovery or direct IP connection, plus synced lossless audio via PipeWire and isolated single-window audio."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does ThrowBeam require Wayland and PipeWire? What about X11?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "ThrowBeam is built natively for modern Wayland desktops (GNOME, KDE Plasma, and wlroots compositors) using xdg-desktop-portal and PipeWire. Legacy X11 sessions are not supported."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Which GPUs and CPUs are supported (Intel, AMD, ARM64)?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Prebuilt x86_64/amd64 and aarch64/arm64 packages are available. ThrowBeam uses VA-API hardware H.264 video encoding on Intel and AMD GPUs for smooth 1080p60 streaming, and automatically falls back to OpenH264 software encoding when hardware acceleration is unavailable (such as ARM64 laptops without VA-API)."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to main content</a>
@@ -48,6 +125,7 @@
         <a href="#features">Features</a>
         <a href="#screenshots">Screenshots</a>
         <a href="#install">Install</a>
+        <a href="#faq">FAQ</a>
         <a href="#license">License</a>
       </nav>
 
@@ -481,8 +559,82 @@ cargo build --release --locked</code></pre>
       </div>
     </section>
 
+    <!-- FAQ -->
+    <section class="section section-alt" id="faq">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">FAQ</p>
+          <h2>Frequently asked questions</h2>
+          <p class="section-sub">
+            Common questions about casting from Linux to Apple TV and AirPlay 2 displays.
+          </p>
+        </div>
+
+        <div class="faq-list">
+          <details class="card faq-item" open>
+            <summary>How do I cast or AirPlay from Linux to an Apple TV?</summary>
+            <div class="faq-answer">
+              <p>
+                Install the <code>.deb</code> package on Ubuntu 24.04&ndash;26.10 or the universal
+                Flatpak bundle on Fedora, Arch, Linux Mint, SteamOS, or openSUSE, launch ThrowBeam
+                from your application menu or top bar, pick your Apple TV on the same Wi-Fi
+                network, and enter the 4-digit on-screen PIN if prompted.
+              </p>
+            </div>
+          </details>
+
+          <details class="card faq-item">
+            <summary>Can I use an Apple TV as a wireless second monitor on Linux?</summary>
+            <div class="faq-answer">
+              <p>
+                Yes. Choose Extend in the Control Sheet to create a virtual Wayland display on your
+                TV separate from your laptop screen, or switch live between Mirror, Window, and
+                Extend without disconnecting.
+              </p>
+            </div>
+          </details>
+
+          <details class="card faq-item">
+            <summary>Does ThrowBeam work with AirPlay 2 smart TVs and synced audio?</summary>
+            <div class="faq-answer">
+              <p>
+                Yes. ThrowBeam works with Apple TV and compatible AirPlay 2 smart TVs (such as
+                supported Samsung, LG, Sony, and Roku TVs) with automatic Wi-Fi discovery or direct
+                IP connection, plus synced lossless audio via PipeWire and isolated single-window
+                audio.
+              </p>
+            </div>
+          </details>
+
+          <details class="card faq-item">
+            <summary>Does ThrowBeam require Wayland and PipeWire? What about X11?</summary>
+            <div class="faq-answer">
+              <p>
+                ThrowBeam is built natively for modern Wayland desktops (GNOME, KDE Plasma, and
+                wlroots compositors) using <code>xdg-desktop-portal</code> and PipeWire. Legacy X11
+                sessions are not supported.
+              </p>
+            </div>
+          </details>
+
+          <details class="card faq-item">
+            <summary>Which GPUs and CPUs are supported (Intel, AMD, ARM64)?</summary>
+            <div class="faq-answer">
+              <p>
+                Prebuilt <code>x86_64/amd64</code> and <code>aarch64/arm64</code> packages are
+                available. ThrowBeam uses VA-API hardware H.264 video encoding on Intel and AMD
+                GPUs for smooth 1080p60 streaming, and automatically falls back to OpenH264 software
+                encoding when hardware acceleration is unavailable (such as ARM64 laptops without
+                VA-API).
+              </p>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
     <!-- Open Source & Licensing -->
-    <section class="section section-alt" id="license">
+    <section class="section" id="license">
       <div class="container">
         <div class="section-header">
           <p class="section-kicker">License</p>
