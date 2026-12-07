@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://throwbeam.com">Website</a> &middot;
-    <a href="https://github.com/juracm/throwbeam/releases/download/v0.1.0/throwbeam_0.1.0_amd64.deb">Download .deb</a> &middot;
+    <a href="https://github.com/juracm/throwbeam/releases/tag/v0.1.0">Download .deb</a> &middot;
     <a href="#-screenshots">Screenshots</a> &middot;
     <a href="#-install">Install</a> &middot;
     <a href="#-why-throwbeam">Why ThrowBeam</a>
@@ -74,19 +74,24 @@ I built ThrowBeam because I got tired of having to grab my MacBook just to cast 
 
 ## 🚀 Install
 
-### 🐧 Ubuntu 24.04 – 26.10 (`.deb`)
+### 🐧 Ubuntu 24.04 – 26.10 (`.deb` — `amd64` & `arm64`)
 
-Download and install the latest package from the [v0.1.0 release](https://github.com/juracm/throwbeam/releases/tag/v0.1.0) (includes both `throwbeam-gui` and `throwbeam-cli`):
+Native packages are available for **Intel/AMD (`amd64`)** and **ARM64 (`arm64`, e.g., Snapdragon X / Asahi)** from the [v0.1.0 release](https://github.com/juracm/throwbeam/releases/tag/v0.1.0) (includes both `throwbeam-gui` and `throwbeam-cli`):
 
 ```bash
+# Intel / AMD (amd64)
 curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.0/throwbeam_0.1.0_amd64.deb
 sudo apt install ./throwbeam_0.1.0_amd64.deb
+
+# ARM64 Linux laptops (e.g., Snapdragon X / Asahi)
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.0/throwbeam_0.1.0_arm64.deb
+sudo apt install ./throwbeam_0.1.0_arm64.deb
 ```
 
 Verify checksums with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.1.0/SHA256SUMS.txt) on the [v0.1.0 release page](https://github.com/juracm/throwbeam/releases/tag/v0.1.0).
 
 > [!TIP]
-> Built on Ubuntu 24.04 LTS and compatible through Ubuntu 26.10. On GNOME, the AppIndicator extension shows the top-bar icon; without it, launching ThrowBeam opens the Control Sheet directly. *Flatpak coming soon.*
+> Built on Ubuntu 24.04 LTS and compatible through Ubuntu 26.10. On ARM64 devices without hardware VA-API encoding, install `libopenh264-8` (`sudo apt install libopenh264-8`) for automatic software fallback. On GNOME, the AppIndicator extension shows the top-bar icon; without it, launching ThrowBeam opens the Control Sheet directly. *Flatpak coming soon.*
 
 <details>
 <summary>🛠️ <strong>Build from Source (Ubuntu, Fedora, Arch)</strong></summary>

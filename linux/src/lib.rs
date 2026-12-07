@@ -223,6 +223,7 @@ pub fn probe_linux_h264_backends() -> Vec<LinuxCodecBackend> {
     }
     for nv_path in [
         "/usr/lib/x86_64-linux-gnu/libnvidia-encode.so.1",
+        "/usr/lib/aarch64-linux-gnu/libnvidia-encode.so.1",
         "/usr/lib64/libnvidia-encode.so.1",
     ] {
         if Path::new(nv_path).exists() {

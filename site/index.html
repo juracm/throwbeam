@@ -83,7 +83,7 @@
           </p>
 
           <div class="hero-cta">
-            <a class="btn btn-primary" href="https://github.com/juracm/throwbeam/releases/download/v0.1.0/throwbeam_0.1.0_amd64.deb">
+            <a class="btn btn-primary" href="#install">
               <svg class="icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
                 <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M4 19h16"/>
               </svg>
@@ -348,6 +348,7 @@
               <div>
                 <div class="badge-row">
                   <span class="pill pill-accent">Recommended</span>
+                  <span class="pill pill-neutral">amd64 &bull; arm64</span>
                   <span class="pill pill-muted">Flatpak coming soon</span>
                 </div>
                 <h3>Ubuntu 24.04&ndash;26.10 (<code>.deb</code>)</h3>
@@ -355,19 +356,35 @@
             </div>
 
             <p class="install-desc">
-              Installs both the desktop app (<code>throwbeam-gui</code>) and command-line tool
-              (<code>throwbeam-cli</code>), plus the launcher and icon.
+              Native packages for Intel/AMD (<code>amd64</code>) and ARM64 Linux laptops
+              (<code>arm64</code>, e.g., Snapdragon&nbsp;X / Asahi) &mdash; includes both
+              <code>throwbeam-gui</code> and <code>throwbeam-cli</code>.
             </p>
 
             <div class="code-block">
               <div class="code-bar">
-                <span class="code-label">bash &middot; download &amp; install</span>
-                <button class="copy-btn" type="button" data-copy-target="cmd-deb" aria-label="Copy Ubuntu .deb install command">
+                <span class="code-label">bash &middot; Intel / AMD (amd64)</span>
+                <button class="copy-btn" type="button" data-copy-target="cmd-deb" aria-label="Copy Ubuntu amd64 .deb install command">
                   <span>Copy</span>
                 </button>
               </div>
               <pre><code id="cmd-deb">curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.0/throwbeam_0.1.0_amd64.deb &amp;&amp; sudo apt install ./throwbeam_0.1.0_amd64.deb</code></pre>
             </div>
+
+            <div class="code-block">
+              <div class="code-bar">
+                <span class="code-label">bash &middot; ARM64 (Snapdragon X / Asahi)</span>
+                <button class="copy-btn" type="button" data-copy-target="cmd-deb-arm64" aria-label="Copy Ubuntu arm64 .deb install command">
+                  <span>Copy</span>
+                </button>
+              </div>
+              <pre><code id="cmd-deb-arm64">curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.0/throwbeam_0.1.0_arm64.deb &amp;&amp; sudo apt install ./throwbeam_0.1.0_arm64.deb</code></pre>
+            </div>
+
+            <p class="install-desc">
+              On ARM64 without hardware VA-API encoding, install <code>libopenh264-8</code> for
+              automatic software fallback.
+            </p>
 
             <div class="install-links">
               <a class="text-link" href="https://github.com/juracm/throwbeam/releases/tag/v0.1.0" rel="noopener noreferrer">v0.1.0 Release Notes &rarr;</a>

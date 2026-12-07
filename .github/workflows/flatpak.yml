@@ -29,8 +29,16 @@ concurrency:
 
 jobs:
   build-flatpak:
-    name: Build & Lint Flatpak Bundle (x86_64)
-    runs-on: ubuntu-24.04
+    name: Build & Lint Flatpak Bundle (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
       options: --privileged
@@ -55,6 +63,8 @@ jobs:
           flatpak list --columns=application,branch,arch
 
       - name: Build offline Flatpak repository and .flatpak bundle
+        env:
+          FLATPAK_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           VERSION="$(awk '
@@ -84,8 +94,10 @@ jobs:
             /tmp/flatpak-work/builddir \
             packaging/flatpak/com.throwbeam.ThrowBeam.yml
 
-          BUNDLE="throwbeam_${VERSION}_x86_64.flatpak"
+          BUNDLE="throwbeam_${VERSION}_${FLATPAK_ARCH}.flatpak"
+          SUMS="SHA256SUMS-flatpak-${FLATPAK_ARCH}.txt"
           flatpak build-bundle \
+            --arch="${FLATPAK_ARCH}" \
             --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
             /tmp/flatpak-work/repo \
             "dist-flatpak/${BUNDLE}" \
@@ -93,12 +105,12 @@ jobs:
 
           (
             cd dist-flatpak
-            sha256sum "${BUNDLE}" > SHA256SUMS-flatpak.txt
-            sha256sum -c SHA256SUMS-flatpak.txt
+            sha256sum "${BUNDLE}" > "${SUMS}"
+            sha256sum -c "${SUMS}"
           )
-          ls -lh "dist-flatpak/${BUNDLE}" dist-flatpak/SHA256SUMS-flatpak.txt
+          ls -lh "dist-flatpak/${BUNDLE}" "dist-flatpak/${SUMS}"
           stat -c '%s bytes  %n' "dist-flatpak/${BUNDLE}"
-          cat dist-flatpak/SHA256SUMS-flatpak.txt
+          cat "dist-flatpak/${SUMS}"
 
       - name: Validate exported AppStream metadata, desktop entry, and flatpak-builder-lint
         run: |
@@ -191,9 +203,11 @@ jobs:
           PY
 
       - name: Smoke-test installed .flatpak bundle inside runtime sandbox
+        env:
+          FLATPAK_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          BUNDLE="dist-flatpak/throwbeam_${VERSION}_x86_64.flatpak"
+          BUNDLE="dist-flatpak/throwbeam_${VERSION}_${FLATPAK_ARCH}.flatpak"
           flatpak install -y --noninteractive --bundle "${BUNDLE}"
           flatpak info com.throwbeam.ThrowBeam
           flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam --version
@@ -203,8 +217,8 @@ jobs:
       - name: Upload Flatpak bundle and checksum artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: throwbeam-flatpak-x86_64
+          name: throwbeam-flatpak-${{ matrix.arch }}
           path: |
-            dist-flatpak/throwbeam_*_x86_64.flatpak
-            dist-flatpak/SHA256SUMS-flatpak.txt
+            dist-flatpak/throwbeam_*_${{ matrix.arch }}.flatpak
+            dist-flatpak/SHA256SUMS-flatpak-${{ matrix.arch }}.txt
           if-no-files-found: error
