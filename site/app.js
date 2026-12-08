@@ -131,4 +131,15 @@
       }, 2000);
     });
   });
+
+  // 4. Respect prefers-reduced-motion for autoplaying demo video
+  const demoVideo = document.querySelector(".demo-video");
+  if (
+    demoVideo &&
+    window.matchMedia &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  ) {
+    demoVideo.removeAttribute("autoplay");
+    demoVideo.pause();
+  }
 })();
