@@ -20,8 +20,8 @@ use throwbeam_core::{build_avcc_record, CoreError, PixelFormat};
 use crate::LinuxCodecBackend;
 
 use super::{
-    compute_letterbox_rect, normalize_annex_b_to_avcc_borrowed, CapturedVideoFrame,
-    EncodedAccessUnit, EncoderConfig, H264VideoEncoder, VideoInputBuffer,
+    letterbox_into_i420, normalize_annex_b_to_avcc_borrowed, CapturedVideoFrame, EncodedAccessUnit,
+    EncoderConfig, H264VideoEncoder, I420Canvas, VideoInputBuffer,
 };
 
 // ============================================================================
@@ -355,93 +355,14 @@ impl OpenH264Encoder {
         data: &[u8],
         stride: u32,
     ) {
-        let lb = compute_letterbox_rect(src_w, src_h, self.width, self.height);
-        let dst_x0 = usize::from(lb.x);
-        let dst_y0 = usize::from(lb.y);
-        let dst_w = usize::from(lb.width);
-        let dst_h = usize::from(lb.height);
-        let y_stride = self.width as usize;
-        let uv_stride = (self.width / 2) as usize;
-
-        if dst_w < y_stride || dst_h < self.height as usize {
-            self.y_plane.fill(16);
-            self.u_plane.fill(128);
-            self.v_plane.fill(128);
-        }
-
-        match pixel_format {
-            PixelFormat::Nv12 => {
-                let src_y_stride = stride.max(src_w) as usize;
-                let src_uv_base = src_y_stride * (src_h as usize);
-                for dy in 0..dst_h {
-                    let sy = (dy * src_h as usize) / dst_h.max(1);
-                    let src_row = sy * src_y_stride;
-                    let dst_row = (dst_y0 + dy) * y_stride;
-                    for dx in 0..dst_w {
-                        let sx = (dx * src_w as usize) / dst_w.max(1);
-                        if let Some(&yv) = data.get(src_row + sx) {
-                            self.y_plane[dst_row + dst_x0 + dx] = yv;
-                        }
-                    }
-                }
-                for dy in (0..dst_h).step_by(2) {
-                    let sy = ((dy * src_h as usize) / dst_h.max(1)) / 2;
-                    let src_row = src_uv_base + sy * src_y_stride;
-                    let dst_row = ((dst_y0 + dy) / 2) * uv_stride;
-                    for dx in (0..dst_w).step_by(2) {
-                        let sx = ((dx * src_w as usize) / dst_w.max(1)) & !1;
-                        if src_row + sx + 1 < data.len() {
-                            let uv_idx = dst_row + (dst_x0 + dx) / 2;
-                            self.u_plane[uv_idx] = data[src_row + sx];
-                            self.v_plane[uv_idx] = data[src_row + sx + 1];
-                        }
-                    }
-                }
-            }
-            _ => {
-                let src_stride = stride.max(src_w * 4) as usize;
-                let is_rgba = pixel_format == PixelFormat::Rgba8888;
-                for dy in 0..dst_h {
-                    let sy = (dy * src_h as usize) / dst_h.max(1);
-                    let src_row = sy * src_stride;
-                    let dst_y_row = (dst_y0 + dy) * y_stride;
-                    let dst_uv_row = ((dst_y0 + dy) / 2) * uv_stride;
-                    let write_uv = (dy & 1) == 0;
-                    for dx in 0..dst_w {
-                        let sx = (dx * src_w as usize) / dst_w.max(1);
-                        let px = src_row + sx * 4;
-                        if px + 3 >= data.len() {
-                            continue;
-                        }
-                        let (r, g, b) = if is_rgba {
-                            (
-                                i32::from(data[px]),
-                                i32::from(data[px + 1]),
-                                i32::from(data[px + 2]),
-                            )
-                        } else {
-                            (
-                                i32::from(data[px + 2]),
-                                i32::from(data[px + 1]),
-                                i32::from(data[px]),
-                            )
-                        };
-                        let y_val =
-                            (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
-                        self.y_plane[dst_y_row + dst_x0 + dx] = y_val;
-                        if write_uv && (dx & 1) == 0 {
-                            let uv_idx = dst_uv_row + (dst_x0 + dx) / 2;
-                            self.u_plane[uv_idx] = (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128)
-                                .clamp(16, 240)
-                                as u8;
-                            self.v_plane[uv_idx] = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128)
-                                .clamp(16, 240)
-                                as u8;
-                        }
-                    }
-                }
-            }
-        }
+        let mut canvas = I420Canvas {
+            width: self.width,
+            height: self.height,
+            y_plane: &mut self.y_plane,
+            u_plane: &mut self.u_plane,
+            v_plane: &mut self.v_plane,
+        };
+        letterbox_into_i420(src_w, src_h, pixel_format, data, stride, &mut canvas);
     }
 
     fn encode_cached_i420(

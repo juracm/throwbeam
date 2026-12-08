@@ -5,17 +5,21 @@
 //!
 //! Defines the [`H264VideoEncoder`] trait and factory ([`create_h264_encoder`]) selecting
 //! between [`vaapi`] (`libva-drm.so.2` hardware encoding with GPU VPP letterboxing),
-//! [`openh264`] (runtime-loaded BSD-licensed Cisco `libopenh264.so.8` fallback), and [`nvenc`]
-//! (compile-time boundary stub). Also provides aspect-preserving chroma-aligned letterboxing
-//! ([`compute_letterbox_rect`]) and SWAR-accelerated Annex-B to AVCC bitstream normalization
-//! ([`normalize_annex_b_to_avcc`]).
+//! [`openh264`] (runtime-loaded BSD-licensed Cisco `libopenh264.so.8` fallback), optional
+//! `x264` (runtime-loaded `libx264.so.165`/`164`/`163` software fallback behind the
+//! `x264-dlopen` feature), and [`nvenc`] (compile-time boundary stub). Also provides
+//! aspect-preserving chroma-aligned letterboxing ([`compute_letterbox_rect`]) and
+//! SWAR-accelerated Annex-B to AVCC bitstream normalization ([`normalize_annex_b_to_avcc`]).
 
 pub mod nvenc;
 pub mod openh264;
 pub mod vaapi;
+#[cfg(feature = "x264-dlopen")]
+pub mod x264;
 
 use std::os::fd::OwnedFd;
 
+use serde::{Deserialize, Serialize};
 use throwbeam_core::{build_avcc_record, CoreError, PixelFormat};
 
 use crate::LinuxCodecBackend;
@@ -23,14 +27,43 @@ use crate::LinuxCodecBackend;
 /// User-selectable H.264 encoder preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderPreference {
-    /// Hardware-first: VA-API (`renderD128` `EncSliceLP`/`EncSlice`) -> Cisco `libopenh264.so.8`.
+    /// Hardware-first: VA-API (`renderD128` `EncSliceLP`/`EncSlice`) -> Cisco `libopenh264.so.8`
+    /// -> runtime-loaded `libx264` (`x264-dlopen` feature).
     Auto,
     /// Require VA-API (`libva-drm.so.2`).
     VaApi,
     /// Force BSD-licensed `libopenh264.so.8` software fallback.
     OpenH264,
+    /// Force runtime-loaded `libx264` software fallback (`x264-dlopen` feature).
+    X264,
     /// Explicitly request the NVENC stub (returns `CoreError::Unsupported` on hosts without NVENC).
     Nvenc,
+}
+
+/// Runtime availability diagnostics for the runtime-loaded `libx264` software fallback.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct X264Diagnostics {
+    /// Whether an ABI-verified `libx264` shared library (`X264_BUILD` 163/164/165) can be `dlopen`ed.
+    pub available: bool,
+    /// Matched shared-library soname (e.g. `"libx264.so.165"`).
+    pub library_name: Option<String>,
+    /// Verified `X264_BUILD` ABI version (`165`, `164`, or `163`) resolved via `x264_encoder_open_<BUILD>`.
+    pub api_build: Option<u32>,
+}
+
+/// Probes whether an ABI-compatible `libx264` (`X264_BUILD` 165, 164, or 163) can be `dlopen`ed
+/// on this host.
+///
+/// Always reports `available = false` when compiled without the `x264-dlopen` Cargo feature.
+pub fn probe_x264_diagnostics() -> X264Diagnostics {
+    #[cfg(feature = "x264-dlopen")]
+    {
+        x264::probe_x264_diagnostics()
+    }
+    #[cfg(not(feature = "x264-dlopen"))]
+    {
+        X264Diagnostics::default()
+    }
 }
 
 /// Configuration for creating a ThrowBeam H.264 hardware/software video encoder.
@@ -203,6 +236,164 @@ pub fn compute_letterbox_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) ->
         y: y as u16,
         width: even_w as u16,
         height: even_h as u16,
+    }
+}
+
+/// Mutable planar I420 destination canvas shared by CPU software encoders (`OpenH264`, `libx264`).
+pub(crate) struct I420Canvas<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub y_plane: &'a mut [u8],
+    pub u_plane: &'a mut [u8],
+    pub v_plane: &'a mut [u8],
+}
+
+/// Performs CPU BT.709 limited-range letterboxing of a linear `SystemMemory` frame
+/// (`Bgra8888`, `Rgba8888`, `Nv12`, or `I420`) into planar I420 buffers in `dst`.
+///
+/// Clears letterbox/pillarbox margins to BT.709 studio black (`Y = 16`, `U = 128`, `V = 128`)
+/// whenever the fitted rectangle does not fill the entire even canvas.
+pub(crate) fn letterbox_into_i420(
+    src_w: u32,
+    src_h: u32,
+    pixel_format: PixelFormat,
+    data: &[u8],
+    stride: u32,
+    dst: &mut I420Canvas<'_>,
+) {
+    let y_stride = dst.width as usize;
+    let uv_stride = (dst.width / 2) as usize;
+    let canvas_h = dst.height as usize;
+    let uv_h = canvas_h / 2;
+    if dst.y_plane.len() < y_stride * canvas_h
+        || dst.u_plane.len() < uv_stride * uv_h
+        || dst.v_plane.len() < uv_stride * uv_h
+    {
+        return;
+    }
+
+    if src_w == 0 || src_h == 0 {
+        dst.y_plane.fill(16);
+        dst.u_plane.fill(128);
+        dst.v_plane.fill(128);
+        return;
+    }
+
+    let lb = compute_letterbox_rect(src_w, src_h, dst.width, dst.height);
+    let dst_x0 = usize::from(lb.x);
+    let dst_y0 = usize::from(lb.y);
+    let dst_w = usize::from(lb.width);
+    let dst_h = usize::from(lb.height);
+
+    if dst_w < y_stride || dst_h < canvas_h {
+        dst.y_plane.fill(16);
+        dst.u_plane.fill(128);
+        dst.v_plane.fill(128);
+    }
+
+    match pixel_format {
+        PixelFormat::Nv12 => {
+            let src_y_stride = stride.max(src_w) as usize;
+            let src_uv_base = src_y_stride * (src_h as usize);
+            for dy in 0..dst_h {
+                let sy = (dy * src_h as usize) / dst_h.max(1);
+                let src_row = sy * src_y_stride;
+                let dst_row = (dst_y0 + dy) * y_stride;
+                for dx in 0..dst_w {
+                    let sx = (dx * src_w as usize) / dst_w.max(1);
+                    if let Some(&yv) = data.get(src_row + sx) {
+                        dst.y_plane[dst_row + dst_x0 + dx] = yv;
+                    }
+                }
+            }
+            for dy in (0..dst_h).step_by(2) {
+                let sy = ((dy * src_h as usize) / dst_h.max(1)) / 2;
+                let src_row = src_uv_base + sy * src_y_stride;
+                let dst_row = ((dst_y0 + dy) / 2) * uv_stride;
+                for dx in (0..dst_w).step_by(2) {
+                    let sx = ((dx * src_w as usize) / dst_w.max(1)) & !1;
+                    if src_row + sx + 1 < data.len() {
+                        let uv_idx = dst_row + (dst_x0 + dx) / 2;
+                        dst.u_plane[uv_idx] = data[src_row + sx];
+                        dst.v_plane[uv_idx] = data[src_row + sx + 1];
+                    }
+                }
+            }
+        }
+        PixelFormat::I420 => {
+            let src_y_stride = stride.max(src_w) as usize;
+            let src_uv_stride = (src_y_stride / 2).max((src_w as usize).div_ceil(2));
+            let src_u_base = src_y_stride * (src_h as usize);
+            let src_v_base = src_u_base + src_uv_stride * (src_h as usize).div_ceil(2);
+            for dy in 0..dst_h {
+                let sy = (dy * src_h as usize) / dst_h.max(1);
+                let src_row = sy * src_y_stride;
+                let dst_row = (dst_y0 + dy) * y_stride;
+                for dx in 0..dst_w {
+                    let sx = (dx * src_w as usize) / dst_w.max(1);
+                    if let Some(&yv) = data.get(src_row + sx) {
+                        dst.y_plane[dst_row + dst_x0 + dx] = yv;
+                    }
+                }
+            }
+            for dy in (0..dst_h).step_by(2) {
+                let sy = ((dy * src_h as usize) / dst_h.max(1)) / 2;
+                let src_u_row = src_u_base + sy * src_uv_stride;
+                let src_v_row = src_v_base + sy * src_uv_stride;
+                let dst_row = ((dst_y0 + dy) / 2) * uv_stride;
+                for dx in (0..dst_w).step_by(2) {
+                    let sx = ((dx * src_w as usize) / dst_w.max(1)) / 2;
+                    let uv_idx = dst_row + (dst_x0 + dx) / 2;
+                    if let Some(&u) = data.get(src_u_row + sx) {
+                        dst.u_plane[uv_idx] = u;
+                    }
+                    if let Some(&v) = data.get(src_v_row + sx) {
+                        dst.v_plane[uv_idx] = v;
+                    }
+                }
+            }
+        }
+        _ => {
+            let src_stride = stride.max(src_w * 4) as usize;
+            let is_rgba = pixel_format == PixelFormat::Rgba8888;
+            for dy in 0..dst_h {
+                let sy = (dy * src_h as usize) / dst_h.max(1);
+                let src_row = sy * src_stride;
+                let dst_y_row = (dst_y0 + dy) * y_stride;
+                let dst_uv_row = ((dst_y0 + dy) / 2) * uv_stride;
+                let write_uv = (dy & 1) == 0;
+                for dx in 0..dst_w {
+                    let sx = (dx * src_w as usize) / dst_w.max(1);
+                    let px = src_row + sx * 4;
+                    if px + 3 >= data.len() {
+                        continue;
+                    }
+                    let (r, g, b) = if is_rgba {
+                        (
+                            i32::from(data[px]),
+                            i32::from(data[px + 1]),
+                            i32::from(data[px + 2]),
+                        )
+                    } else {
+                        (
+                            i32::from(data[px + 2]),
+                            i32::from(data[px + 1]),
+                            i32::from(data[px]),
+                        )
+                    };
+                    let y_val =
+                        (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
+                    dst.y_plane[dst_y_row + dst_x0 + dx] = y_val;
+                    if write_uv && (dx & 1) == 0 {
+                        let uv_idx = dst_uv_row + (dst_x0 + dx) / 2;
+                        dst.u_plane[uv_idx] =
+                            (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+                        dst.v_plane[uv_idx] =
+                            (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -384,9 +575,9 @@ pub fn normalize_annex_b_to_avcc(annex_b: &[u8]) -> Result<NormalizedAvccAu, Cor
 }
 
 /// Unified H.264 encoder trait implemented by VA-API (`renderD128`), Cisco `libopenh264.so.8`,
-/// and the NVENC no-op stub.
+/// runtime-loaded `libx264` (`x264-dlopen` feature), and the NVENC no-op stub.
 pub trait H264VideoEncoder: Send {
-    /// Returns the active patent-clean Linux encoder backend.
+    /// Returns the active Linux encoder backend.
     fn backend(&self) -> LinuxCodecBackend;
 
     /// Returns a concise human-readable encoder/driver label for UI telemetry badges.
@@ -395,6 +586,7 @@ pub trait H264VideoEncoder: Send {
             LinuxCodecBackend::VaApiHardware => "VA-API Hardware".to_string(),
             LinuxCodecBackend::NvencHardware => "NVENC Hardware".to_string(),
             LinuxCodecBackend::CiscoOpenH264Fallback => "Cisco OpenH264".to_string(),
+            LinuxCodecBackend::X264Fallback => "libx264 Software".to_string(),
         }
     }
 
@@ -403,6 +595,11 @@ pub trait H264VideoEncoder: Send {
 
     /// Returns the latest active ISO/IEC 14496-15 `avcC` decoder configuration record, if ready.
     fn avcc_record(&self) -> Option<&[u8]>;
+
+    /// Updates the target encoding bitrate dynamically if supported by the active backend.
+    fn update_bitrate(&mut self, _bitrate_bps: u32) -> Result<(), CoreError> {
+        Ok(())
+    }
 
     /// Imports/converts `frame` (even or odd dimensions) into the fixed even canvas and encodes an
     /// H.264 AVCC access unit.
@@ -438,7 +635,21 @@ pub trait H264VideoEncoder: Send {
     ) -> Result<Option<EncodedAccessUnit>, CoreError>;
 }
 
-/// Creates the highest-priority available patent-clean H.264 encoder on this Linux host.
+#[cfg(feature = "x264-dlopen")]
+fn open_x264_encoder(cfg: EncoderConfig) -> Result<Box<dyn H264VideoEncoder>, CoreError> {
+    Ok(Box::new(x264::X264Encoder::open(cfg)?))
+}
+
+#[cfg(not(feature = "x264-dlopen"))]
+fn open_x264_encoder(_cfg: EncoderConfig) -> Result<Box<dyn H264VideoEncoder>, CoreError> {
+    Err(CoreError::Unsupported(
+        "libx264 runtime fallback is disabled at compile time (enable 'x264-dlopen' feature)"
+            .to_string(),
+    ))
+}
+
+/// Creates the highest-priority available H.264 encoder on this Linux host
+/// (`Auto`: `VA-API` -> `Cisco OpenH264` -> runtime-loaded `libx264`).
 pub fn create_h264_encoder(
     pref: EncoderPreference,
     cfg: EncoderConfig,
@@ -446,14 +657,18 @@ pub fn create_h264_encoder(
     match pref {
         EncoderPreference::VaApi => Ok(Box::new(vaapi::VaApiEncoder::open(cfg)?)),
         EncoderPreference::OpenH264 => Ok(Box::new(openh264::OpenH264Encoder::open(cfg)?)),
+        EncoderPreference::X264 => open_x264_encoder(cfg),
         EncoderPreference::Nvenc => Ok(Box::new(nvenc::NvencStubEncoder::open(cfg)?)),
         EncoderPreference::Auto => match vaapi::VaApiEncoder::open(cfg) {
             Ok(enc) => Ok(Box::new(enc)),
-            Err(va_err) => openh264::OpenH264Encoder::open(cfg).map(|e| Box::new(e) as Box<dyn H264VideoEncoder>).map_err(|sw_err| {
-                CoreError::Encode(format!(
-                    "no H.264 encoder available (VA-API failed: {va_err}; OpenH264 failed: {sw_err})"
-                ))
-            }),
+            Err(va_err) => match openh264::OpenH264Encoder::open(cfg) {
+                Ok(enc) => Ok(Box::new(enc)),
+                Err(oh_err) => open_x264_encoder(cfg).map_err(|x264_err| {
+                    CoreError::Encode(format!(
+                        "no H.264 encoder available (VA-API failed: {va_err}; OpenH264 failed: {oh_err}; libx264 failed: {x264_err})"
+                    ))
+                }),
+            },
         },
     }
 }
@@ -605,5 +820,163 @@ mod tests {
         expected.extend_from_slice(&(compact_vcl.len() as u32).to_be_bytes());
         expected.extend_from_slice(&compact_vcl);
         assert_eq!(norm.avcc_payload, expected);
+    }
+
+    #[test]
+    fn test_letterbox_into_i420_bgra_and_nv12_studio_black_borders() {
+        let canvas_w = 64u32;
+        let canvas_h = 36u32;
+        let mut y = vec![0u8; (canvas_w * canvas_h) as usize];
+        let mut u = vec![0u8; ((canvas_w / 2) * (canvas_h / 2)) as usize];
+        let mut v = vec![0u8; ((canvas_w / 2) * (canvas_h / 2)) as usize];
+
+        // Portrait 18x36 white BGRA source -> pillarboxed left/right with studio black (Y=16, U=V=128)
+        let src_w = 18u32;
+        let src_h = 36u32;
+        let bgra = vec![255u8; (src_w * src_h * 4) as usize];
+        {
+            let mut canvas = I420Canvas {
+                width: canvas_w,
+                height: canvas_h,
+                y_plane: &mut y,
+                u_plane: &mut u,
+                v_plane: &mut v,
+            };
+            letterbox_into_i420(
+                src_w,
+                src_h,
+                PixelFormat::Bgra8888,
+                &bgra,
+                src_w * 4,
+                &mut canvas,
+            );
+        }
+        // Left margin pixel (0, 0) must be BT.709 studio black
+        assert_eq!(y[0], 16);
+        assert_eq!(u[0], 128);
+        assert_eq!(v[0], 128);
+        // Center pixel (32, 18) must be BT.709 peak white (Y=235, neutral chroma U/V ~ 128)
+        assert_eq!(y[(18 * canvas_w + 32) as usize], 235);
+        assert!((127..=128).contains(&u[(9 * (canvas_w / 2) + 16) as usize]));
+        assert_eq!(v[(9 * (canvas_w / 2) + 16) as usize], 128);
+
+        // NV12 full-canvas fill (64x36) copies Y/U/V cleanly
+        let mut nv12 = vec![0u8; (canvas_w * canvas_h * 3 / 2) as usize];
+        nv12[..(canvas_w * canvas_h) as usize].fill(140);
+        for chunk in nv12[(canvas_w * canvas_h) as usize..]
+            .as_chunks_mut::<2>()
+            .0
+        {
+            chunk[0] = 90;
+            chunk[1] = 170;
+        }
+        {
+            let mut canvas = I420Canvas {
+                width: canvas_w,
+                height: canvas_h,
+                y_plane: &mut y,
+                u_plane: &mut u,
+                v_plane: &mut v,
+            };
+            letterbox_into_i420(
+                canvas_w,
+                canvas_h,
+                PixelFormat::Nv12,
+                &nv12,
+                canvas_w,
+                &mut canvas,
+            );
+        }
+        assert!(y.iter().all(|&p| p == 140));
+        assert!(u.iter().all(|&p| p == 90));
+        assert!(v.iter().all(|&p| p == 170));
+    }
+
+    #[test]
+    fn test_x264_preference_and_feature_gate_behavior() {
+        let cfg = EncoderConfig {
+            width: 320,
+            height: 192,
+            fps: 30,
+            bitrate_bps: 1_500_000,
+            gop_size: 30,
+        };
+        let diag = probe_x264_diagnostics();
+        #[cfg(feature = "x264-dlopen")]
+        {
+            match create_h264_encoder(EncoderPreference::X264, cfg) {
+                Ok(enc) => {
+                    assert!(diag.available);
+                    assert_eq!(enc.backend(), LinuxCodecBackend::X264Fallback);
+                    assert_eq!(enc.driver_label(), "libx264 Software");
+                    assert_eq!(enc.canvas_dimensions(), (320, 192));
+                }
+                Err(_) => {
+                    assert!(!diag.available);
+                }
+            }
+        }
+        #[cfg(not(feature = "x264-dlopen"))]
+        {
+            assert!(!diag.available);
+            assert!(diag.library_name.is_none());
+            assert!(diag.api_build.is_none());
+            let err = match create_h264_encoder(EncoderPreference::X264, cfg) {
+                Ok(_) => panic!("x264 preference must fail when x264-dlopen feature is disabled"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(err, CoreError::Unsupported(_)),
+                "expected CoreError::Unsupported, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_auto_encoder_fallback_selects_highest_available_backend() {
+        let cfg = EncoderConfig {
+            width: 320,
+            height: 192,
+            fps: 30,
+            bitrate_bps: 1_500_000,
+            gop_size: 30,
+        };
+        let va = vaapi::probe_vaapi_diagnostics();
+        let oh = openh264::probe_openh264_diagnostics();
+        let x264 = probe_x264_diagnostics();
+
+        if !va.available && !oh.available && !x264.available {
+            return;
+        }
+
+        let mut enc = create_h264_encoder(EncoderPreference::Auto, cfg)
+            .expect("Auto encoder must succeed when at least one backend is available");
+
+        if !va.available && !oh.available && x264.available {
+            assert_eq!(
+                enc.backend(),
+                LinuxCodecBackend::X264Fallback,
+                "Auto must fall back to libx264 when VA-API and OpenH264 are unavailable"
+            );
+        }
+
+        let w = 320u32;
+        let h = 192u32;
+        let bgra = vec![0x80u8; (w * h * 4) as usize];
+        let frame = CapturedVideoFrame {
+            sequence: 0,
+            width: w,
+            height: h,
+            pts_ns: 0,
+            pixel_format: PixelFormat::Bgra8888,
+            buffer: VideoInputBuffer::SystemMemory {
+                data: bgra,
+                stride: w * 4,
+            },
+        };
+        let au = enc.encode_frame(&frame, true).expect("Auto IDR encode");
+        assert!(au.is_keyframe);
+        assert!(au.avcc_record.is_some());
+        assert!(!au.avcc_payload.is_empty());
     }
 }

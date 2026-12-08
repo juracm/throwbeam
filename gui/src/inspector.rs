@@ -903,7 +903,7 @@ pub fn format_pipeline_badge_for(snap: &InspectorSnapshot, locale: Locale) -> Co
             };
             Cow::Owned(format!("{path} → {}", snap.encoder_label))
         }
-        Some(LinuxCodecBackend::CiscoOpenH264Fallback) => {
+        Some(LinuxCodecBackend::CiscoOpenH264Fallback) | Some(LinuxCodecBackend::X264Fallback) => {
             Cow::Owned(format!("MemFd → {}", snap.encoder_label))
         }
         Some(LinuxCodecBackend::NvencHardware) => {
@@ -1936,6 +1936,11 @@ mod tests {
         snap.encoder_label = "Cisco OpenH264".to_string();
         snap.telemetry.capture_is_dmabuf = false;
         assert_eq!(format_pipeline_badge(&snap), "MemFd → Cisco OpenH264");
+
+        snap.backend = Some(LinuxCodecBackend::X264Fallback);
+        snap.encoder_label = "libx264 Software".to_string();
+        snap.telemetry.capture_is_dmabuf = false;
+        assert_eq!(format_pipeline_badge(&snap), "MemFd → libx264 Software");
 
         snap.backend = Some(LinuxCodecBackend::NvencHardware);
         snap.encoder_label = "NVIDIA NVENC H.264".to_string();

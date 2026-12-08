@@ -391,16 +391,18 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     "--encoder" => {
                         i += 1;
                         let val = args.get(i).ok_or_else(|| {
-                            "--encoder requires 'auto', 'vaapi', 'openh264', or 'nvenc'".to_string()
+                            "--encoder requires 'auto', 'vaapi', 'openh264', 'x264', or 'nvenc'"
+                                .to_string()
                         })?;
                         encoder = match val.to_ascii_lowercase().as_str() {
                             "auto" => EncoderPreference::Auto,
                             "vaapi" => EncoderPreference::VaApi,
                             "openh264" => EncoderPreference::OpenH264,
+                            "x264" | "libx264" => EncoderPreference::X264,
                             "nvenc" => EncoderPreference::Nvenc,
                             _ => {
                                 return Err(format!(
-                                    "invalid --encoder '{val}': expected auto|vaapi|openh264|nvenc"
+                                    "invalid --encoder '{val}': expected auto|vaapi|openh264|x264|nvenc"
                                 ));
                             }
                         };
@@ -568,7 +570,7 @@ SUBCOMMANDS:
                     unprivileged NTP/PTP TimeAnnounce (0xD4/0xD7), and stream a synthetic H.264
                     streamType=110 test pattern with clean Dual TEARDOWN
     cast            Zero-copy Wayland/PipeWire screen & per-app audio casting via
-                    VA-API (renderD128) / OpenH264 hardware/software pipeline
+                    VA-API (renderD128) / OpenH264 / libx264 hardware/software pipeline
     audio-targets   List active PipeWire Stream/Output/Audio nodes for --audio-app isolation
     doctor          Collect a privacy-redacted Linux host diagnostic report (--bundle / --json)
 
@@ -586,7 +588,7 @@ CAST OPTIONS:
         --virtual <WxH[@Hz]>     Create virtual extended display (e.g. 1920x1080@60)
         --audio-app <TARGET>     Per-app audio isolation: <name>, <pid>, or 'none' (default: system mix)
         --fps <N>                Target frame rate 1..60 (default: 60)
-        --encoder <BACKEND>      Encoder preference: 'auto' (default), 'vaapi', 'openh264', 'nvenc'
+        --encoder <BACKEND>      Encoder preference: 'auto' (default), 'vaapi', 'openh264', 'x264', 'nvenc'
     -d, --duration-secs <N>      Optional stream duration in seconds (default: until Ctrl-C)
         --no-restore-token       Force interactive Wayland portal picker (ignore saved restore_token)
         --tv-boost               Apply optional +4.5 dB TV loudness makeup boost (default: pure 0 dB bit-exact)
@@ -3102,6 +3104,19 @@ mod tests {
             parse_cli_args(&nvenc_args).expect("parse nvenc encoder arg"),
             CliCommand::Cast {
                 encoder: EncoderPreference::Nvenc,
+                ..
+            }
+        ));
+
+        let x264_args = vec![
+            "cast".to_string(),
+            "--encoder".to_string(),
+            "x264".to_string(),
+        ];
+        assert!(matches!(
+            parse_cli_args(&x264_args).expect("parse x264 encoder arg"),
+            CliCommand::Cast {
+                encoder: EncoderPreference::X264,
                 ..
             }
         ));

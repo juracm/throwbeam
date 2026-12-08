@@ -3,8 +3,8 @@
 
 //! Privacy-safe Linux host diagnostics and deterministic PII/secret scrubbing.
 //!
-//! Collects Wayland/D-Bus session health, PipeWire versions, DRM render nodes, VA-API and
-//! OpenH264 capabilities, Wi-Fi RSSI metrics, and persisted-state presence into a
+//! Collects Wayland/D-Bus session health, PipeWire versions, DRM render nodes, VA-API,
+//! OpenH264, and libx264 capabilities, Wi-Fi RSSI metrics, and persisted-state presence into a
 //! [`DoctorReport`], scrubbing hostnames, usernames, home paths, private LAN IPs, MAC
 //! addresses, `.local` mDNS names, and cryptographic secrets before display or export.
 
@@ -18,6 +18,7 @@ use throwbeam_core::{CaptureTargetMode, CredentialVault};
 
 use crate::encoder::openh264::{probe_openh264_diagnostics, OpenH264Diagnostics};
 use crate::encoder::vaapi::{probe_vaapi_diagnostics, VaApiDiagnostics};
+use crate::encoder::{probe_x264_diagnostics, X264Diagnostics};
 use crate::portal::PortalRestoreTokenStore;
 use crate::WifiLinkMetrics;
 
@@ -34,6 +35,7 @@ pub struct DoctorReport {
     pub dri_render_nodes: Vec<String>,
     pub vaapi: VaApiDiagnostics,
     pub openh264: OpenH264Diagnostics,
+    pub x264: X264Diagnostics,
     pub status_notifier_watcher_available: bool,
     pub wifi: WifiDiagnostics,
     pub state_presence: StatePresenceDiagnostics,
@@ -166,6 +168,7 @@ pub async fn collect_doctor_report() -> DoctorReport {
 
     let vaapi = probe_vaapi_diagnostics();
     let openh264 = probe_openh264_diagnostics();
+    let x264 = probe_x264_diagnostics();
 
     let wifi_raw = WifiLinkMetrics::read_from_proc();
     let wifi = WifiDiagnostics {
@@ -228,6 +231,7 @@ pub async fn collect_doctor_report() -> DoctorReport {
             error: vaapi.error.map(|e| scrub_sensitive_text(&e)),
         },
         openh264,
+        x264,
         status_notifier_watcher_available,
         wifi,
         state_presence: StatePresenceDiagnostics {
@@ -361,6 +365,15 @@ impl DoctorReport {
                 .as_deref()
                 .map(|n| format!(" ({n})"))
                 .unwrap_or_default()
+        ));
+        let x264_detail = match (self.x264.library_name.as_deref(), self.x264.api_build) {
+            (Some(lib), Some(build)) => format!(" ({lib}, build {build})"),
+            (Some(lib), None) => format!(" ({lib})"),
+            _ => String::new(),
+        };
+        out.push_str(&format!(
+            "  libx264 Fallback      : {}{}\n",
+            self.x264.available, x264_detail
         ));
 
         out.push_str("\n[Wireless & Persisted State]\n");
@@ -854,6 +867,8 @@ Safe: 127.0.0.1:7000 and 1920x1080@60 VAEntrypointEncSliceLP";
         assert!(bundle.contains("ThrowBeam Version : v"));
         assert!(!bundle.to_ascii_lowercase().contains("airplay"));
         assert!(bundle.contains("VA-API Available"));
+        assert!(bundle.contains("OpenH264 Fallback"));
+        assert!(bundle.contains("libx264 Fallback"));
         assert!(bundle.contains("PipeWire"));
     }
 }

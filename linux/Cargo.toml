@@ -11,7 +11,13 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "ThrowBeam Linux platform layer: ashpd Wayland ScreenCast, PipeWire DMA-BUF/audio isolation, VA-API/OpenH264 encoding, and /proc/net/wireless RSSI adaptation"
+description = "ThrowBeam Linux platform layer: ashpd Wayland ScreenCast, PipeWire DMA-BUF/audio isolation, VA-API/OpenH264/libx264 encoding, and /proc/net/wireless RSSI adaptation"
+
+[features]
+default = ["x264-dlopen"]
+# Enable runtime `dlopen` fallback to system/Flatpak `libx264` (GPLv2+).
+# Disable with `--no-default-features` for non-GPL builds (VA-API + Cisco OpenH264 only).
+x264-dlopen = []
 
 [dependencies]
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "wayland", "screencast"] }

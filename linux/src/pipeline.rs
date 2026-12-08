@@ -267,8 +267,8 @@ pub struct LinuxCastPipeline {
 
 impl LinuxCastPipeline {
     /// Opens the Wayland ScreenCast portal, initializes the highest-priority H.264 encoder
-    /// (`VA-API EncSliceLP` -> `libopenh264.so.8`), and starts PipeWire video + optional audio
-    /// capture threads sharing `clock_base`.
+    /// (`VA-API EncSliceLP` -> `libopenh264.so.8` -> runtime-loaded `libx264`), and starts
+    /// PipeWire video + optional audio capture threads sharing `clock_base`.
     pub async fn start(
         cfg: LinuxCastPipelineConfig,
         window_id: Option<WindowIdentifier>,

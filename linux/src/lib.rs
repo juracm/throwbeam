@@ -17,9 +17,10 @@
 //!   completion return so `.process()` never blocks on encoding.
 //! - [`pw_audio`]: PipeWire per-application audio isolation and ephemeral virtual sink capture
 //!   producing `44.1 kHz` / `48 kHz` stereo frames aligned to AirPlay 2 ALAC/PCM quanta.
-//! - [`encoder`]: Patent-clean H.264 encoding via runtime-loaded `libva-drm.so.2` VA-API
-//!   (`VAEntrypointEncSliceLP`/`VAEntrypointEncSlice` + GPU VPP letterboxing) and BSD-licensed
-//!   Cisco `libopenh264.so.8` software fallback, normalized to 4-byte AVCC access units.
+//! - [`encoder`]: H.264 encoding via runtime-loaded `libva-drm.so.2` VA-API
+//!   (`VAEntrypointEncSliceLP`/`VAEntrypointEncSlice` + GPU VPP letterboxing), BSD-licensed
+//!   Cisco `libopenh264.so.8` software fallback, and optional runtime-loaded `libx264`
+//!   (`x264-dlopen` feature), normalized to 4-byte AVCC access units.
 //! - [`pipeline`]: End-to-end [`LinuxCastPipeline`] tying capture, encoding, static-screen
 //!   keepalives, hot-swapping, and [`EngineTelemetry`] together over `TokioAirPlay2Client`.
 //! - [`clock`]: Shared `CLOCK_MONOTONIC` nanosecond epoch ([`MonotonicClockBase`]) isolating
@@ -29,10 +30,10 @@
 //!
 //! # Safety Policy
 //!
-//! All FFI calls (`libc`, PipeWire raw buffers, runtime-loaded `libva`/`libva-drm`, and
-//! `libopenh264`) are explicitly isolated and audited with `// SAFETY:` invariants under
-//! `#![deny(unsafe_op_in_unsafe_fn)]`, `#![deny(clippy::undocumented_unsafe_blocks)]`, and
-//! `#![deny(clippy::missing_safety_doc)]`.
+//! All FFI calls (`libc`, PipeWire raw buffers, runtime-loaded `libva`/`libva-drm`,
+//! `libopenh264`, and optional `libx264`) are explicitly isolated and audited with `// SAFETY:`
+//! invariants under `#![deny(unsafe_op_in_unsafe_fn)]`,
+//! `#![deny(clippy::undocumented_unsafe_blocks)]`, and `#![deny(clippy::missing_safety_doc)]`.
 
 #![deny(clippy::unwrap_used)]
 #![cfg_attr(not(test), deny(clippy::expect_used))]
@@ -67,9 +68,9 @@ pub use doctor::{
 pub use encoder::openh264::{probe_openh264_diagnostics, OpenH264Diagnostics};
 pub use encoder::vaapi::{probe_vaapi_diagnostics, VaApiDiagnostics};
 pub use encoder::{
-    compute_letterbox_rect, create_h264_encoder, normalize_annex_b_to_avcc, CapturedVideoFrame,
-    DmaBufPlane, EncodedAccessUnit, EncoderConfig, EncoderPreference, H264VideoEncoder,
-    LetterboxRect, NormalizedAvccAu, VideoInputBuffer,
+    compute_letterbox_rect, create_h264_encoder, normalize_annex_b_to_avcc, probe_x264_diagnostics,
+    CapturedVideoFrame, DmaBufPlane, EncodedAccessUnit, EncoderConfig, EncoderPreference,
+    H264VideoEncoder, LetterboxRect, NormalizedAvccAu, VideoInputBuffer, X264Diagnostics,
 };
 pub use pipeline::{
     EngineTelemetry, EngineTelemetrySnapshot, LinuxCastPipeline, LinuxCastPipelineConfig,
@@ -204,7 +205,7 @@ impl WifiLinkMetrics {
     }
 }
 
-/// Patent-clean Linux H.264 encoder backend (zero bundled `x264` / `x265` / `fdk-aac`).
+/// Linux H.264 encoder backend (zero bundled H.264 codec binaries; runtime `dlopen` only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LinuxCodecBackend {
     /// Direct `libva` VA-API hardware encoder (`/dev/dri/renderD128` Intel / AMD).
@@ -213,9 +214,11 @@ pub enum LinuxCodecBackend {
     NvencHardware,
     /// Runtime-loaded Cisco pre-compiled BSD-licensed `libopenh264.so.8` software fallback.
     CiscoOpenH264Fallback,
+    /// Runtime-loaded `libx264` (`X264_BUILD` 165/164/163) software fallback (`x264-dlopen` feature).
+    X264Fallback,
 }
 
-/// Probes available patent-clean H.264 encoders on the current Linux host.
+/// Probes available H.264 encoders on the current Linux host.
 pub fn probe_linux_h264_backends() -> Vec<LinuxCodecBackend> {
     let mut backends = Vec::new();
     for node in ["/dev/dri/renderD128", "/dev/dri/renderD129"] {
@@ -235,6 +238,9 @@ pub fn probe_linux_h264_backends() -> Vec<LinuxCodecBackend> {
         }
     }
     backends.push(LinuxCodecBackend::CiscoOpenH264Fallback);
+    if probe_x264_diagnostics().available {
+        backends.push(LinuxCodecBackend::X264Fallback);
+    }
     backends
 }
 
