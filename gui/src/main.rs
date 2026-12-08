@@ -973,10 +973,15 @@ impl ThrowBeamApp {
             async move {
                 let sni_present = is_status_notifier_watcher_available().await;
                 let handle = if sni_present {
-                    spawn_tray_service(tray_cmd_tx, locale)
-                        .await
-                        .ok()
-                        .map(|h| TrayHandle(Arc::new(h)))
+                    match spawn_tray_service(tray_cmd_tx, locale).await {
+                        Ok(h) => Some(TrayHandle(Arc::new(h))),
+                        Err(err) => {
+                            eprintln!(
+                                "[ThrowBeam] Tray service unavailable ({err}); opening Control Sheet directly."
+                            );
+                            None
+                        }
+                    }
                 } else {
                     None
                 };

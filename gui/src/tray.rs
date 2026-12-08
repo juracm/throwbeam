@@ -1,6 +1,8 @@
 // Copyright (c) 2026 juracm
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::ffi::OsStr;
+use std::path::Path;
 use std::sync::Arc;
 
 use ksni::menu::{Disposition, StandardItem, SubMenu};
@@ -526,13 +528,60 @@ impl Tray for ThrowBeamTray {
     }
 }
 
+/// Returns `true` when sandbox markers indicate that requesting a well-known D-Bus name
+/// (`org.kde.StatusNotifierItem-<pid>-<id>`) will be denied by a D-Bus filter proxy
+/// (such as Flatpak's `xdg-dbus-proxy` or Snap confinement).
+fn detect_sandboxed_dbus_env(
+    flatpak_info_exists: bool,
+    flatpak_id: Option<&OsStr>,
+    snap: Option<&OsStr>,
+    snap_name: Option<&OsStr>,
+) -> bool {
+    let non_empty = |value: Option<&OsStr>| {
+        value.is_some_and(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()))
+    };
+    flatpak_info_exists || non_empty(flatpak_id) || non_empty(snap) || non_empty(snap_name)
+}
+
+/// Checks whether the current process is running inside a Flatpak or Snap sandbox where
+/// `ksni` must register using its unique D-Bus bus name (`disable_dbus_name(true)`).
+fn is_sandboxed_dbus_env() -> bool {
+    detect_sandboxed_dbus_env(
+        Path::new("/.flatpak-info").exists(),
+        std::env::var_os("FLATPAK_ID").as_deref(),
+        std::env::var_os("SNAP").as_deref(),
+        std::env::var_os("SNAP_NAME").as_deref(),
+    )
+}
+
 /// Spawns the `ksni` StatusNotifierItem service on the current Tokio runtime.
+///
+/// Inside Flatpak/Snap sandboxes, `xdg-dbus-proxy` blocks `RequestName` for well-known
+/// `org.kde.StatusNotifierItem-<pid>-<id>` names when only
+/// `--talk-name=org.kde.StatusNotifierWatcher` is granted, so we register directly via the
+/// unique D-Bus bus name (`disable_dbus_name(true)`). On unsandboxed hosts, we first request
+/// the spec-compliant well-known name and automatically fall back to `disable_dbus_name(true)`
+/// if a restricted D-Bus policy rejects well-known name ownership.
 pub async fn spawn_tray_service(
     cmd_tx: mpsc::UnboundedSender<TrayCommand>,
     locale: Locale,
 ) -> Result<ksni::Handle<ThrowBeamTray>, ksni::Error> {
-    let tray = ThrowBeamTray::new(cmd_tx, locale);
-    tray.spawn().await
+    if is_sandboxed_dbus_env() {
+        return ThrowBeamTray::new(cmd_tx, locale)
+            .disable_dbus_name(true)
+            .spawn()
+            .await;
+    }
+
+    match ThrowBeamTray::new(cmd_tx.clone(), locale).spawn().await {
+        Ok(handle) => Ok(handle),
+        Err(_) => {
+            ThrowBeamTray::new(cmd_tx, locale)
+                .disable_dbus_name(true)
+                .spawn()
+                .await
+        }
+    }
 }
 
 // ============================================================================
@@ -1764,6 +1813,150 @@ mod tests {
             assert!(
                 found_active,
                 "active locale indicator '{active_lang}' missing for {loc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_detect_sandboxed_dbus_env() {
+        assert!(!detect_sandboxed_dbus_env(false, None, None, None));
+        assert!(!detect_sandboxed_dbus_env(
+            false,
+            Some(OsStr::new("")),
+            Some(OsStr::new("")),
+            Some(OsStr::new("")),
+        ));
+        assert!(!detect_sandboxed_dbus_env(
+            false,
+            Some(OsStr::new("   ")),
+            Some(OsStr::new("\t")),
+            Some(OsStr::new("\n ")),
+        ));
+
+        assert!(detect_sandboxed_dbus_env(true, None, None, None));
+        assert!(detect_sandboxed_dbus_env(
+            false,
+            Some(OsStr::new("com.throwbeam.ThrowBeam")),
+            None,
+            None,
+        ));
+        assert!(detect_sandboxed_dbus_env(
+            true,
+            Some(OsStr::new("com.throwbeam.ThrowBeam")),
+            None,
+            None,
+        ));
+        assert!(detect_sandboxed_dbus_env(
+            false,
+            None,
+            Some(OsStr::new("/snap/throwbeam/1")),
+            None,
+        ));
+        assert!(detect_sandboxed_dbus_env(
+            false,
+            None,
+            None,
+            Some(OsStr::new("throwbeam")),
+        ));
+        assert!(detect_sandboxed_dbus_env(
+            false,
+            Some(OsStr::new("")),
+            Some(OsStr::new("/snap/throwbeam/1")),
+            Some(OsStr::new("")),
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live xdg-dbus-proxy --filter --talk=org.kde.StatusNotifierWatcher on DBUS_SESSION_BUS_ADDRESS"]
+    async fn test_live_xdg_dbus_proxy_tray_registration() {
+        use std::collections::BTreeSet;
+        use std::process::Command;
+        use std::time::Duration;
+
+        fn query_registered_sni_items() -> (String, BTreeSet<String>) {
+            let output = Command::new("busctl")
+                .args([
+                    "--user",
+                    "get-property",
+                    "org.kde.StatusNotifierWatcher",
+                    "/StatusNotifierWatcher",
+                    "org.kde.StatusNotifierWatcher",
+                    "RegisteredStatusNotifierItems",
+                ])
+                .output()
+                .expect("busctl should execute");
+            assert!(
+                output.status.success(),
+                "busctl failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let mut items = BTreeSet::new();
+            let mut rest = raw.as_str();
+            while let Some(start) = rest.find('"') {
+                rest = &rest[start + 1..];
+                if let Some(end) = rest.find('"') {
+                    items.insert(rest[..end].to_string());
+                    rest = &rest[end + 1..];
+                } else {
+                    break;
+                }
+            }
+            (raw, items)
+        }
+
+        assert!(
+            throwbeam_linux::is_status_notifier_watcher_available().await,
+            "org.kde.StatusNotifierWatcher must be reachable through xdg-dbus-proxy"
+        );
+
+        // 1. Prove the bug: requesting a well-known StatusNotifierItem name fails under xdg-dbus-proxy.
+        let (tx_fail, _rx_fail) = mpsc::unbounded_channel();
+        let well_known_err = ThrowBeamTray::new(tx_fail, Locale::En)
+            .spawn()
+            .await
+            .err()
+            .expect("well-known RequestName must be denied by xdg-dbus-proxy");
+        eprintln!(
+            "[xdg-dbus-proxy proof] well-known RequestName rejected as expected: {well_known_err}"
+        );
+
+        let (before_raw, before_items) = query_registered_sni_items();
+        eprintln!("[xdg-dbus-proxy proof] SNI items BEFORE: {before_raw}");
+
+        // 2. Prove the fix: spawn_tray_service registers a unique bus name (`:1.<n>`) with StatusNotifierWatcher.
+        let (tx_ok, _rx_ok) = mpsc::unbounded_channel();
+        let handle = spawn_tray_service(tx_ok, Locale::En)
+            .await
+            .expect("spawn_tray_service must succeed through xdg-dbus-proxy");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let (during_raw, during_items) = query_registered_sni_items();
+        eprintln!("[xdg-dbus-proxy proof] SNI items DURING: {during_raw}");
+        let added: Vec<String> = during_items.difference(&before_items).cloned().collect();
+        eprintln!("[xdg-dbus-proxy proof] Newly registered SNI items: {added:?}");
+
+        // Clean shutdown before assertions so we never leak a tray icon even if an assertion fails.
+        // Ubuntu AppIndicator debounces indicator teardown by 500 ms after `NameOwnerChanged`.
+        handle.shutdown().await;
+        let (mut after_raw, mut after_items) = query_registered_sni_items();
+        for _ in 0..20 {
+            if added.iter().all(|name| !after_items.contains(name)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            (after_raw, after_items) = query_registered_sni_items();
+        }
+        eprintln!("[xdg-dbus-proxy proof] SNI items AFTER shutdown: {after_raw}");
+
+        assert!(
+            added.iter().any(|name| name.starts_with(":1.")),
+            "expected a new unique bus name (:1.xxx) in RegisteredStatusNotifierItems, got added={added:?}"
+        );
+        for name in &added {
+            assert!(
+                !after_items.contains(name),
+                "expected temporary SNI item {name} to unregister cleanly after shutdown"
             );
         }
     }
