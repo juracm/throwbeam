@@ -53,6 +53,7 @@ pub mod pw_video;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use throwbeam_core::{
     AudioFormat, AudioFrame, AudioIsolationTarget, AudioSource, CaptureTargetMode, CoreError,
     FrameSource, PixelFormat, VideoFrame, ZeroCopyBufferHandle,
@@ -246,6 +247,7 @@ pub fn probe_linux_h264_backends() -> Vec<LinuxCodecBackend> {
 
 /// Lightweight synchronous PipeWire `FrameSource` adapter (used by trait-level unit tests;
 /// live zero-copy casting uses [`LinuxCastPipeline`] driving `AirPlay2Session` + `TokioAirPlay2Client`).
+#[cfg(test)]
 pub struct LinuxPipeWireFrameSource {
     target_mode: CaptureTargetMode,
     running: bool,
@@ -253,6 +255,7 @@ pub struct LinuxPipeWireFrameSource {
     keyframe_requested: bool,
 }
 
+#[cfg(test)]
 impl LinuxPipeWireFrameSource {
     pub fn new(target_mode: CaptureTargetMode) -> Self {
         Self {
@@ -264,6 +267,7 @@ impl LinuxPipeWireFrameSource {
     }
 }
 
+#[cfg(test)]
 impl FrameSource for LinuxPipeWireFrameSource {
     fn target_mode(&self) -> &CaptureTargetMode {
         &self.target_mode
@@ -318,12 +322,14 @@ impl FrameSource for LinuxPipeWireFrameSource {
 
 /// Lightweight synchronous PipeWire `AudioSource` adapter (live per-app audio capture uses
 /// [`PipeWireAudioCapture`] via [`LinuxCastPipeline`]).
+#[cfg(test)]
 pub struct LinuxPipeWireIsolatedAudioSource {
     isolation_target: AudioIsolationTarget,
     running: bool,
     sequence: u64,
 }
 
+#[cfg(test)]
 impl LinuxPipeWireIsolatedAudioSource {
     pub fn new(isolation_target: AudioIsolationTarget) -> Self {
         Self {
@@ -334,6 +340,7 @@ impl LinuxPipeWireIsolatedAudioSource {
     }
 }
 
+#[cfg(test)]
 impl AudioSource for LinuxPipeWireIsolatedAudioSource {
     fn isolation_target(&self) -> &AudioIsolationTarget {
         &self.isolation_target

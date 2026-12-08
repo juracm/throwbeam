@@ -347,12 +347,17 @@ fn verify_v2_and_build_v3(
 }
 
 /// Transitional synchronous HomeKit HAP Pair-Verify client (`V1`–`V4`).
+#[deprecated(
+    since = "0.1.0",
+    note = "Use sans-I/O AirPlay2Session (with TokioAirPlay2Client) or PairVerifyMachine instead"
+)]
 pub struct PairVerifyClient<'a> {
     pub host: String,
     pub port: u16,
     pub credential: &'a DeviceCredential,
 }
 
+#[allow(deprecated)]
 impl<'a> PairVerifyClient<'a> {
     pub fn new(host: impl Into<String>, port: u16, credential: &'a DeviceCredential) -> Self {
         Self {

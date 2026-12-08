@@ -86,6 +86,12 @@ pub enum TimingProtocolPreference {
     PtpOnly,
 }
 
+/// Environment variable name overriding the default [`TimingProtocolPreference`].
+///
+/// Accepts case-insensitive values recognized by [`TimingProtocolPreference::parse_str`]
+/// (`"auto"`/`"ntp"`, `"ptp"`, `"ntp-only"`, `"ptp-only"`).
+pub const THROWBEAM_TIMING_PROTOCOL_ENV: &str = "THROWBEAM_TIMING_PROTOCOL";
+
 impl TimingProtocolPreference {
     /// Parses a case-insensitive timing preference label (`"auto"`/`"ntp"`, `"ptp"`, `"ntp-only"`, `"ptp-only"`).
     pub fn parse_str(value: &str) -> Option<Self> {
@@ -96,6 +102,20 @@ impl TimingProtocolPreference {
             "ptp-only" => Some(Self::PtpOnly),
             _ => None,
         }
+    }
+
+    /// Resolves a timing protocol preference from an optional string value (such as an environment
+    /// variable), defaulting to [`Self::NtpWithPtpFallback`] when unset, empty, or unrecognized.
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        value
+            .and_then(Self::parse_str)
+            .unwrap_or(Self::NtpWithPtpFallback)
+    }
+
+    /// Reads [`THROWBEAM_TIMING_PROTOCOL_ENV`] (`THROWBEAM_TIMING_PROTOCOL`) from the process
+    /// environment, defaulting to [`Self::NtpWithPtpFallback`] when unset or unrecognized.
+    pub fn from_env() -> Self {
+        Self::from_env_value(std::env::var(THROWBEAM_TIMING_PROTOCOL_ENV).ok().as_deref())
     }
 }
 
@@ -240,5 +260,88 @@ mod tests {
 
         assert_eq!(buf_a, buf_b);
         assert_ne!(buf_a, buf_c);
+    }
+
+    #[test]
+    fn test_timing_protocol_preference_parse_and_env() {
+        assert_eq!(
+            TimingProtocolPreference::parse_str("auto"),
+            Some(TimingProtocolPreference::NtpWithPtpFallback)
+        );
+        assert_eq!(
+            TimingProtocolPreference::parse_str(" NTP "),
+            Some(TimingProtocolPreference::NtpWithPtpFallback)
+        );
+        assert_eq!(
+            TimingProtocolPreference::parse_str("ntp-with-ptp-fallback"),
+            Some(TimingProtocolPreference::NtpWithPtpFallback)
+        );
+        assert_eq!(
+            TimingProtocolPreference::parse_str("PTP"),
+            Some(TimingProtocolPreference::PtpWithNtpFallback)
+        );
+        assert_eq!(
+            TimingProtocolPreference::parse_str("ptp-with-ntp-fallback"),
+            Some(TimingProtocolPreference::PtpWithNtpFallback)
+        );
+        assert_eq!(
+            TimingProtocolPreference::parse_str("ntp-only"),
+            Some(TimingProtocolPreference::NtpOnly)
+        );
+        assert_eq!(
+            TimingProtocolPreference::parse_str("  PTP-ONLY\n"),
+            Some(TimingProtocolPreference::PtpOnly)
+        );
+        assert_eq!(TimingProtocolPreference::parse_str(""), None);
+        assert_eq!(TimingProtocolPreference::parse_str("invalid"), None);
+
+        assert_eq!(
+            TimingProtocolPreference::from_env_value(None),
+            TimingProtocolPreference::NtpWithPtpFallback
+        );
+        assert_eq!(
+            TimingProtocolPreference::from_env_value(Some("bogus")),
+            TimingProtocolPreference::NtpWithPtpFallback
+        );
+        assert_eq!(
+            TimingProtocolPreference::from_env_value(Some("ptp-only")),
+            TimingProtocolPreference::PtpOnly
+        );
+
+        struct EnvRestoreGuard(Option<String>);
+        impl Drop for EnvRestoreGuard {
+            fn drop(&mut self) {
+                match self.0.as_deref() {
+                    Some(prev) => std::env::set_var(THROWBEAM_TIMING_PROTOCOL_ENV, prev),
+                    None => std::env::remove_var(THROWBEAM_TIMING_PROTOCOL_ENV),
+                }
+            }
+        }
+
+        let _guard = EnvRestoreGuard(std::env::var(THROWBEAM_TIMING_PROTOCOL_ENV).ok());
+
+        std::env::remove_var(THROWBEAM_TIMING_PROTOCOL_ENV);
+        assert_eq!(
+            TimingProtocolPreference::from_env(),
+            TimingProtocolPreference::NtpWithPtpFallback
+        );
+
+        std::env::set_var(THROWBEAM_TIMING_PROTOCOL_ENV, "ptp");
+        assert_eq!(
+            TimingProtocolPreference::from_env(),
+            TimingProtocolPreference::PtpWithNtpFallback
+        );
+
+        std::env::set_var(THROWBEAM_TIMING_PROTOCOL_ENV, "NTP-ONLY");
+        assert_eq!(
+            TimingProtocolPreference::from_env(),
+            TimingProtocolPreference::NtpOnly
+        );
+
+        std::env::set_var(THROWBEAM_TIMING_PROTOCOL_ENV, "unrecognized-mode");
+        assert_eq!(
+            TimingProtocolPreference::from_env(),
+            TimingProtocolPreference::NtpWithPtpFallback
+        );
     }
 }

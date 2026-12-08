@@ -32,13 +32,17 @@ use crate::airplay2::ptp::{
     TimingClock, DEFAULT_PTP_SYNC_INTERVAL, NTP_TIMING_RESP_PAYLOAD_TYPE, PTP_PAYLOAD_TYPE,
     PTP_SYNC_PACKET_LEN,
 };
-use crate::airplay2::rtsp::{RtspSessionManager, RtspSignalingMachine};
+#[allow(deprecated)]
+use crate::airplay2::rtsp::RtspSessionManager;
+use crate::airplay2::rtsp::RtspSignalingMachine;
 use crate::airplay2::srp::{
     DeviceCredential, PairSetupEvent, PairSetupMachine, PairSetupMachineOutcome, PairSetupMode,
 };
 #[allow(deprecated)]
 use crate::airplay2::srp::{PairSetupClient, PairSetupOutcome};
-use crate::airplay2::verify::{PairVerifyClient, PairVerifyMachine};
+#[allow(deprecated)]
+use crate::airplay2::verify::PairVerifyClient;
+use crate::airplay2::verify::PairVerifyMachine;
 use crate::airplay2::video::{
     build_avcc_record, build_synthetic_h264_test_frame, convert_annex_b_to_avcc, MirrorCipherMode,
     SyntheticPatternStyle, VideoChannelMachine, VideoSender, VideoSenderStats,
@@ -396,6 +400,7 @@ type VerifiedControlChannel = (HapStream<TcpStream>, Vec<u8>, Option<Ipv4Addr>);
 
 /// Opens a TCP control connection, runs Pair-Verify `V1`–`V4`, and upgrades the socket in-place
 /// to HAP ChaCha20-Poly1305 (`Control-Salt`).
+#[allow(deprecated)]
 fn connect_pair_verified(
     target_addr: SocketAddr,
     host: &str,
@@ -697,6 +702,87 @@ impl Drop for AirPlay2Sink {
     fn drop(&mut self) {
         let _ = self.teardown();
     }
+}
+
+// ============================================================================
+// Shared Handshake Timeouts & NTP -> PTP Fallback Predicates
+// ============================================================================
+
+/// If an automatic [`TimingProtocolPreference::NtpWithPtpFallback`] handshake stalls (or fails
+/// with a timeout error) while `ntp_timing_responses_sent() == 0` on a PTP-capable receiver
+/// (typically caused by a host firewall dropping inbound UDP `0xD2` probes), callers cleanly
+/// close and reconnect once using [`TimingProtocolPreference::PtpOnly`].
+pub const NTP_HANDSHAKE_STALL_FALLBACK_TIMEOUT: Duration = Duration::from_millis(3500);
+
+/// Hard upper bound on cumulative **network** handshake time (excluding interactive PIN input)
+/// across control-socket connect, handshake stepping, PIN submission, and any automatic
+/// `NTP -> PTP` retry so connecting never hangs indefinitely.
+pub const OUTER_CONNECTING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Bounded best-effort `TEARDOWN` window when closing a stalled NTP client prior to reconnecting
+/// once in [`TimingProtocolPreference::PtpOnly`] mode.
+pub const FALLBACK_STALLED_TEARDOWN_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Bounded best-effort `TEARDOWN` window when the user cancels during connecting after the
+/// control channel has opened so the receiver stops probing immediately.
+pub const CANCEL_CONNECTING_TEARDOWN_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Handshake timeout policy shared by `throwbeam-cli` and `throwbeam-gui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandshakeTimeouts {
+    pub ntp_stall_fallback: Duration,
+    pub outer_connecting: Duration,
+    pub fallback_teardown: Duration,
+    pub cancel_teardown: Duration,
+}
+
+impl HandshakeTimeouts {
+    /// Production default timeout policy (`3.5 s` NTP stall fallback, `15 s` outer connecting
+    /// budget, `200 ms` stalled-fallback teardown, `250 ms` cancel teardown).
+    pub const DEFAULT: Self = Self {
+        ntp_stall_fallback: NTP_HANDSHAKE_STALL_FALLBACK_TIMEOUT,
+        outer_connecting: OUTER_CONNECTING_HANDSHAKE_TIMEOUT,
+        fallback_teardown: FALLBACK_STALLED_TEARDOWN_TIMEOUT,
+        cancel_teardown: CANCEL_CONNECTING_TEARDOWN_TIMEOUT,
+    };
+}
+
+impl Default for HandshakeTimeouts {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Returns `true` when `err` represents a network/handshake timeout eligible for automatic
+/// `NTP -> PTP` fallback (never classifying pairing, crypto, or invalid-argument failures as
+/// timeouts).
+#[inline]
+pub fn is_handshake_timeout_error(err: &CoreError) -> bool {
+    if matches!(
+        err,
+        CoreError::PairingFailed(_) | CoreError::Crypto(_) | CoreError::InvalidArgument(_)
+    ) {
+        return false;
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("timed out") || lower.contains("timeout")
+}
+
+/// Returns `true` when a stalled or timed-out handshake attempt may reconnect once in
+/// [`TimingProtocolPreference::PtpOnly`] mode.
+#[inline]
+pub fn can_fallback_to_ptp(
+    timing_pref: TimingProtocolPreference,
+    supports_ptp: bool,
+    fell_back_to_ptp: bool,
+    ntp_timing_responses_sent: u64,
+    pin_submitted_awaiting_pair: bool,
+) -> bool {
+    !pin_submitted_awaiting_pair
+        && timing_pref == TimingProtocolPreference::NtpWithPtpFallback
+        && supports_ptp
+        && !fell_back_to_ptp
+        && ntp_timing_responses_sent == 0
 }
 
 // ============================================================================
@@ -9592,5 +9678,79 @@ mod tests {
         assert!(!session.is_streaming_ready());
         assert!(session.rtsp().is_none());
         assert!(session.poll_timeout().is_none());
+    }
+
+    #[test]
+    fn test_handshake_timeouts_and_fallback_predicates() {
+        assert_eq!(
+            HandshakeTimeouts::DEFAULT,
+            HandshakeTimeouts {
+                ntp_stall_fallback: Duration::from_millis(3500),
+                outer_connecting: Duration::from_secs(15),
+                fallback_teardown: Duration::from_millis(200),
+                cancel_teardown: Duration::from_millis(250),
+            }
+        );
+        assert_eq!(HandshakeTimeouts::default(), HandshakeTimeouts::DEFAULT);
+
+        assert!(is_handshake_timeout_error(&CoreError::Network(
+            "TCP connect timed out".to_string()
+        )));
+        assert!(is_handshake_timeout_error(&CoreError::RtspStatus {
+            status: 408,
+            message: "Request Timeout".to_string(),
+        }));
+        assert!(!is_handshake_timeout_error(&CoreError::PairingFailed(
+            "pairing timed out".to_string()
+        )));
+        assert!(!is_handshake_timeout_error(&CoreError::Crypto(
+            "timeout".to_string()
+        )));
+        assert!(!is_handshake_timeout_error(&CoreError::InvalidArgument(
+            "timeout".to_string()
+        )));
+
+        assert!(can_fallback_to_ptp(
+            TimingProtocolPreference::NtpWithPtpFallback,
+            true,
+            false,
+            0,
+            false
+        ));
+        assert!(!can_fallback_to_ptp(
+            TimingProtocolPreference::NtpWithPtpFallback,
+            true,
+            true,
+            0,
+            false
+        ));
+        assert!(!can_fallback_to_ptp(
+            TimingProtocolPreference::NtpWithPtpFallback,
+            true,
+            false,
+            1,
+            false
+        ));
+        assert!(!can_fallback_to_ptp(
+            TimingProtocolPreference::PtpOnly,
+            true,
+            false,
+            0,
+            false
+        ));
+        assert!(!can_fallback_to_ptp(
+            TimingProtocolPreference::NtpWithPtpFallback,
+            false,
+            false,
+            0,
+            false
+        ));
+        assert!(!can_fallback_to_ptp(
+            TimingProtocolPreference::NtpWithPtpFallback,
+            true,
+            false,
+            0,
+            true
+        ));
     }
 }

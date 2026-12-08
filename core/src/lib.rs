@@ -82,7 +82,11 @@ pub mod sans_io;
 pub mod traits;
 
 #[allow(deprecated)]
+pub use airplay2::rtsp::RtspSessionManager;
+#[allow(deprecated)]
 pub use airplay2::srp::{PairSetupClient, PairSetupOutcome};
+#[allow(deprecated)]
+pub use airplay2::verify::PairVerifyClient;
 pub use airplay2::{
     audio::{
         apply_tv_loudness_gain, audio_frame_duration_ns, decode_alac_apple_verbatim,
@@ -96,8 +100,10 @@ pub use airplay2::{
         ALAC_FRAME_SAMPLES, ALAC_PCM_FRAME_BYTES, ALAC_SAMPLES_PER_FRAME, ALAC_SAMPLE_RATE,
         AUDIO_SAMPLE_RATE, AUDIO_SAMPLE_RATE_48K, RAW_PCM_FRAME_BYTES,
     },
+    can_fallback_to_ptp,
     hap::{derive_hap_control_keys, derive_hap_event_keys, hkdf_sha512_32, HapCodec, HapStream},
     http::{HttpByteDecoder, HttpMessage},
+    is_handshake_timeout_error,
     ptp::{
         pack_ntp_time_announce, pack_ntp_timing_request, pack_ntp_timing_response,
         pack_ptp_time_announce, unpack_ntp_time_announce, unpack_ptp_time_announce,
@@ -109,9 +115,8 @@ pub use airplay2::{
         SENDER_BOOT_OFFSET_SECS,
     },
     rtsp::{
-        AudioSessionParams, RtspClient, RtspResponse, RtspSessionManager, RtspSignalingMachine,
-        RtspSignalingState, SansIoAudioParams, VideoSessionParams, FEEDBACK_INTERVAL_NS,
-        OPTIONS_PROBE_INTERVAL_NS,
+        AudioSessionParams, RtspClient, RtspResponse, RtspSignalingMachine, RtspSignalingState,
+        SansIoAudioParams, VideoSessionParams, FEEDBACK_INTERVAL_NS, OPTIONS_PROBE_INTERVAL_NS,
     },
     srp::{
         CredentialVault, DeviceCredential, PairSetupEvent, PairSetupMachine,
@@ -119,16 +124,16 @@ pub use airplay2::{
         PAIR_SETUP_BACKOFF_NS, RFC5054_3072_PRIME_BYTES, TRANSIENT_PAIRING_PIN,
     },
     tlv8::{decode_tlv8, encode_tlv8, screen_capture_acl_opack, TlvItem},
-    verify::{
-        PairVerifyClient, PairVerifyMachine, PairVerifyOutcome, PairVerifyState, VerifyResult,
-    },
+    verify::{PairVerifyMachine, PairVerifyOutcome, PairVerifyState, VerifyResult},
     video::{
         build_avcc_record, build_synthetic_h264_test_frame, convert_annex_b_to_avcc,
         effective_video_ns, pack_avcc_access_unit, ApScreenProtocolHeader, MirrorCipherMode,
         SyntheticH264Frame, SyntheticPatternStyle, VideoChannelMachine, VideoChannelState,
         VideoEncryptor, VideoSender, CODEC_DATA_PAIRING_WINDOW_NS, VIDEO_CIPHER_PROBE_TIMEOUT_NS,
     },
-    AirPlay2Auth, AirPlay2Session, AirPlay2SessionConfig,
+    AirPlay2Auth, AirPlay2Session, AirPlay2SessionConfig, HandshakeTimeouts,
+    CANCEL_CONNECTING_TEARDOWN_TIMEOUT, FALLBACK_STALLED_TEARDOWN_TIMEOUT,
+    NTP_HANDSHAKE_STALL_FALLBACK_TIMEOUT, OUTER_CONNECTING_HANDSHAKE_TIMEOUT,
 };
 #[allow(deprecated)]
 pub use airplay2::{AirPlay2Sink, AirPlay2SinkConfig};
@@ -150,14 +155,15 @@ pub use hex::{decode_hex_exact, decode_hex_vec, encode_hex};
 pub use ringbuf::{FramePoolRingBuffer, ZeroCopyFrameDescriptor, ZeroCopyRingBuffer};
 #[cfg(feature = "runtime-tokio")]
 pub use runtime_tokio::{
-    configure_tokio_control_tcp, configure_tokio_video_qos_tcp, configure_tokio_voice_qos_udp,
-    consume_notify_permit, discover_mdns_on_target_async, discover_receivers_async,
-    probe_direct_ip_async, ClientStepWake, TokioAirPlay2Client, SOCKET_SNDBUF_BYTES,
-    VIDEO_TCP_NOTSENT_LOWAT_BYTES, WMM_TOS_VIDEO_AC_VI, WMM_TOS_VOICE_AC_VO,
+    best_effort_teardown, configure_tokio_control_tcp, configure_tokio_video_qos_tcp,
+    configure_tokio_voice_qos_udp, consume_notify_permit, discover_mdns_on_target_async,
+    discover_receivers_async, probe_direct_ip_async, ClientStepWake, HandshakeBudget,
+    TokioAirPlay2Client, SOCKET_SNDBUF_BYTES, VIDEO_TCP_NOTSENT_LOWAT_BYTES, WMM_TOS_VIDEO_AC_VI,
+    WMM_TOS_VOICE_AC_VO,
 };
 pub use sans_io::{
     ChannelId, DeterministicRng, OsRng, ProtocolInput, ProtocolOutput, RngSource, SansIoProtocol,
-    SessionEvent, TimestampNs, TimingMode, TimingProtocolPreference,
+    SessionEvent, TimestampNs, TimingMode, TimingProtocolPreference, THROWBEAM_TIMING_PROTOCOL_ENV,
 };
 pub use traits::{
     AudioFormat, AudioFrame, AudioIsolationTarget, AudioSource, CaptureTargetMode, CastSink,

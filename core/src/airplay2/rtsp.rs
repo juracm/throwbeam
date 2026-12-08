@@ -155,6 +155,10 @@ pub struct VideoSessionParams {
 }
 
 /// Multi-phase AirPlay 2 RTSP session state machine over an encrypted HAP control channel.
+#[deprecated(
+    since = "0.1.0",
+    note = "Use sans-I/O AirPlay2Session (with TokioAirPlay2Client) or RtspSignalingMachine instead"
+)]
 pub struct RtspSessionManager<S> {
     client: RtspClient<S>,
     device_id: String,
@@ -183,6 +187,7 @@ pub struct RtspSessionManager<S> {
     torn_down: bool,
 }
 
+#[allow(deprecated)]
 impl<S: Read + Write> RtspSessionManager<S> {
     pub fn new(
         stream: S,
@@ -813,6 +818,7 @@ impl<S: Read + Write> RtspSessionManager<S> {
     }
 }
 
+#[allow(deprecated)]
 impl<S> Drop for RtspSessionManager<S> {
     fn drop(&mut self) {
         self.event_stop.store(true, Ordering::Release);
@@ -2722,6 +2728,7 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    #[allow(deprecated)]
     fn test_audio_setup_omits_asc_and_rotates_stream_conn_id_while_preserving_session_uri() {
         // 1. Verify `asc` (MPEG-4 AudioSpecificConfig for AAC) is omitted on all lossless formats
         for fmt in [
@@ -2924,6 +2931,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_sync_rtsp_session_manager_ntp_phase1_probe_and_ptp_fallback_options_guard() {
         use std::net::TcpListener;
 
@@ -3396,6 +3404,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_sync_rtsp_setup_control_parses_remote_timing_port_and_sends_hole_punch() {
         use std::net::TcpListener;
 

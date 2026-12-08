@@ -49,7 +49,7 @@ pub const THROWBEAM_VIRTUAL_SINK_NAME: &str = "throwbeam_virtual_sink";
 
 /// Active PipeWire `Stream/Output/Audio` playback node discovered from the PipeWire registry.
 ///
-/// Exposed publicly for both `throwbeam-cli --audio-app <name|pid>` resolution and Milestone 4's
+/// Exposed publicly for both `throwbeam-cli --audio-app <name|pid>` resolution and `throwbeam-gui`'s
 /// `ksni` tray audio target submenu.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PipeWireAudioTarget {

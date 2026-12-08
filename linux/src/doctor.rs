@@ -23,7 +23,7 @@ use crate::portal::PortalRestoreTokenStore;
 use crate::WifiLinkMetrics;
 
 /// Privacy-safe diagnostic report shared by `throwbeam-cli doctor [--bundle] [--json]`
-/// and the `throwbeam-gui` Engine Inspector **Copy Doctor Bundle** button.
+/// and the `throwbeam-gui` Engine Inspector **Copy Report** button.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub crate_version: String,

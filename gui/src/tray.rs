@@ -676,7 +676,7 @@ fn blend_over_rgba(dst: &mut [u8; 4], src_rgb: [u8; 3], src_a: f32) {
 
 /// Renders the ThrowBeam display-and-beam tray icon at `24×24` in **big-endian ARGB32**
 /// (`[A, R, G, B]`) network byte order.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn render_tray_icon_argb32(active: bool) -> Icon {
     render_tray_icon_sized(24, active)
 }

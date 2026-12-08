@@ -27,7 +27,7 @@ use crate::pw_video::{CapturedVideoEnvelope, PipeWireVideoCapture};
 use crate::{LinuxCodecBackend, WifiLinkMetrics};
 
 /// Lock-free runtime telemetry counters shared between the capture/encode pipeline,
-/// `throwbeam-cli cast`, and Milestone 4's 4 Hz **Engine Inspector** GUI.
+/// `throwbeam-cli cast`, and `throwbeam-gui`'s 4 Hz **Engine Inspector** view.
 #[derive(Debug, Default)]
 pub struct EngineTelemetry {
     pub capture_frames_received: AtomicU64,

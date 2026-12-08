@@ -332,7 +332,7 @@ pub(crate) fn persist_mode_for_target(mode: &CaptureTargetMode) -> PersistMode {
 /// - Uses `PersistMode::ExplicitlyRevoked` and loads/saves `restore_token` in `token_store`
 ///   (defaulting to `$XDG_STATE_HOME/throwbeam/portal_restore_token` when `use_restore_token` is true).
 /// - Accepts `window_id: Option<WindowIdentifier>` (`None` in `throwbeam-cli`, Wayland parent surface
-///   handle in Milestone 4 `throwbeam-gui`).
+///   handle in `throwbeam-gui`).
 /// - If a stored `restore_token` is rejected/revoked by the compositor, automatically clears it and
 ///   retries once interactively.
 pub async fn open_screencast_session(

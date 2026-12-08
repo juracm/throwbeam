@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use throwbeam_core::{
-    consume_notify_permit, probe_direct_ip_async, AirPlay2Auth, AirPlay2Session,
-    AirPlay2SessionConfig, AudioFormat, AudioFrame, AudioIsolationTarget, CaptureTargetMode,
-    ClientStepWake, CoreError, CredentialVault, DeviceCredential, DiscoveredDevice,
-    FramePoolRingBuffer, MirrorCipherMode, OsRng, ProtocolInput, RealtimeAudioFormat,
-    SansIoProtocol, SessionEvent, TimingMode, TimingProtocolPreference, TokioAirPlay2Client,
-    ZeroCopyRingBuffer,
+    best_effort_teardown, can_fallback_to_ptp, consume_notify_permit, is_handshake_timeout_error,
+    probe_direct_ip_async, AirPlay2Auth, AirPlay2Session, AirPlay2SessionConfig, AudioFormat,
+    AudioFrame, AudioIsolationTarget, CaptureTargetMode, ClientStepWake, CoreError,
+    CredentialVault, DeviceCredential, DiscoveredDevice, FramePoolRingBuffer, HandshakeBudget,
+    HandshakeTimeouts, MirrorCipherMode, OsRng, ProtocolInput, RealtimeAudioFormat, SansIoProtocol,
+    SessionEvent, TimingMode, TimingProtocolPreference, TokioAirPlay2Client, ZeroCopyRingBuffer,
+    CANCEL_CONNECTING_TEARDOWN_TIMEOUT,
 };
 use throwbeam_linux::{
     EncoderPreference, EngineTelemetry, EngineTelemetrySnapshot, LinuxCastPipeline,
@@ -52,7 +53,6 @@ pub struct InspectorSnapshot {
     pub audio_gain_boost: bool,
     /// Active PipeWire global `node.id` of `throwbeam_virtual_sink` while streaming (`None` when idle).
     pub node_id: Option<u32>,
-    #[allow(dead_code)]
     pub audio_label: String,
     pub telemetry: EngineTelemetrySnapshot,
 }
@@ -554,182 +554,6 @@ const MAX_AUDIO_DRAIN_PER_BATCH: usize = 32;
 const SILENCE_UNLINKED_STARVATION: Duration = Duration::from_millis(100);
 const SILENCE_LINKED_STARVATION: Duration = Duration::from_millis(350);
 const SILENCE_VIRTUAL_SINK_STARVATION: Duration = Duration::from_millis(500);
-
-/// If an automatic `NtpWithPtpFallback` handshake stalls (or fails with a timeout error) while
-/// `ntp_timing_responses_sent() == 0` on a PTP-capable receiver (typically caused by a host
-/// firewall dropping inbound UDP `0xD2` probes), cleanly close and reconnect once using `PtpOnly`.
-const NTP_HANDSHAKE_STALL_FALLBACK_TIMEOUT: Duration = Duration::from_millis(3500);
-
-/// Hard upper bound on cumulative **network** handshake time (explicitly pausing during
-/// `SessionPhase::WaitingPin`) across `connect_control`, handshake stepping, `supply_pin`, and
-/// any automatic `NTP -> PTP` retry so `SessionPhase::Connecting` never hangs indefinitely.
-const OUTER_CONNECTING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Bounded best-effort `TEARDOWN` window when closing a stalled NTP client prior to reconnecting
-/// once in `PtpOnly` mode.
-const FALLBACK_STALLED_TEARDOWN_TIMEOUT: Duration = Duration::from_millis(200);
-
-/// Bounded best-effort `TEARDOWN` window when the user cancels during `Connecting` after
-/// `connect_control` succeeded so the receiver stops probing immediately.
-const CANCEL_CONNECTING_TEARDOWN_TIMEOUT: Duration = Duration::from_millis(250);
-
-#[derive(Debug, Clone, Copy)]
-struct HandshakeTimeouts {
-    ntp_stall_fallback: Duration,
-    outer_connecting: Duration,
-    fallback_teardown: Duration,
-    cancel_teardown: Duration,
-}
-
-impl HandshakeTimeouts {
-    const DEFAULT: Self = Self {
-        ntp_stall_fallback: NTP_HANDSHAKE_STALL_FALLBACK_TIMEOUT,
-        outer_connecting: OUTER_CONNECTING_HANDSHAKE_TIMEOUT,
-        fallback_teardown: FALLBACK_STALLED_TEARDOWN_TIMEOUT,
-        cancel_teardown: CANCEL_CONNECTING_TEARDOWN_TIMEOUT,
-    };
-}
-
-/// Tracks cumulative and per-attempt network handshake time while pausing across interactive PIN
-/// input so user typing time never consumes the `3.5 s` NTP fallback or `15 s` outer budgets.
-#[derive(Debug, Clone)]
-struct HandshakeBudget {
-    outer_limit: Duration,
-    ntp_fallback_limit: Duration,
-    total_network_elapsed: Duration,
-    attempt_network_elapsed: Duration,
-    active_since: Option<tokio::time::Instant>,
-}
-
-impl HandshakeBudget {
-    fn new(outer_limit: Duration, ntp_fallback_limit: Duration) -> Self {
-        Self {
-            outer_limit,
-            ntp_fallback_limit,
-            total_network_elapsed: Duration::ZERO,
-            attempt_network_elapsed: Duration::ZERO,
-            active_since: None,
-        }
-    }
-
-    fn resume_network(&mut self, now: tokio::time::Instant) {
-        if self.active_since.is_none() {
-            self.active_since = Some(now);
-        }
-    }
-
-    fn pause_for_pin(&mut self, now: tokio::time::Instant) {
-        if let Some(started) = self.active_since.take() {
-            let delta = now.saturating_duration_since(started);
-            self.total_network_elapsed = self.total_network_elapsed.saturating_add(delta);
-            self.attempt_network_elapsed = self.attempt_network_elapsed.saturating_add(delta);
-        }
-    }
-
-    fn reset_attempt(&mut self, now: tokio::time::Instant) {
-        if let Some(started) = self.active_since {
-            let delta = now.saturating_duration_since(started);
-            self.total_network_elapsed = self.total_network_elapsed.saturating_add(delta);
-            self.active_since = Some(now);
-        }
-        self.attempt_network_elapsed = Duration::ZERO;
-    }
-
-    fn total_elapsed(&self, now: tokio::time::Instant) -> Duration {
-        let live = self
-            .active_since
-            .map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
-        self.total_network_elapsed.saturating_add(live)
-    }
-
-    fn attempt_elapsed(&self, now: tokio::time::Instant) -> Duration {
-        let live = self
-            .active_since
-            .map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
-        self.attempt_network_elapsed.saturating_add(live)
-    }
-
-    fn remaining_outer(&self, now: tokio::time::Instant) -> Duration {
-        self.outer_limit.saturating_sub(self.total_elapsed(now))
-    }
-
-    fn remaining_ntp_fallback(&self, now: tokio::time::Instant) -> Duration {
-        self.ntp_fallback_limit
-            .saturating_sub(self.attempt_elapsed(now))
-    }
-
-    fn outer_deadline(&self, now: tokio::time::Instant) -> tokio::time::Instant {
-        now + self.remaining_outer(now)
-    }
-
-    /// Returns `(step_deadline, is_ntp_fallback_deadline)`.
-    fn next_deadline(
-        &self,
-        now: tokio::time::Instant,
-        watch_ntp_fallback: bool,
-    ) -> (tokio::time::Instant, bool) {
-        let rem_outer = self.remaining_outer(now);
-        if watch_ntp_fallback {
-            let rem_ntp = self.remaining_ntp_fallback(now);
-            if rem_ntp < rem_outer {
-                return (now + rem_ntp, true);
-            }
-        }
-        (now + rem_outer, false)
-    }
-}
-
-#[inline]
-fn is_handshake_timeout_error(err: &CoreError) -> bool {
-    if matches!(
-        err,
-        CoreError::PairingFailed(_) | CoreError::Crypto(_) | CoreError::InvalidArgument(_)
-    ) {
-        return false;
-    }
-    let lower = err.to_string().to_ascii_lowercase();
-    lower.contains("timed out") || lower.contains("timeout")
-}
-
-#[inline]
-fn can_fallback_to_ptp(
-    timing_pref: TimingProtocolPreference,
-    supports_ptp: bool,
-    fell_back_to_ptp: bool,
-    ntp_timing_responses_sent: u64,
-    pin_submitted_awaiting_pair: bool,
-) -> bool {
-    !pin_submitted_awaiting_pair
-        && timing_pref == TimingProtocolPreference::NtpWithPtpFallback
-        && supports_ptp
-        && !fell_back_to_ptp
-        && ntp_timing_responses_sent == 0
-}
-
-async fn best_effort_teardown(
-    client: &mut TokioAirPlay2Client<AirPlay2Session, OsRng>,
-    timeout: Duration,
-) {
-    if client.protocol().is_closed() || timeout.is_zero() {
-        return;
-    }
-    let deadline = tokio::time::Instant::now() + timeout;
-    if matches!(
-        tokio::time::timeout_at(deadline, client.request_teardown()).await,
-        Ok(Ok(_))
-    ) {
-        while !client.protocol().is_closed() && tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout_at(deadline, client.step()).await {
-                Ok(Ok(evs)) => {
-                    if evs.iter().any(|e| matches!(e, SessionEvent::Torndown)) {
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
-    }
-}
 
 struct ConnectedHandshake {
     client: TokioAirPlay2Client<AirPlay2Session, OsRng>,
@@ -1693,10 +1517,7 @@ async fn run_cast_session(
         AirPlay2Auth::InteractiveOnScreenPin
     };
 
-    let initial_timing_pref = std::env::var("THROWBEAM_TIMING_PROTOCOL")
-        .ok()
-        .and_then(|val| TimingProtocolPreference::parse_str(&val))
-        .unwrap_or(TimingProtocolPreference::NtpWithPtpFallback);
+    let initial_timing_pref = TimingProtocolPreference::from_env();
 
     let handshake = connect_and_drive_handshake(
         &device,

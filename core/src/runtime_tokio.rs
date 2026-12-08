@@ -13,6 +13,7 @@ use tokio::net::{lookup_host, TcpStream, UdpSocket};
 use tokio::time::{timeout, timeout_at, Instant};
 
 use crate::airplay2::http::HttpByteDecoder;
+use crate::airplay2::AirPlay2Session;
 use crate::discovery::{
     build_get_info_request, build_mdns_ptr_query, open_mdns_udp_socket,
     parse_get_info_http_message, DiscoveredDevice, MdnsRecordCache, DEFAULT_AIRPLAY_PORT,
@@ -36,6 +37,130 @@ pub const SOCKET_SNDBUF_BYTES: i32 = 262_144;
 pub const VIDEO_TCP_NOTSENT_LOWAT_BYTES: i32 = 131_072;
 /// Maximum duration (`5 s`) allowed for opening a single TCP connection (`ControlTcp`, `EventTcp`, or `VideoTcp`).
 pub const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Tracks cumulative and per-attempt network handshake time while pausing across interactive PIN
+/// input so user typing time never consumes the NTP stall fallback (`3.5 s`) or outer (`15 s`)
+/// connecting timeout budgets.
+#[derive(Debug, Clone)]
+pub struct HandshakeBudget {
+    outer_limit: Duration,
+    ntp_fallback_limit: Duration,
+    total_network_elapsed: Duration,
+    attempt_network_elapsed: Duration,
+    active_since: Option<Instant>,
+}
+
+impl HandshakeBudget {
+    /// Creates a paused handshake budget with the given cumulative outer and per-attempt NTP
+    /// stall fallback limits.
+    pub fn new(outer_limit: Duration, ntp_fallback_limit: Duration) -> Self {
+        Self {
+            outer_limit,
+            ntp_fallback_limit,
+            total_network_elapsed: Duration::ZERO,
+            attempt_network_elapsed: Duration::ZERO,
+            active_since: None,
+        }
+    }
+
+    /// Starts or resumes charging elapsed network time from `now`.
+    pub fn resume_network(&mut self, now: Instant) {
+        if self.active_since.is_none() {
+            self.active_since = Some(now);
+        }
+    }
+
+    /// Pauses charging elapsed network time at `now` while waiting for interactive user PIN input.
+    pub fn pause_for_pin(&mut self, now: Instant) {
+        if let Some(started) = self.active_since.take() {
+            let delta = now.saturating_duration_since(started);
+            self.total_network_elapsed = self.total_network_elapsed.saturating_add(delta);
+            self.attempt_network_elapsed = self.attempt_network_elapsed.saturating_add(delta);
+        }
+    }
+
+    /// Resets the per-attempt timer at `now` (for example, before a `PtpOnly` retry) while
+    /// preserving cumulative outer network time already spent.
+    pub fn reset_attempt(&mut self, now: Instant) {
+        if let Some(started) = self.active_since {
+            let delta = now.saturating_duration_since(started);
+            self.total_network_elapsed = self.total_network_elapsed.saturating_add(delta);
+            self.active_since = Some(now);
+        }
+        self.attempt_network_elapsed = Duration::ZERO;
+    }
+
+    /// Cumulative network time charged across all attempts up to `now`.
+    pub fn total_elapsed(&self, now: Instant) -> Duration {
+        let live = self
+            .active_since
+            .map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
+        self.total_network_elapsed.saturating_add(live)
+    }
+
+    /// Network time charged to the current attempt up to `now`.
+    pub fn attempt_elapsed(&self, now: Instant) -> Duration {
+        let live = self
+            .active_since
+            .map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
+        self.attempt_network_elapsed.saturating_add(live)
+    }
+
+    /// Remaining cumulative outer connecting budget at `now`.
+    pub fn remaining_outer(&self, now: Instant) -> Duration {
+        self.outer_limit.saturating_sub(self.total_elapsed(now))
+    }
+
+    /// Remaining per-attempt NTP stall fallback budget at `now`.
+    pub fn remaining_ntp_fallback(&self, now: Instant) -> Duration {
+        self.ntp_fallback_limit
+            .saturating_sub(self.attempt_elapsed(now))
+    }
+
+    /// Absolute Tokio [`Instant`] deadline for the cumulative outer connecting budget.
+    pub fn outer_deadline(&self, now: Instant) -> Instant {
+        now + self.remaining_outer(now)
+    }
+
+    /// Returns `(step_deadline, is_ntp_fallback_deadline)` selecting whichever deadline fires first.
+    pub fn next_deadline(&self, now: Instant, watch_ntp_fallback: bool) -> (Instant, bool) {
+        let rem_outer = self.remaining_outer(now);
+        if watch_ntp_fallback {
+            let rem_ntp = self.remaining_ntp_fallback(now);
+            if rem_ntp < rem_outer {
+                return (now + rem_ntp, true);
+            }
+        }
+        (now + rem_outer, false)
+    }
+}
+
+/// Issues a bounded best-effort Dual `TEARDOWN` on an active [`TokioAirPlay2Client`] session and
+/// drives I/O until [`SessionEvent::Torndown`], session closure, error, or `teardown_timeout`.
+pub async fn best_effort_teardown<R: RngSource>(
+    client: &mut TokioAirPlay2Client<AirPlay2Session, R>,
+    teardown_timeout: Duration,
+) {
+    if client.protocol().is_closed() || teardown_timeout.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + teardown_timeout;
+    if matches!(
+        timeout_at(deadline, client.request_teardown()).await,
+        Ok(Ok(_))
+    ) {
+        while !client.protocol().is_closed() && Instant::now() < deadline {
+            match timeout_at(deadline, client.step()).await {
+                Ok(Ok(evs)) => {
+                    if evs.iter().any(|e| matches!(e, SessionEvent::Torndown)) {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+}
 
 /// Synchronously consumes at most one stored `Notify::notify_one()` permit if already pending,
 /// allowing ring-buffer consumers to clear stale permits right before draining a ring without
@@ -2588,5 +2713,73 @@ mod tests {
             .await
             .expect("VideoTcp connect timeout must feed TcpClosed cleanly");
         assert_eq!(client.protocol().closed_channels, vec![ChannelId::VideoTcp]);
+    }
+
+    #[test]
+    fn test_handshake_budget_pauses_resumes_and_resets_attempt() {
+        let t0 = Instant::now();
+        let mut budget = HandshakeBudget::new(Duration::from_secs(15), Duration::from_millis(3500));
+
+        assert_eq!(budget.total_elapsed(t0), Duration::ZERO);
+        assert_eq!(budget.remaining_outer(t0), Duration::from_secs(15));
+        assert_eq!(
+            budget.remaining_ntp_fallback(t0),
+            Duration::from_millis(3500)
+        );
+        assert_eq!(
+            budget.next_deadline(t0, true),
+            (t0 + Duration::from_millis(3500), true)
+        );
+        assert_eq!(
+            budget.next_deadline(t0, false),
+            (t0 + Duration::from_secs(15), false)
+        );
+
+        budget.resume_network(t0);
+        budget.pause_for_pin(t0 + Duration::from_millis(400));
+
+        // 45 seconds waiting for PIN entry must not consume network budget.
+        let t_after_pin = t0 + Duration::from_secs(45);
+        assert_eq!(
+            budget.total_elapsed(t_after_pin),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            budget.attempt_elapsed(t_after_pin),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            budget.remaining_outer(t_after_pin),
+            Duration::from_millis(14_600)
+        );
+        assert_eq!(
+            budget.remaining_ntp_fallback(t_after_pin),
+            Duration::from_millis(3100)
+        );
+
+        budget.resume_network(t_after_pin);
+        let t_reset = t_after_pin + Duration::from_millis(600);
+        budget.reset_attempt(t_reset);
+        assert_eq!(budget.total_elapsed(t_reset), Duration::from_secs(1));
+        assert_eq!(budget.attempt_elapsed(t_reset), Duration::ZERO);
+        assert_eq!(budget.remaining_outer(t_reset), Duration::from_secs(14));
+        assert_eq!(
+            budget.remaining_ntp_fallback(t_reset),
+            Duration::from_millis(3500)
+        );
+
+        // When remaining outer budget (1 s) is shorter than a fresh attempt's NTP fallback
+        // limit (3.5 s), the outer deadline wins.
+        let t_near_end = t_reset + Duration::from_secs(13);
+        budget.reset_attempt(t_near_end);
+        assert_eq!(budget.remaining_outer(t_near_end), Duration::from_secs(1));
+        assert_eq!(
+            budget.remaining_ntp_fallback(t_near_end),
+            Duration::from_millis(3500)
+        );
+        assert_eq!(
+            budget.next_deadline(t_near_end, true),
+            (t_near_end + Duration::from_secs(1), false)
+        );
     }
 }

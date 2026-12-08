@@ -8,16 +8,16 @@ use serde::{Deserialize, Serialize};
 use crate::discovery::DiscoveredDevice;
 use crate::error::CoreError;
 
-/// Supported wireless display sink wire protocols across ThrowBeam phases.
+/// Wireless display sink wire protocol identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SinkProtocol {
-    /// Phase 1: Apple AirPlay 2 (RTSP/1.0 + HAP SRP-6a/X25519 + streamType 110/96 + PTP 0xD7).
+    /// Apple AirPlay 2 (RTSP/1.0 + HAP SRP-6a/X25519 + `streamType` 110/96 + NTP/PTP timing).
     AirPlay2,
-    /// Phase 2: Google Cast v2 (TLS + Protobuf on TCP 8009 + 0F5096E8 AES-CTR UDP RTP).
+    /// Reserved protocol identifier for potential future Google Cast v2 support.
     GoogleCast,
-    /// Phase 4: Miracast over Infrastructure ([MS-MICE] TCP 7250 + WFD RTSP TCP 7236).
+    /// Reserved protocol identifier for potential future Miracast over Infrastructure support.
     MiracastMice,
-    /// Phase 4: DLNA / DIAL UPnP AVTransport media casting.
+    /// Reserved protocol identifier for potential future DLNA / DIAL support.
     DlnaDial,
 }
 
@@ -74,19 +74,19 @@ pub struct VideoFrame {
     pub inline_payload: Vec<u8>,
 }
 
-/// Screen capture target mode supporting ThrowBeam's Day-1 Linux differentiators.
+/// Screen capture target mode supported by the Wayland `ScreenCast` portal and PipeWire pipeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureTargetMode {
     /// Mirror a physical monitor by connector index or name.
     PrimaryMonitor { connector: Option<String> },
-    /// Day-1 Differentiator: Single-Window capture with optional per-app PipeWire audio isolation.
+    /// Single-window capture with optional per-application PipeWire audio isolation.
     SingleWindow {
         window_id: u64,
         app_id: Option<String>,
         title_hint: Option<String>,
         isolate_app_audio: bool,
     },
-    /// Day-1 Differentiator: Virtual Extended Display (Mutter RecordVirtual, KWin, Hyprland, Sway, XRandR).
+    /// Virtual extended display created through the Wayland `ScreenCast` portal (`SourceType::VIRTUAL`).
     VirtualExtendedDisplay {
         name: String,
         width: u32,
@@ -104,7 +104,7 @@ pub enum AudioFormat {
     PcmF32Le,
     /// Apple Lossless Audio Codec (ALAC 352-sample frame).
     Alac,
-    /// Opus low-latency audio frame (Google Cast / WebRTC).
+    /// Opus low-latency audio frame.
     Opus,
 }
 
@@ -150,12 +150,11 @@ pub struct SinkTransportStats {
     pub heartbeats_sent: u64,
 }
 
-/// Foundational synchronous trait implemented by legacy wireless receiver backends alongside the
-/// sans-I/O [`crate::airplay2::AirPlay2Session`] protocol engine (`AirPlay2Sink`, Phase 2
-/// `GoogleCastSink`, Phase 4 `MiracastMiceSink`, `DlnaDialSink`).
+/// Synchronous wireless receiver sink trait implemented by legacy blocking adapters alongside the
+/// primary `sans-I/O` [`crate::airplay2::AirPlay2Session`] protocol engine.
 ///
-/// Designed for 1-to-N Multi-TV Fan-Out: a single encoded `VideoFrame` and `AudioFrame`
-/// can be dispatched concurrently to multiple `CastSink` instances.
+/// Allows a single encoded [`VideoFrame`] and [`AudioFrame`] stream to be dispatched to one or
+/// more `CastSink` instances.
 pub trait CastSink: Send {
     /// Returns the wire protocol implemented by this sink.
     fn protocol(&self) -> SinkProtocol;
@@ -182,8 +181,7 @@ pub trait CastSink: Send {
     fn teardown(&mut self) -> Result<(), CoreError>;
 }
 
-/// Foundational trait for platform video capture producers (Linux PipeWire/X11,
-/// Windows `Windows.Graphics.Capture`, macOS `ScreenCaptureKit`, Android `MediaProjection`).
+/// Trait for platform video capture producers (such as Linux Wayland `ScreenCast` / PipeWire).
 pub trait FrameSource: Send {
     /// Returns the active capture target mode (`PrimaryMonitor`, `SingleWindow`, `VirtualExtendedDisplay`).
     fn target_mode(&self) -> &CaptureTargetMode;
