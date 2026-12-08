@@ -1,4 +1,11 @@
 /target
+/.flatpak-builder/
+/dist-flatpak/
+/_site/
+/dist/
+/builddir/
+/repo/
+*.flatpak
 **/*.rs.bk
 *.swp
 *.swo

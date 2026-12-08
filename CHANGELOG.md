@@ -4,6 +4,15 @@ All notable changes to **ThrowBeam** (`throwbeam-core`, `throwbeam-linux`, `thro
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Website & README Demo Loop (`throwbeam.com`, `README.md`):**
+  - Replaced the `<video>` demo embed with a 720p30 animated AVIF (`site/assets/demo-hd.avif`) with animated WebP fallback (`assets/demo.webp`) for universal autoplay on `throwbeam.com` and embedded the animated WebP demo directly in `README.md`.
+- **Documentation, Packaging Metadata & Code Consolidation:**
+  - Folded workspace architecture guidelines from `AGENTS.md` into `CONTRIBUTING.md`, renamed `docs/protocol-specs/m3-linux-capture-pipeline.md` to `docs/protocol-specs/linux-capture-pipeline.md` with v0.1.1 `libx264` fallback documentation, tightened public copy and consumer packaging descriptions, and added non-GPL `throwbeam-linux --no-default-features` checks to CI.
+  - Deduplicated shared timing-protocol parsing and handshake timeout constants in `throwbeam-core` and cleaned up internal Rust docstrings and test-only items.
+
 ## [0.1.1] - 2026-12-07
 
 ### Added
@@ -50,5 +59,6 @@ Initial open-source release (`GPL-3.0-or-later`, `Copyright (c) 2026 juracm`, MS
 - **Website, Branding & Community Metadata:**
   - Self-hosted zero-dependency `throwbeam.com` landing page (`site/` + `.github/workflows/pages.yml`), 1280×640 Open Graph / social preview banner (`assets/social-preview.png`), refreshed Control Sheet screenshots (`assets/screenshots/`), and GitHub Sponsors configuration (`.github/FUNDING.yml`).
 
+[Unreleased]: https://github.com/juracm/throwbeam/compare/v0.1.1...HEAD
 [0.1.1]: https://github.com/juracm/throwbeam/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/juracm/throwbeam/releases/tag/v0.1.0

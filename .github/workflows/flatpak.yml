@@ -158,9 +158,8 @@ jobs:
               (
                   "repo",
                   "/tmp/flatpak-work/repo",
-                  # While the repository is PRIVATE, raw.githubusercontent.com
-                  # screenshot URLs return 404 so screenshots cannot be mirrored
-                  # into OSTree until the repo is flipped public.
+                  # Local OSTree builds outside Flathub's buildbot do not mirror
+                  # external AppStream screenshots into the OSTree commit.
                   {
                       "appstream-external-screenshot-url",
                       "appstream-missing-screenshots",
@@ -170,7 +169,7 @@ jobs:
           ]
 
           failed = False
-          for target_type, target_path, allowed_private_errors in checks:
+          for target_type, target_path, allowed_errors in checks:
               cmd = [*lint_cmd, target_type, target_path]
               print(f"==> Running: {' '.join(cmd)}")
               proc = subprocess.run(cmd, capture_output=True, text=True)
@@ -188,10 +187,10 @@ jobs:
                   continue
 
               errors = set(payload.get("errors", []))
-              unexpected = sorted(errors - allowed_private_errors)
-              allowed_hit = sorted(errors & allowed_private_errors)
+              unexpected = sorted(errors - allowed_errors)
+              allowed_hit = sorted(errors & allowed_errors)
               if allowed_hit:
-                  print(f"NOTE ({target_type}): expected private-repo screenshot lint items: {allowed_hit}")
+                  print(f"NOTE ({target_type}): expected non-Flathub repo screenshot lint items: {allowed_hit}")
               if unexpected:
                   print(f"FAIL ({target_type}): unexpected lint errors: {unexpected}", file=sys.stderr)
                   failed = True

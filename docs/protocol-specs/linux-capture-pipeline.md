@@ -27,8 +27,10 @@
 |                                              + Hardware BRC (CBR -> VBR -> CQP, HRD=bitrate/4)    |
 |                                              + 10 Hz (100 ms) static-screen VASurface repeat      |
 |                                              + <= 2.0 s wall-clock IDR cadence                    |
-|                                           2. libopenh264.so.8 (BSD software fallback)             |
-|                                           3. NVENC (no-op trait stub when libnvidia-encode absent)|
+|                                           2. libopenh264.so.8 (Cisco BSD software fallback)       |
+|                                           3. libx264.so.165/.164/.163 (optional runtime dlopen    |
+|                                              software fallback; x264-dlopen default feature)      |
+|                                           4. NVENC (no-op trait stub when libnvidia-encode absent)|
 |                                                                           |                       |
 |                                                    Encoded H.264 AVCC (PixelFormat::H264Avcc)     |
 |                                                                           v                       |
@@ -72,7 +74,7 @@
 ### 1.1 Strict Error Handling, License & Environment Invariants
 - Every module in `throwbeam-core` and `throwbeam-linux` enforces `#![deny(clippy::unwrap_used)]` and `#![cfg_attr(not(test), deny(clippy::expect_used))]`.
 - Library crates return typed `CoreError` (`thiserror`); `anyhow` is permitted **only** in binary crates (`throwbeam-cli`, `throwbeam-gui`).
-- Zero external copyleft or patent-encumbered codecs (`x264`, `x265`, `fdk-aac`, GStreamer `gst-plugins-ugly`, `UxPlay`) are linked or bundled. All third-party dependencies pass `cargo deny check advisories bans licenses sources` against `deny.toml` under permissive licenses only.
+- Zero external copyleft or patent-encumbered codecs (`x264`, `x265`, `fdk-aac`, GStreamer `gst-plugins-ugly`, `UxPlay`) are statically/dynamically linked at build time or bundled in ThrowBeam artifacts. Optional runtime `dlopen` of system or Flatpak `codecs-extra` `libx264` is gated behind the `x264-dlopen` default Cargo feature in `throwbeam-linux` (disable with `--no-default-features` for pure VA-API + Cisco OpenH264 non-GPL builds). All Rust third-party dependencies pass `cargo deny check advisories bans licenses sources` against `deny.toml` under permissive licenses only.
 - When building or testing inside a Snap-confined terminal, developers source `scripts/dev-env.sh` to put `${HOME}/.cargo/bin` on `PATH`, auto-detect `LIBCLANG_PATH` (for `pipewire-sys`/`bindgen`) and multiarch `PKG_CONFIG_PATH`, and restore host `XDG_RUNTIME_DIR=/run/user/$(id -u)` + `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus` so `ashpd` and `pipewire` reach the host session bus and PipeWire daemon.
 
 ---
@@ -102,7 +104,7 @@
 `PipeWireVideoCapture` connects to the remote fd on a dedicated PipeWire main-loop thread (`pw::stream::StreamRc`) and negotiates `SPA_MEDIA_TYPE_video` / `SPA_MEDIA_SUBTYPE_raw` with GNOME Mutter / KWin:
 - **Two-Pod `SPA_PARAM_EnumFormat` Advertisement & Fixation:**
   1. **Pod 1 (Zero-Copy `DMA-BUF`):** Advertises `SPA_VIDEO_FORMAT_BGRx` / `SPA_VIDEO_FORMAT_BGRA` / `SPA_VIDEO_FORMAT_NV12` / `SPA_VIDEO_FORMAT_RGBA` / `SPA_VIDEO_FORMAT_RGBx` with `SPA_FORMAT_VIDEO_modifier` carrying `SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE` enumerating `/dev/dri/renderD128`-supported DRM format modifiers (Intel Tile4/Y/X/CCS + `DRM_FORMAT_MOD_LINEAR`).
-  2. **Pod 2 (Modifier-less `MemFd` Fallback):** Advertises the same pixel formats *without* `SPA_FORMAT_VIDEO_modifier` for `libopenh264.so` or compositors unable to export DMA-BUF.
+  2. **Pod 2 (Modifier-less `MemFd` Fallback):** Advertises the same pixel formats *without* `SPA_FORMAT_VIDEO_modifier` for software encoders (`libopenh264.so`, runtime-loaded `libx264`) or compositors unable to export DMA-BUF.
   3. **Fixation in `param_changed`:** When PipeWire invokes `param_changed(SPA_PARAM_Format)` with a modifier still marked `DONT_FIXATE`, `pw_video.rs` selects a valid render-node modifier (falling back to linear if needed) and re-calls `stream.update_params` with the fixated modifier pod alongside `SPA_PARAM_Buffers` (`1 << SPA_DATA_DmaBuf` when fixated with modifier; `1 << SPA_DATA_MemFd | 1 << SPA_DATA_MemPtr` otherwise). Without this two-pod fixation handshake, GNOME Mutter silently degrades to SHM.
 - **`chunk.size == 0` Handling:** Wayland compositors legitimately leave `spa_chunk.size == 0` and `spa_data.maxsize == 0` on `SPA_DATA_DmaBuf` planes. `pw_video.rs` accepts `chunk.size == 0` on `SPA_DATA_DmaBuf` as long as `(spa_chunk.flags & SPA_CHUNK_FLAG_CORRUPTED) == 0`, while enforcing `chunk.size > 0` on `MemFd`/`MemPtr` buffers.
 - **Safe `DMA-BUF` FD Duplication & Non-Blocking Async Buffer Return (`StreamRc` + `pw::channel`):**
@@ -127,8 +129,9 @@ To guarantee zero external GPL/LGPL or patent-encumbered codec bundling while ac
 | Priority | Backend Variant | Runtime Shared Libraries (`dlopen`) | Status & Behavior |
 | :--- | :--- | :--- | :--- |
 | **1 (Primary)** | `VaApiHardware` | `libva.so.2` + `libva-drm.so.2` | **Full implementation.** Opens `/dev/dri/renderD128` (fallback `renderD129`), negotiates `VAProfileH264ConstrainedBaseline` / `VAProfileH264High` with `VAEntrypointEncSliceLP` (low-power Intel QuickSync/Xe) or `VAEntrypointEncSlice` (AMD/general VA-API), paired with `VAEntrypointVideoProc` (VPP) scaling/letterboxing. |
-| **2 (Fallback)** | `CiscoOpenH264Fallback` | `libopenh264.so.8` (then `.so.7`, `.so`) | **Full software fallback.** Used automatically when VA-API is absent or via `--encoder openh264`. Performs even-dimension letterbox + BGRA$\rightarrow$I420 conversion before calling `WelsCreateSVCEncoder`. |
-| **3 (Stub)** | `NvencHardware` | `libnvidia-encode.so.1` | **No-op trait stub.** Preserves the `H264VideoEncoder` trait boundary and returns `CoreError::Unsupported` if explicitly requested on hosts without an NVENC implementation. |
+| **2 (Fallback)** | `CiscoOpenH264Fallback` | `libopenh264.so.8` (then `.so.7`, `.so`, ABI `>= 2.6`) | **Full BSD software fallback.** Used automatically when VA-API is absent or via `--encoder openh264`. Performs even-dimension letterbox + BGRA$\rightarrow$I420 conversion before calling `WelsCreateSVCEncoder`. |
+| **3 (Optional Fallback)** | `X264Fallback` | `libx264.so.165`, `.164`, `.163`, or ABI-verified `libx264.so` (`X264_BUILD` 165/164/163) | **Optional runtime software fallback (`x264-dlopen` default feature; disable via `--no-default-features`).** Never linked or bundled; loads system or Flatpak `org.freedesktop.Platform.codecs-extra` `libx264` via `dlopen`, verifies `x264_encoder_open_<BUILD>`, performs CPU BT.709 letterboxing into I420 planes, and encodes zero-latency Constrained Baseline (`bframes=0`, `ref=1`, `repeat-headers=1`). Used automatically after VA-API and OpenH264, or explicitly via `--encoder x264`. |
+| **4 (Stub)** | `NvencHardware` | `libnvidia-encode.so.1` | **No-op trait stub.** Preserves the `H264VideoEncoder` trait boundary and returns `CoreError::Unsupported` if explicitly requested on hosts without an NVENC implementation. |
 
 ### 3.2 VA-API Zero-Copy Import, VPP Even-Dimension Letterboxing & Hardware BRC
 Wayland single-window capture frequently emits **odd-pixel dimensions** (e.g., `1137x843`) and resizes dynamically. Feeding odd dimensions directly into H.264 4:2:0 (`NV12`) hardware encoders causes driver errors or macroblock corruption, and changing encoder dimensions mid-drag forces costly SPS/PPS renegotiation on `tvOS`.
@@ -144,7 +147,7 @@ Wayland single-window capture frequently emits **odd-pixel dimensions** (e.g., `
    - Retains the most recently rendered `NV12` `VASurface` so the static-screen keepalive timer (§5.2) can re-encode it directly on the GPU with zero PipeWire traffic.
 
 ### 3.3 Annex-B to `PixelFormat::H264Avcc` Normalization & `CodecData` Extraction
-Both `VA-API` and `libopenh264.so` emit Annex-B NALUs (`00 00 00 01` / `00 00 01`). The shared normalizer in `throwbeam-linux`:
+`VA-API`, `libopenh264.so`, and runtime-loaded `libx264` all emit Annex-B NALUs (`00 00 00 01` / `00 00 01`). The shared normalizer in `throwbeam-linux`:
 1. Extracts active SPS (`nal_unit_type = 7`) and PPS (`nal_unit_type = 8`) NALUs and builds the ISO/IEC 14496-15 `avcC` decoder configuration record (`throwbeam_core::build_avcc_record`) emitted as `packetType = 0x01` (`CodecData`) before every IDR keyframe (with matching `networkTime`).
 2. Rewrites VCL slice/IDR NALUs in a single pass into 4-byte Big-Endian length-prefixed AVCC (`PixelFormat::H264Avcc`) directly into `FramePoolRingBuffer::push_encoded_slice`, stripping SEI/AUD/filler NALUs.
 
@@ -198,8 +201,8 @@ ThrowBeam enforces **dual-layer static-screen keepalive**:
    - `DiscoveredDevice` records `keep_alive_send_stats_as_body: bool` from `GET /info` (`keepAliveSendStatsAsBody`).
    - Every `FEEDBACK_INTERVAL_NS = 2_000_000_000 ns` (`2.0 s`), `RtspSignalingMachine::handle_timeout` emits `POST /feedback RTSP/1.0` over the HAP-encrypted `ControlTcp` channel (attaching the compact bplist stats body when requested).
 2. **Video-Channel `10 Hz` (`100 ms`) Static-Screen `VASurface` Refresh & Wall-Clock Bounded IDR Cadence (`throwbeam-linux` Encoder Worker):**
-   - `LinuxCastPipelineConfig::default()` sets `static_keepalive_interval = Duration::from_millis(100)` (`10 Hz` default, `linux/src/pipeline.rs:153`).
-   - Whenever PipeWire delivers no new frame for `100 ms`, the encoder worker re-encodes the cached `VASurface` (or `I420` buffer for OpenH264) with `disable_bit_stuffing = 1` and filler/AUD/SEI stripping so static repeat frames remain compact (`< 2 KiB`), suppressing repeats atomically via `VideoSourceWatchState` if a shared window closes or capture mode hot-swaps.
+   - `LinuxCastPipelineConfig::default()` sets `static_keepalive_interval = Duration::from_millis(100)` (`10 Hz` default in `linux/src/pipeline.rs`).
+   - Whenever PipeWire delivers no new frame for `100 ms`, the encoder worker re-encodes the cached `VASurface` (or `I420` buffer for OpenH264 / `libx264`) with `disable_bit_stuffing = 1` and filler/AUD/SEI stripping so static repeat frames remain compact (`< 2 KiB`), suppressing repeats atomically via `VideoSourceWatchState` if a shared window closes or capture mode hot-swaps.
    - `MAX_IDR_INTERVAL = 2.0 s` enforces a wall-clock IDR keyframe at least every `2.0 s` regardless of VFR capture rate, pairing an `avcC` `CodecData` (`0x01`) packet with the exact `network_time` of **every** IDR keyframe.
 
 ### 5.3 Single-Owner Async Loop (`TokioAirPlay2Client`) & Lock-Free `EngineTelemetry`
@@ -223,22 +226,25 @@ throwbeam-cli cast \
   [--monitor | --window | --virtual <WxH[@Hz]>] \
   [--audio-app <name|pid|none>] \
   [--fps <1..60>] \
-  [--encoder <auto|vaapi|openh264|nvenc>] \
+  [--encoder <auto|vaapi|openh264|x264|nvenc>] \
   [--duration-secs <N>] \
   [--no-restore-token] \
   [--tv-boost] \
   [--pin <4-DIGIT> | --transient] \
   [--cred-file <PATH>]
 ```
-- Defaults: `--monitor`, `--audio-app` omitted (`SystemMix` via `throwbeam_virtual_sink`, `48 kHz` native `0 dB`), `--fps 60`, `--encoder auto` (`VaApiHardware` $\rightarrow$ `CiscoOpenH264Fallback`), unlimited duration until `Ctrl-C` (unless `--duration-secs` is provided).
+- Defaults: `--monitor`, `--audio-app` omitted (`SystemMix` via `throwbeam_virtual_sink`, `48 kHz` native `0 dB`), `--fps 60`, `--encoder auto` (`VaApiHardware` $\rightarrow$ `CiscoOpenH264Fallback` $\rightarrow$ `X264Fallback` when `x264-dlopen` is enabled), unlimited duration until `Ctrl-C` (unless `--duration-secs` is provided).
 - Uses concurrent Avahi D-Bus + shared `:5353` mDNS / `probe_direct_ip_async` + `AirPlay2Session` + `TokioAirPlay2Client` exclusively.
 
 ### 6.2 Verification Gate (`Ubuntu Wayland / Intel Gen Graphics` → `AppleTV11,1`)
 1. **Static, Doc & License Checks:**
    - `cargo test --workspace --all-features --locked`
    - `cargo test -p throwbeam-core --no-default-features --locked`
+   - `cargo test -p throwbeam-linux --no-default-features --locked`
    - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`
+   - `cargo clippy -p throwbeam-linux --no-default-features --all-targets --locked -- -D warnings`
    - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked`
+   - `RUSTDOCFLAGS="-D warnings" cargo doc -p throwbeam-linux --no-deps --no-default-features --locked`
    - `cargo check --workspace --examples --benches --all-features --locked`
    - `cargo deny check advisories bans licenses sources`
 2. **Deterministic Unit Tests (No Display/Hardware Required):**

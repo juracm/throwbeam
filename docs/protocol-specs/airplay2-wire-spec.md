@@ -409,4 +409,4 @@ On Linux, `/proc/net/wireless` provides unprivileged real-time Wi-Fi telemetry (
 - **Initial Resolution Selection (`WifiLinkMetrics::recommended_initial_resolution()`):**
   - Wired Ethernet / loopback (no Wi-Fi interface) or strong Wi-Fi (`SignalDBM >= -63 dBm` and `LinkQuality >= 46/70`) -> start at `1080p60` (`1920x1080`).
   - Moderate/weak Wi-Fi -> start at `720p60` (`1280x720`) for lower bitrate headroom and zero-drop latency.
-- *(Note: ThrowBeam `v0.1.0` selects the canvas resolution at session startup via `/proc/net/wireless` and reports live RSSI in `EngineTelemetry`; dynamic mid-stream resolution switching is not implemented.)*
+- *(Note: ThrowBeam selects the canvas resolution at session startup via `/proc/net/wireless` and reports live RSSI in `EngineTelemetry`; dynamic mid-stream resolution switching is not implemented.)*

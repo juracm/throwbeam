@@ -4,26 +4,9 @@ This directory contains the Flatpak manifest (`com.throwbeam.ThrowBeam.yml`) and
 
 ## Installing a `.flatpak` Bundle
 
-Official prebuilt dual-arch Flatpak bundles (`x86_64` and `aarch64`) for **Fedora, Fedora Asahi Remix (Apple Silicon — experimental), Arch Linux, Linux Mint, SteamOS, openSUSE, and Ubuntu**, along with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.1.1/SHA256SUMS.txt), are published on the [GitHub Releases](https://github.com/juracm/throwbeam/releases/tag/v0.1.1) page. Inside the Freedesktop `25.08` runtime, ThrowBeam automatically uses VA-API hardware encoding on Intel and AMD GPUs or falls back to runtime-loaded `libx264` via Flathub's `org.freedesktop.Platform.codecs-extra` extension on Apple Silicon (Asahi), NVIDIA, and ARM64 devices without VA-API (zero extra packages required):
+For end-user installation instructions, prebuilt `x86_64` and `aarch64` `.flatpak` bundles (including Fedora Asahi Remix (experimental) `codecs-extra` support), and `SHA256SUMS.txt` verification, see the [Flatpak Install section in README.md](../../README.md#-install).
 
-```bash
-# One-time setup: add Flathub remote for the Freedesktop 25.08 runtime
-flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-
-# Intel / AMD (x86_64)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.1/throwbeam_0.1.1_x86_64.flatpak
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.1/SHA256SUMS.txt
-sha256sum -c --ignore-missing SHA256SUMS.txt
-flatpak install --user --bundle ./throwbeam_0.1.1_x86_64.flatpak
-
-# ARM64 (aarch64 — e.g., Fedora Asahi Remix / Snapdragon X)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.1/throwbeam_0.1.1_aarch64.flatpak
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.1/SHA256SUMS.txt
-sha256sum -c --ignore-missing SHA256SUMS.txt
-flatpak install --user --bundle ./throwbeam_0.1.1_aarch64.flatpak
-```
-
-Launch the desktop tray & Control Sheet or invoke the CLI inside the sandbox:
+Quick launch commands inside the sandbox:
 
 ```bash
 flatpak run com.throwbeam.ThrowBeam --inspector
@@ -78,10 +61,10 @@ python3 scripts/gen-flatpak-cargo-sources.py --check
 
 ## Flathub Submission Checklist
 
-Follow these three steps when publishing `com.throwbeam.ThrowBeam` to `flathub/flathub`:
+Follow these steps when publishing `com.throwbeam.ThrowBeam` to `flathub/flathub`:
 
-1. **Publish the repository:** Switch `juracm/throwbeam` visibility from `PRIVATE` to `PUBLIC` so Flathub builders can fetch the tagged commit and mirror the pinned `v0.1.0` AppStream screenshots in `packaging/deb/com.throwbeam.ThrowBeam.metainfo.xml`.
-2. **Verify domain ownership:** Host the Flathub verification token at `https://throwbeam.com/.well-known/org.flathub.VerifiedApps.txt` to claim verified ownership of the `com.throwbeam.ThrowBeam` reverse-DNS App ID.
+1. **Verify domain ownership:** Host the Flathub verification token at `https://throwbeam.com/.well-known/org.flathub.VerifiedApps.txt` to claim verified ownership of the `com.throwbeam.ThrowBeam` reverse-DNS App ID.
+2. **Validate AppStream metadata:** Confirm `appstreamcli validate --no-net packaging/deb/com.throwbeam.ThrowBeam.metainfo.xml` passes and that the pinned screenshot URLs resolve cleanly for Flathub's buildbot to mirror.
 3. **Open the `flathub/flathub` PR:** Copy `packaging/flatpak/com.throwbeam.ThrowBeam.yml` and `packaging/flatpak/cargo-sources.json` into the submission branch, replacing the in-repo `type: dir` source with a pinned `type: git` tag source:
    ```yaml
    sources:

@@ -231,14 +231,14 @@ Homepage: ${HOMEPAGE}
 Depends: ${DEPENDS_LINE}
 Recommends: pipewire, wireplumber | pulseaudio-utils, xdg-desktop-portal, xdg-desktop-portal-gnome | xdg-desktop-portal-kde | xdg-desktop-portal-wlr | xdg-desktop-portal-backend, libva2, libva-drm2, avahi-daemon, fonts-dejavu-core, libopenh264-8
 Suggests: va-driver-all | va-driver, intel-media-va-driver | intel-media-va-driver-non-free, mesa-va-drivers | mesa-libgallium, gnome-shell-extension-appindicator | gnome-shell-ubuntu-extensions
-Description: Zero-copy Linux Wayland wireless display and lossless audio caster
- ThrowBeam is an open-source Linux Wayland wireless display and lossless
- audio casting engine written in Rust. It pairs a deterministic sans-I/O
- AirPlay 2 protocol core with a zero-copy Wayland/PipeWire and VA-API
- hardware capture pipeline.
+Description: Wireless screen and audio casting for Linux Wayland
+ ThrowBeam wirelessly mirrors or extends your Linux Wayland desktop, a single
+ application window, or a virtual second display with synced audio to Apple TV
+ and compatible AirPlay 2 TVs over Wi-Fi.
  .
- This package provides both the top-bar tray and Control Sheet desktop
- application (throwbeam-gui) and the command-line tool (throwbeam-cli).
+ It uses PipeWire for screen and audio capture, VA-API hardware encoding on
+ Intel and AMD GPUs with automatic software fallback, and includes both the
+ desktop app (throwbeam-gui) and command-line tool (throwbeam-cli).
 EOF
 chmod 0644 "${STAGING}/DEBIAN/control"
 

@@ -911,12 +911,6 @@ pre code {
   color: var(--text-secondary);
 }
 
-.pill-muted {
-  background: rgba(255, 255, 255, 0.04);
-  border-color: rgba(255, 255, 255, 0.1);
-  color: var(--text-muted);
-}
-
 .code-block {
   background: #0c1017;
   border: 1px solid rgba(255, 255, 255, 0.1);

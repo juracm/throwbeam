@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master, main]
+    branches: [main]
   pull_request:
 
 permissions:
@@ -61,6 +61,9 @@ jobs:
       - name: Verify throwbeam-core pure sans-I/O build (no default features)
         run: cargo test -p throwbeam-core --no-default-features --locked
 
+      - name: Verify throwbeam-linux non-GPL build (no default features)
+        run: cargo test -p throwbeam-linux --no-default-features --locked
+
       - name: Run workspace doc-tests (all features)
         run: cargo test --doc --workspace --all-features --locked
 
@@ -69,6 +72,9 @@ jobs:
 
       - name: Run strict Clippy lint gate
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Run strict Clippy lint gate on throwbeam-linux (no default features)
+        run: cargo clippy -p throwbeam-linux --no-default-features --all-targets --locked -- -D warnings
 
       - name: Verify rustdoc builds with zero warnings
         env:
