@@ -438,6 +438,10 @@ pre code {
   box-shadow: var(--shadow-shot);
 }
 
+.demo-picture {
+  display: block;
+}
+
 .demo-video {
   display: block;
   width: 100%;

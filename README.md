@@ -15,6 +15,7 @@
     <a href="https://throwbeam.com">Website</a> &middot;
     <a href="https://github.com/juracm/throwbeam/releases/tag/v0.1.1">Download</a> &middot;
     <a href="#-demo">Demo</a> &middot;
+    <a href="#-screenshots">Screenshots</a> &middot;
     <a href="#-install">Install</a> &middot;
     <a href="#-why-throwbeam">Why ThrowBeam</a>
   </p>
@@ -35,12 +36,7 @@ I built ThrowBeam because I got tired of having to grab my MacBook just to cast 
   <sub>Unedited recording &middot; Ubuntu laptop casting over Wi-Fi to an Apple TV &mdash; see live HD loop on <a href="https://throwbeam.com/#demo">throwbeam.com</a></sub>
 </div>
 
-<br />
-
-<details>
-<summary>📸 <strong>UI Screenshots</strong> (Streaming, Discovery, Stream Details, PIN Pairing)</summary>
-
-<br />
+## 📸 Screenshots
 
 <div align="center">
 <table>
@@ -74,8 +70,6 @@ I built ThrowBeam because I got tired of having to grab my MacBook just to cast 
   </tr>
 </table>
 </div>
-
-</details>
 
 ## ✨ Features
 
