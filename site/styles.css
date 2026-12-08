@@ -446,6 +446,8 @@ pre code {
   border-radius: 22px;
   background: #0c1017;
   object-fit: cover;
+  pointer-events: none;
+  user-select: none;
 }
 
 .demo-copy h2 {

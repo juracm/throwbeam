@@ -14,7 +14,7 @@
   <p>
     <a href="https://throwbeam.com">Website</a> &middot;
     <a href="https://github.com/juracm/throwbeam/releases/tag/v0.1.1">Download</a> &middot;
-    <a href="#-screenshots">Screenshots</a> &middot;
+    <a href="#-demo">Demo</a> &middot;
     <a href="#-install">Install</a> &middot;
     <a href="#-why-throwbeam">Why ThrowBeam</a>
   </p>
@@ -27,7 +27,20 @@ I built ThrowBeam because I got tired of having to grab my MacBook just to cast 
 > [!NOTE]
 > **Help expand ThrowBeam!** Right now it's built around the setup I use every day, and I'd love help testing and expanding support across more operating systems, Linux distros, GPUs, and receivers/hardware. Bug reports, hardware notes, and pull requests are very welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) to get involved.
 
-## 📸 Screenshots
+## 🎬 Demo
+
+<div align="center">
+  <img src="assets/demo.webp" alt="Unedited demo of ThrowBeam casting an Ubuntu laptop desktop over Wi-Fi to an Apple TV" width="320" />
+  <br />
+  <sub>Unedited recording &middot; Ubuntu laptop casting over Wi-Fi to an Apple TV &mdash; see live HD loop on <a href="https://throwbeam.com/#demo">throwbeam.com</a></sub>
+</div>
+
+<br />
+
+<details>
+<summary>📸 <strong>UI Screenshots</strong> (Streaming, Discovery, Stream Details, PIN Pairing)</summary>
+
+<br />
 
 <div align="center">
 <table>
@@ -61,6 +74,8 @@ I built ThrowBeam because I got tired of having to grab my MacBook just to cast 
   </tr>
 </table>
 </div>
+
+</details>
 
 ## ✨ Features
 
