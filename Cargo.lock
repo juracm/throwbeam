@@ -3288,7 +3288,7 @@ dependencies = [
 
 [[package]]
 name = "throwbeam-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -3299,7 +3299,7 @@ dependencies = [
 
 [[package]]
 name = "throwbeam-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "chacha20poly1305",
@@ -3320,7 +3320,7 @@ dependencies = [
 
 [[package]]
 name = "throwbeam-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3338,7 +3338,7 @@ dependencies = [
 
 [[package]]
 name = "throwbeam-linux"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ashpd",
  "libc",

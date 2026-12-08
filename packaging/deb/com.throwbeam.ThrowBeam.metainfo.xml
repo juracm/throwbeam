@@ -21,7 +21,7 @@
       line.
     </p>
     <ul>
-      <li>Zero-copy Wayland and PipeWire DMA-BUF video capture with VA-API hardware encoding and OpenH264 software fallback</li>
+      <li>Zero-copy Wayland and PipeWire DMA-BUF video capture with VA-API hardware encoding and OpenH264 or libx264 software fallback</li>
       <li>Bit-exact 48 kHz lossless audio routing via an ephemeral virtual PipeWire sink with automatic 44.1 kHz fallback</li>
       <li>UFW-safe concurrent Avahi D-Bus and multicast DNS discovery plus Direct-IP connection support</li>
       <li>Windowless top-bar tray daemon with an on-demand Control Sheet, live capture-mode switching, and stream diagnostics</li>
@@ -71,6 +71,17 @@
   </screenshots>
 
   <releases>
+    <release version="0.1.1" date="2026-12-07">
+      <description>
+        <p>Compatibility and maintenance release fixing Flatpak top-bar tray registration and adding runtime libx264 software H.264 fallback.</p>
+        <ul>
+          <li>Fixed Flatpak and Snap top-bar tray icon registration via ksni anonymous D-Bus mode with automatic fallback</li>
+          <li>Added optional runtime dlopen libx264 software H.264 fallback (VA-API, OpenH264, libx264) using Flatpak codecs-extra on Apple Silicon (Fedora Asahi Remix, experimental), NVIDIA, Snapdragon X, and VMs</li>
+          <li>Added --encoder x264 selection and libx264 diagnostics to throwbeam-cli</li>
+          <li>Updated dependencies including serde_json 1.0.157 and pin-project-lite 0.2.19</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-06">
       <description>
         <p>Initial open-source release of ThrowBeam.</p>

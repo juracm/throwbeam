@@ -4,6 +4,23 @@ All notable changes to **ThrowBeam** (`throwbeam-core`, `throwbeam-linux`, `thro
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-07
+
+### Added
+- **Runtime `dlopen` `libx264` Software H.264 Fallback (`throwbeam-linux`, `throwbeam-cli`, `throwbeam-gui`):**
+  - Added optional runtime-loaded `libx264` (`X264_BUILD` 165/164/163) software H.264 encoding as the third tier in the automatic encoder cascade (`VA-API -> OpenH264 -> libx264`), enabled by default via the `x264-dlopen` Cargo feature (`--no-default-features` disables it for non-GPL builds).
+  - Enables out-of-the-box software H.264 encoding inside the Freedesktop `25.08` Flatpak via Flathub's `org.freedesktop.Platform.codecs-extra` runtime extension — unlocking Fedora Asahi Remix (Apple Silicon ARM64, experimental), NVIDIA GPUs, Snapdragon X laptops, and VMs with zero bundled H.264 binaries.
+  - Added `--encoder x264` (`libx264`) selection to `throwbeam-cli cast` and `libx264` availability reporting to `throwbeam-cli doctor`.
+- **Website & Documentation (`throwbeam.com`):**
+  - Added live demo video embed (`#demo`, `assets/demo.mp4` and `assets/demo-poster.jpg`), Fedora Asahi Remix (experimental) Flatpak `codecs-extra` guidance, and SEO / JSON-LD structured data and FAQ updates.
+
+### Fixed
+- **Flatpak & Snap Top-Bar Tray Icon (`throwbeam-gui`):**
+  - Fixed `StatusNotifierItem` tray icon registration inside strict D-Bus sandboxes by using `ksni`'s `disable_dbus_name(true)` with automatic fallback and stderr error logging.
+
+### Security
+- Updated `serde_json` to `1.0.157` (resolving `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650`) and `pin-project-lite` to `0.2.19`.
+
 ## [0.1.0] - 2026-12-06
 
 Initial open-source release (`GPL-3.0-or-later`, `Copyright (c) 2026 juracm`, MSRV Rust `1.89+`).
@@ -33,4 +50,5 @@ Initial open-source release (`GPL-3.0-or-later`, `Copyright (c) 2026 juracm`, MS
 - **Website, Branding & Community Metadata:**
   - Self-hosted zero-dependency `throwbeam.com` landing page (`site/` + `.github/workflows/pages.yml`), 1280×640 Open Graph / social preview banner (`assets/social-preview.png`), refreshed Control Sheet screenshots (`assets/screenshots/`), and GitHub Sponsors configuration (`.github/FUNDING.yml`).
 
+[0.1.1]: https://github.com/juracm/throwbeam/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/juracm/throwbeam/releases/tag/v0.1.0

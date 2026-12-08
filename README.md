@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://throwbeam.com"><img src="https://img.shields.io/badge/website-throwbeam.com-0A84FF?style=flat-square" alt="Website: throwbeam.com" /></a>
-    <a href="https://github.com/juracm/throwbeam/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/release-v0.1.0%20.deb%20%E2%80%A2%20Flatpak-2EA44F?style=flat-square" alt="Latest Release: v0.1.0 .deb • Flatpak" /></a>
+    <a href="https://github.com/juracm/throwbeam/releases/tag/v0.1.1"><img src="https://img.shields.io/badge/release-v0.1.1%20.deb%20%E2%80%A2%20Flatpak-2EA44F?style=flat-square" alt="Latest Release: v0.1.1 .deb • Flatpak" /></a>
     <a href="https://github.com/juracm/throwbeam/actions/workflows/ci.yml"><img src="https://github.com/juracm/throwbeam/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-0A84FF?style=flat-square" alt="License: GPL-3.0-or-later" /></a>
     <a href="#-features"><img src="https://img.shields.io/badge/platform-Wayland%20%E2%80%A2%20PipeWire%20%E2%80%A2%20Rust-4B5563?style=flat-square" alt="Platform: Wayland • PipeWire • Rust" /></a>
@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://throwbeam.com">Website</a> &middot;
-    <a href="https://github.com/juracm/throwbeam/releases/tag/v0.1.0">Download</a> &middot;
+    <a href="https://github.com/juracm/throwbeam/releases/tag/v0.1.1">Download</a> &middot;
     <a href="#-screenshots">Screenshots</a> &middot;
     <a href="#-install">Install</a> &middot;
     <a href="#-why-throwbeam">Why ThrowBeam</a>
@@ -66,7 +66,7 @@ I built ThrowBeam because I got tired of having to grab my MacBook just to cast 
 
 - 🖥️ **Screen, window & virtual display casting:** Mirror your desktop, share a single window with isolated app audio, or add a virtual second display on Wayland and PipeWire.
 - 📡 **Automatic Wi-Fi discovery & 4-digit PIN pairing:** Finds Apple TVs and compatible AirPlay 2 TVs on your local network automatically, supports direct IP connections, and guides you through 4-digit PIN pairing.
-- ⚡ **Smooth hardware video:** Uses Intel and AMD graphics hardware (VA-API) for crisp 1080p60 video, with automatic software fallback (OpenH264) when hardware encoding isn't available.
+- ⚡ **Smooth hardware video:** Uses Intel and AMD graphics hardware (VA-API) for crisp 1080p60 video, with automatic runtime software fallback (OpenH264 or libx264) when hardware encoding isn't available.
 - 🎚️ **Live mode switching & TV volume:** Switch between mirror, window, and virtual display modes without disconnecting, and adjust TV volume directly from the Control Sheet.
 - 🪶 **Lightweight top-bar tray + CLI:** Sits quietly in your system tray when idle, paired with `throwbeam-cli` for terminal use and automation.
 - 🌍 **8 languages built in:** Automatically matches your system language (English, Español, Français, Deutsch, Português, Italiano, 简体中文, 日本語) with live switching from the tray menu or `--lang`.
@@ -76,39 +76,42 @@ I built ThrowBeam because I got tired of having to grab my MacBook just to cast 
 
 ### 🐧 Ubuntu 24.04 – 26.10 (`.deb` — `amd64` & `arm64`)
 
-Native packages are available for **Intel/AMD (`amd64`)** and **ARM64 (`arm64`, e.g., Snapdragon X / Asahi)** from the [v0.1.0 release](https://github.com/juracm/throwbeam/releases/tag/v0.1.0) (includes both `throwbeam-gui` and `throwbeam-cli`):
+Native packages are available for **Intel/AMD (`amd64`)** and **ARM64 (`arm64`, e.g., Snapdragon X / Asahi)** from the [v0.1.1 release](https://github.com/juracm/throwbeam/releases/tag/v0.1.1) (includes both `throwbeam-gui` and `throwbeam-cli`):
 
 ```bash
 # Intel / AMD (amd64)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.0/throwbeam_0.1.0_amd64.deb
-sudo apt install ./throwbeam_0.1.0_amd64.deb
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.1/throwbeam_0.1.1_amd64.deb
+sudo apt install ./throwbeam_0.1.1_amd64.deb
 
 # ARM64 Linux laptops (e.g., Snapdragon X / Asahi)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.0/throwbeam_0.1.0_arm64.deb
-sudo apt install ./throwbeam_0.1.0_arm64.deb
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.1/throwbeam_0.1.1_arm64.deb
+sudo apt install ./throwbeam_0.1.1_arm64.deb
 ```
 
-Verify checksums with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.1.0/SHA256SUMS.txt) on the [v0.1.0 release page](https://github.com/juracm/throwbeam/releases/tag/v0.1.0).
+Verify checksums with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.1.1/SHA256SUMS.txt) on the [v0.1.1 release page](https://github.com/juracm/throwbeam/releases/tag/v0.1.1).
 
 > [!TIP]
-> Built on Ubuntu 24.04 LTS and compatible through Ubuntu 26.10. On ARM64 devices without hardware VA-API encoding, install `libopenh264-8` (`sudo apt install libopenh264-8`) for automatic software fallback. On GNOME, the AppIndicator extension shows the top-bar icon; without it, launching ThrowBeam opens the Control Sheet directly.
+> Built on Ubuntu 24.04 LTS and compatible through Ubuntu 26.10. On ARM64 devices without hardware VA-API encoding, install `libopenh264-8` (`sudo apt install libopenh264-8`) — or system `libx264` — for automatic software fallback. On GNOME, the AppIndicator extension shows the top-bar icon; without it, launching ThrowBeam opens the Control Sheet directly.
 
 ### 📦 Any Linux Distro (Flatpak — x86_64 & aarch64)
 
-Self-contained Flatpak bundles work across **Fedora, Arch Linux, Linux Mint, SteamOS, openSUSE, and Ubuntu** (includes both the desktop app and `throwbeam-cli`):
+Self-contained Flatpak bundles work across **Fedora, Fedora Asahi Remix (Apple Silicon — experimental), Arch Linux, Linux Mint, SteamOS, openSUSE, and Ubuntu** (includes both the desktop app and `throwbeam-cli`):
 
 ```bash
 # One-time setup: add Flathub remote for the Freedesktop 25.08 runtime
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 
 # Intel / AMD (x86_64)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.0/throwbeam_0.1.0_x86_64.flatpak
-flatpak install --user --bundle ./throwbeam_0.1.0_x86_64.flatpak
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.1/throwbeam_0.1.1_x86_64.flatpak
+flatpak install --user --bundle ./throwbeam_0.1.1_x86_64.flatpak
 
-# ARM64 (aarch64)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.0/throwbeam_0.1.0_aarch64.flatpak
-flatpak install --user --bundle ./throwbeam_0.1.0_aarch64.flatpak
+# ARM64 (aarch64 — e.g., Fedora Asahi Remix / Snapdragon X)
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.1/throwbeam_0.1.1_aarch64.flatpak
+flatpak install --user --bundle ./throwbeam_0.1.1_aarch64.flatpak
 ```
+
+> [!TIP]
+> The Flatpak automatically uses VA-API hardware encoding on Intel and AMD GPUs, or software H.264 via Flathub's `org.freedesktop.Platform.codecs-extra` (`libx264`) runtime extension on Apple Silicon (**Fedora Asahi Remix — experimental**), NVIDIA GPUs, and ARM64 devices without VA-API — zero extra packages required.
 
 Launch **ThrowBeam** from your application menu, open the Control Sheet directly, or run `throwbeam-cli` inside the sandbox:
 
@@ -117,7 +120,7 @@ flatpak run com.throwbeam.ThrowBeam --inspector
 flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam doctor
 ```
 
-Verify checksums with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.1.0/SHA256SUMS.txt) on the [v0.1.0 release page](https://github.com/juracm/throwbeam/releases/tag/v0.1.0).
+Verify checksums with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.1.1/SHA256SUMS.txt) on the [v0.1.1 release page](https://github.com/juracm/throwbeam/releases/tag/v0.1.1).
 
 <details>
 <summary>🛠️ <strong>Build from Source (Ubuntu, Fedora, Arch)</strong></summary>

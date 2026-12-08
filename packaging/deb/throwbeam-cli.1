@@ -1,4 +1,4 @@
-.TH THROWBEAM-CLI 1 "2026-12-06" "ThrowBeam 0.1.0" "User Commands"
+.TH THROWBEAM-CLI 1 "2026-12-07" "ThrowBeam 0.1.1" "User Commands"
 .SH NAME
 throwbeam-cli \- command-line interface for ThrowBeam Wayland wireless display and audio casting
 .SH SYNOPSIS
@@ -37,7 +37,7 @@ the in-process loopback receiver without requiring a Wayland desktop session.
 .B cast
 Capture a Wayland monitor, single window, or virtual extended display via
 .I xdg-desktop-portal
-and PipeWire, encode via runtime-loaded VA-API or OpenH264, and cast video and
+and PipeWire, encode via runtime-loaded VA-API, OpenH264, or libx264, and cast video and
 lossless audio to a receiver or the in-process demo sink.
 .TP
 .B audio-targets
@@ -45,7 +45,7 @@ List active PipeWire playback streams that can be isolated with
 .BR \-\-audio\-app .
 .TP
 .B doctor
-Inspect Wayland, PipeWire, VA-API, OpenH264, Avahi, and firewall readiness, and
+Inspect Wayland, PipeWire, VA-API, OpenH264, libx264, Avahi, and firewall readiness, and
 optionally generate a privacy-redacted diagnostic report or JSON output.
 .SH OPTIONS
 .TP
@@ -93,7 +93,7 @@ Print version information and exit.
 .BR \-\-virtual " " \fIWxH[@Hz]\fR,
 .BR \-\-audio\-app " " \fINAME|PID|none\fR,
 .BR \-\-fps " " \fIFPS\fR,
-.BR \-\-encoder " " \fIauto|vaapi|openh264|nvenc\fR,
+.BR \-\-encoder " " \fIauto|vaapi|openh264|x264|nvenc\fR,
 .BR \-d ", " \-\-duration\-secs " " \fISECS\fR,
 .BR \-\-no\-restore\-token ,
 .BR \-\-tv\-boost ,

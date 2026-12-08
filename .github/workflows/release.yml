@@ -347,11 +347,11 @@ jobs:
           \`\`\`
 
           > [!TIP]
-          > Requires a Wayland session with \`xdg-desktop-portal\` and PipeWire. On ARM64 devices without hardware VA-API encoding, install \`libopenh264-8\` (\`sudo apt install libopenh264-8\`) for automatic software fallback. On GNOME, the AppIndicator extension shows the top-bar icon; without it, launching ThrowBeam opens the Control Sheet directly.
+          > Requires a Wayland session with \`xdg-desktop-portal\` and PipeWire. On ARM64 devices without hardware VA-API encoding, install \`libopenh264-8\` (\`sudo apt install libopenh264-8\`) — or system \`libx264\` — for automatic software fallback. On GNOME, the AppIndicator extension shows the top-bar icon; without it, launching ThrowBeam opens the Control Sheet directly.
 
           ## 📦 Install on Any Linux Distro (Flatpak — x86_64 & aarch64)
 
-          Self-contained Flatpak bundles for **Fedora, Arch Linux, Linux Mint, SteamOS, openSUSE, and Ubuntu** — includes both the desktop app and \`throwbeam-cli\`:
+          Self-contained Flatpak bundles for **Fedora, Fedora Asahi Remix (Apple Silicon — experimental), Arch Linux, Linux Mint, SteamOS, openSUSE, and Ubuntu** — includes both the desktop app and \`throwbeam-cli\`:
 
           \`\`\`bash
           # One-time setup: add Flathub remote for the Freedesktop 25.08 runtime
@@ -361,10 +361,13 @@ jobs:
           curl -fsSLO ${BASE_URL}/${FLATPAK_X86_64}
           flatpak install --user --bundle ./${FLATPAK_X86_64}
 
-          # ARM64 (aarch64)
+          # ARM64 (aarch64 — e.g., Fedora Asahi Remix / Snapdragon X)
           curl -fsSLO ${BASE_URL}/${FLATPAK_AARCH64}
           flatpak install --user --bundle ./${FLATPAK_AARCH64}
           \`\`\`
+
+          > [!TIP]
+          > The Flatpak automatically uses VA-API hardware encoding on Intel and AMD GPUs, or software H.264 via Flathub's \`org.freedesktop.Platform.codecs-extra\` (\`libx264\`) runtime extension on Apple Silicon (**Fedora Asahi Remix — experimental**), NVIDIA GPUs, and ARM64 devices without VA-API — zero extra packages required.
 
           Launch **ThrowBeam** from your application menu, open the Control Sheet directly, or run the CLI inside the sandbox:
 

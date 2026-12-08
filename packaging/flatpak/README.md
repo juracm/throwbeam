@@ -4,23 +4,23 @@ This directory contains the Flatpak manifest (`com.throwbeam.ThrowBeam.yml`) and
 
 ## Installing a `.flatpak` Bundle
 
-Official prebuilt dual-arch Flatpak bundles (`x86_64` and `aarch64`) and [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.1.0/SHA256SUMS.txt) are published on the [GitHub Releases](https://github.com/juracm/throwbeam/releases/tag/v0.1.0) page:
+Official prebuilt dual-arch Flatpak bundles (`x86_64` and `aarch64`) for **Fedora, Fedora Asahi Remix (Apple Silicon — experimental), Arch Linux, Linux Mint, SteamOS, openSUSE, and Ubuntu**, along with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.1.1/SHA256SUMS.txt), are published on the [GitHub Releases](https://github.com/juracm/throwbeam/releases/tag/v0.1.1) page. Inside the Freedesktop `25.08` runtime, ThrowBeam automatically uses VA-API hardware encoding on Intel and AMD GPUs or falls back to runtime-loaded `libx264` via Flathub's `org.freedesktop.Platform.codecs-extra` extension on Apple Silicon (Asahi), NVIDIA, and ARM64 devices without VA-API (zero extra packages required):
 
 ```bash
 # One-time setup: add Flathub remote for the Freedesktop 25.08 runtime
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 
 # Intel / AMD (x86_64)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.0/throwbeam_0.1.0_x86_64.flatpak
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.0/SHA256SUMS.txt
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.1/throwbeam_0.1.1_x86_64.flatpak
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.1/SHA256SUMS.txt
 sha256sum -c --ignore-missing SHA256SUMS.txt
-flatpak install --user --bundle ./throwbeam_0.1.0_x86_64.flatpak
+flatpak install --user --bundle ./throwbeam_0.1.1_x86_64.flatpak
 
-# ARM64 (aarch64)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.0/throwbeam_0.1.0_aarch64.flatpak
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.0/SHA256SUMS.txt
+# ARM64 (aarch64 — e.g., Fedora Asahi Remix / Snapdragon X)
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.1/throwbeam_0.1.1_aarch64.flatpak
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.1/SHA256SUMS.txt
 sha256sum -c --ignore-missing SHA256SUMS.txt
-flatpak install --user --bundle ./throwbeam_0.1.0_aarch64.flatpak
+flatpak install --user --bundle ./throwbeam_0.1.1_aarch64.flatpak
 ```
 
 Launch the desktop tray & Control Sheet or invoke the CLI inside the sandbox:
@@ -53,7 +53,7 @@ flatpak-builder \
 
 flatpak build-bundle \
   --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
-  repo throwbeam_0.1.0_x86_64.flatpak com.throwbeam.ThrowBeam
+  repo throwbeam_0.1.1_x86_64.flatpak com.throwbeam.ThrowBeam
 ```
 
 ## Regenerating `cargo-sources.json`
@@ -87,7 +87,7 @@ Follow these three steps when publishing `com.throwbeam.ThrowBeam` to `flathub/f
    sources:
      - type: git
        url: https://github.com/juracm/throwbeam.git
-       tag: v0.1.0
-       commit: <v0.1.0-tag-commit-sha>
+       tag: v0.1.1
+       commit: <v0.1.1-tag-commit-sha>
      - cargo-sources.json
    ```
