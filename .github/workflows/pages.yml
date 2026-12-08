@@ -8,6 +8,7 @@ on:
       - "assets/screenshots/**"
       - "assets/com.throwbeam.ThrowBeam.svg"
       - "assets/social-preview.png"
+      - "assets/demo.webp"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -33,6 +34,7 @@ jobs:
           cp -a site/. _site/
           cp assets/com.throwbeam.ThrowBeam.svg _site/assets/icon.svg
           cp assets/social-preview.png _site/assets/social-preview.png
+          cp assets/demo.webp _site/assets/demo.webp
           cp assets/screenshots/*.png _site/assets/screenshots/
 
       - name: Verify staged site assets and self-hosting invariants
@@ -54,6 +56,7 @@ jobs:
               ".well-known/.gitkeep",
               "assets/icon.svg",
               "assets/social-preview.png",
+              "assets/demo.webp",
               "assets/screenshots/control-sheet-streaming.png",
               "assets/screenshots/control-sheet-idle.png",
               "assets/screenshots/diagnostics-drawer.png",

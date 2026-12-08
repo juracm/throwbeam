@@ -131,45 +131,4 @@
       }, 2000);
     });
   });
-
-  // 4. Keep the silent demo video looping reliably across reloads and tab switches
-  const demoVideo = document.querySelector(".demo-video");
-  if (demoVideo) {
-    demoVideo.muted = true;
-    demoVideo.defaultMuted = true;
-    demoVideo.loop = true;
-    demoVideo.controls = false;
-    demoVideo.playsInline = true;
-
-    const ensurePlaying = () => {
-      if (document.hidden || (!demoVideo.paused && !demoVideo.ended)) return;
-      demoVideo.muted = true;
-      const playPromise = demoVideo.play();
-      if (playPromise && typeof playPromise.catch === "function") {
-        playPromise.catch(() => {});
-      }
-    };
-
-    ensurePlaying();
-    demoVideo.addEventListener("loadeddata", ensurePlaying);
-    demoVideo.addEventListener("canplay", ensurePlaying);
-    window.addEventListener("pageshow", ensurePlaying);
-    document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) {
-        ensurePlaying();
-      }
-    });
-
-    if ("IntersectionObserver" in window) {
-      const observer = new IntersectionObserver(
-        (entries) => {
-          if (entries.some((entry) => entry.isIntersecting)) {
-            ensurePlaying();
-          }
-        },
-        { threshold: 0.1 }
-      );
-      observer.observe(demoVideo);
-    }
-  }
 })();
