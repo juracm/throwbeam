@@ -44,7 +44,7 @@ jobs:
       options: --privileged
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Verify cargo-sources.json matches Cargo.lock
         run: python3 scripts/gen-flatpak-cargo-sources.py --check
@@ -214,7 +214,7 @@ jobs:
           flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam test-pattern --demo-sink --duration-secs 1
 
       - name: Upload Flatpak bundle and checksum artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: throwbeam-flatpak-${{ matrix.arch }}
           path: |
