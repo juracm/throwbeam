@@ -1540,6 +1540,587 @@ impl Locale {
             Self::Ja => format!("{device_name} は画面ミラーリングに対応していません。"),
         }
     }
+
+    // ========================================================================
+    // Quality Presets (Control Sheet Selector & Tooltips)
+    // ========================================================================
+
+    /// Section or submenu label for stream quality preset selection.
+    #[allow(dead_code)]
+    pub const fn quality_section_label(self) -> &'static str {
+        match self {
+            Self::En => "Quality",
+            Self::Es => "Calidad",
+            Self::Fr => "Qualité",
+            Self::De => "Qualität",
+            Self::Pt => "Qualidade",
+            Self::It => "Qualità",
+            Self::Zh => "画质",
+            Self::Ja => "画質",
+        }
+    }
+
+    /// Compact selector label for the adaptive `Auto` quality preset.
+    #[allow(dead_code)]
+    pub const fn quality_preset_auto(self) -> &'static str {
+        match self {
+            Self::En => "Auto",
+            Self::Es => "Auto",
+            Self::Fr => "Auto",
+            Self::De => "Auto",
+            Self::Pt => "Auto",
+            Self::It => "Auto",
+            Self::Zh => "自动",
+            Self::Ja => "自動",
+        }
+    }
+
+    /// Compact selector label for the `1080p60` quality preset.
+    #[allow(dead_code)]
+    pub const fn quality_preset_1080p60(self) -> &'static str {
+        match self {
+            Self::En
+            | Self::Es
+            | Self::Fr
+            | Self::De
+            | Self::Pt
+            | Self::It
+            | Self::Zh
+            | Self::Ja => "1080p60",
+        }
+    }
+
+    /// Compact selector label for the `1080p30` quality preset.
+    #[allow(dead_code)]
+    pub const fn quality_preset_1080p30(self) -> &'static str {
+        match self {
+            Self::En
+            | Self::Es
+            | Self::Fr
+            | Self::De
+            | Self::Pt
+            | Self::It
+            | Self::Zh
+            | Self::Ja => "1080p30",
+        }
+    }
+
+    /// Compact selector label for the `720p60` quality preset.
+    #[allow(dead_code)]
+    pub const fn quality_preset_720p60(self) -> &'static str {
+        match self {
+            Self::En
+            | Self::Es
+            | Self::Fr
+            | Self::De
+            | Self::Pt
+            | Self::It
+            | Self::Zh
+            | Self::Ja => "720p60",
+        }
+    }
+
+    /// Subtitle / tooltip description for the adaptive `Auto` quality preset.
+    #[allow(dead_code)]
+    pub const fn quality_preset_auto_desc(self) -> &'static str {
+        match self {
+            Self::En => "Adaptive (up to 1080p60)",
+            Self::Es => "Adaptativa (hasta 1080p60)",
+            Self::Fr => "Adaptative (jusqu’à 1080p60)",
+            Self::De => "Adaptiv (bis 1080p60)",
+            Self::Pt => "Adaptável (até 1080p60)",
+            Self::It => "Adattiva (fino a 1080p60)",
+            Self::Zh => "自适应（最高 1080p60）",
+            Self::Ja => "自動調整（最大 1080p60）",
+        }
+    }
+
+    /// Subtitle / tooltip description for the `1080p60` quality preset.
+    #[allow(dead_code)]
+    pub const fn quality_preset_1080p60_desc(self) -> &'static str {
+        match self {
+            Self::En => "Smooth 60 fps",
+            Self::Es => "Fluido a 60 fps",
+            Self::Fr => "Fluide à 60 fps",
+            Self::De => "Flüssige 60 fps",
+            Self::Pt => "Fluido a 60 fps",
+            Self::It => "Fluido a 60 fps",
+            Self::Zh => "流畅 60 fps",
+            Self::Ja => "滑らかな 60 fps",
+        }
+    }
+
+    /// Subtitle / tooltip description for the `1080p30` quality preset.
+    #[allow(dead_code)]
+    pub const fn quality_preset_1080p30_desc(self) -> &'static str {
+        match self {
+            Self::En => "Lower CPU (30 fps)",
+            Self::Es => "Menor uso de CPU (30 fps)",
+            Self::Fr => "Charge CPU réduite (30 fps)",
+            Self::De => "Geringere CPU-Last (30 fps)",
+            Self::Pt => "Menor uso de CPU (30 fps)",
+            Self::It => "Minor carico CPU (30 fps)",
+            Self::Zh => "更低 CPU 占用（30 fps）",
+            Self::Ja => "CPU 負荷軽減（30 fps）",
+        }
+    }
+
+    /// Subtitle / tooltip description for the `720p60` quality preset.
+    #[allow(dead_code)]
+    pub const fn quality_preset_720p60_desc(self) -> &'static str {
+        match self {
+            Self::En => "Compact 720p60",
+            Self::Es => "720p60 compacto",
+            Self::Fr => "720p60 compact",
+            Self::De => "Kompakt 720p60",
+            Self::Pt => "720p60 compacto",
+            Self::It => "720p60 compatto",
+            Self::Zh => "轻量 720p60",
+            Self::Ja => "軽量 720p60",
+        }
+    }
+
+    // ========================================================================
+    // Audio-Only Casting Mode & Audio Speakers
+    // ========================================================================
+
+    /// Compact mode segment label for Audio-Only mode (sized for a 4-way segmented control).
+    #[allow(dead_code)]
+    pub const fn mode_segment_audio(self) -> &'static str {
+        match self {
+            Self::En => "Audio",
+            Self::Es => "Audio",
+            Self::Fr => "Audio",
+            Self::De => "Audio",
+            Self::Pt => "Áudio",
+            Self::It => "Audio",
+            Self::Zh => "仅音频",
+            Self::Ja => "音声のみ",
+        }
+    }
+
+    /// Explicit mode label for Audio-Only mode ("Audio Only").
+    #[allow(dead_code)]
+    pub const fn mode_segment_audio_only(self) -> &'static str {
+        match self {
+            Self::En => "Audio Only",
+            Self::Es => "Solo audio",
+            Self::Fr => "Audio seul",
+            Self::De => "Nur Audio",
+            Self::Pt => "Somente áudio",
+            Self::It => "Solo audio",
+            Self::Zh => "仅音频",
+            Self::Ja => "音声のみ",
+        }
+    }
+
+    /// Receiver submenu action label for starting an Audio-Only stream.
+    #[allow(dead_code)]
+    pub const fn mode_tray_audio_only(self) -> &'static str {
+        match self {
+            Self::En => "Stream Audio Only",
+            Self::Es => "Transmitir solo audio",
+            Self::Fr => "Diffuser l’audio seul",
+            Self::De => "Nur Audio übertragen",
+            Self::Pt => "Transmitir somente áudio",
+            Self::It => "Trasmetti solo audio",
+            Self::Zh => "仅传输音频",
+            Self::Ja => "音声のみを送信",
+        }
+    }
+
+    /// Tray toggle / menu item label for Audio-Only mode.
+    #[allow(dead_code)]
+    pub const fn tray_audio_only_toggle(self) -> &'static str {
+        match self {
+            Self::En => "Audio-Only Mode",
+            Self::Es => "Modo solo audio",
+            Self::Fr => "Mode audio seul",
+            Self::De => "Nur-Audio-Modus",
+            Self::Pt => "Modo somente áudio",
+            Self::It => "Modalità solo audio",
+            Self::Zh => "仅音频模式",
+            Self::Ja => "音声のみモード",
+        }
+    }
+
+    /// Concise active-session status badge for Audio-Only casting.
+    #[allow(dead_code)]
+    pub const fn mode_active_badge_audio_only(self) -> &'static str {
+        match self {
+            Self::En => "Audio Only",
+            Self::Es => "Solo audio",
+            Self::Fr => "Audio seul",
+            Self::De => "Nur Audio",
+            Self::Pt => "Somente áudio",
+            Self::It => "Solo audio",
+            Self::Zh => "仅音频",
+            Self::Ja => "音声のみ",
+        }
+    }
+
+    /// Top-level tray action verb for stopping an active Audio-Only stream.
+    #[allow(dead_code)]
+    pub const fn mode_stop_verb_audio_only(self) -> &'static str {
+        match self {
+            Self::En => "Stop Audio Streaming",
+            Self::Es => "Detener transmisión de audio",
+            Self::Fr => "Arrêter la diffusion audio",
+            Self::De => "Audioübertragung beenden",
+            Self::Pt => "Parar transmissão de áudio",
+            Self::It => "Interrompi trasmissione audio",
+            Self::Zh => "停止音频传输",
+            Self::Ja => "音声の送信を停止",
+        }
+    }
+
+    /// Concise badge for an audio-only receiver ("Speaker").
+    #[allow(dead_code)]
+    pub const fn receiver_badge_speaker(self) -> &'static str {
+        match self {
+            Self::En => "Speaker",
+            Self::Es => "Altavoz",
+            Self::Fr => "Enceinte",
+            Self::De => "Lautsprecher",
+            Self::Pt => "Alto-falante",
+            Self::It => "Altoparlante",
+            Self::Zh => "扬声器",
+            Self::Ja => "スピーカー",
+        }
+    }
+
+    /// Descriptive receiver subtitle for an audio-only speaker ("Audio Speaker").
+    #[allow(dead_code)]
+    pub const fn receiver_subtitle_audio_speaker(self) -> &'static str {
+        match self {
+            Self::En => "Audio Speaker",
+            Self::Es => "Altavoz de audio",
+            Self::Fr => "Enceinte audio",
+            Self::De => "Audiolautsprecher",
+            Self::Pt => "Alto-falante de áudio",
+            Self::It => "Altoparlante audio",
+            Self::Zh => "音频扬声器",
+            Self::Ja => "オーディオスピーカー",
+        }
+    }
+
+    /// Receiver pill capability subtitle for audio-only targets ("Audio only").
+    #[allow(dead_code)]
+    pub const fn pill_audio_only(self) -> &'static str {
+        match self {
+            Self::En => "Audio only",
+            Self::Es => "Solo audio",
+            Self::Fr => "Audio uniquement",
+            Self::De => "Nur Audio",
+            Self::Pt => "Somente áudio",
+            Self::It => "Solo audio",
+            Self::Zh => "仅音频",
+            Self::Ja => "音声のみ",
+        }
+    }
+
+    /// Receiver pill subtitle for a direct-IP audio-only speaker.
+    #[allow(dead_code)]
+    pub const fn pill_audio_only_direct_ip(self) -> &'static str {
+        match self {
+            Self::En => "Audio only · Direct IP",
+            Self::Es => "Solo audio · IP directa",
+            Self::Fr => "Audio uniquement · IP directe",
+            Self::De => "Nur Audio · Direkte IP",
+            Self::Pt => "Somente áudio · IP direto",
+            Self::It => "Solo audio · IP diretto",
+            Self::Zh => "仅音频 · 直连 IP",
+            Self::Ja => "音声のみ · ダイレクト IP",
+        }
+    }
+
+    /// Live status line while streaming audio without screen sharing.
+    #[allow(dead_code)]
+    pub const fn status_streaming_audio(self) -> &'static str {
+        match self {
+            Self::En => "Streaming audio",
+            Self::Es => "Transmitiendo audio",
+            Self::Fr => "Diffusion audio en cours",
+            Self::De => "Audio wird übertragen",
+            Self::Pt => "Transmitindo áudio",
+            Self::It => "Trasmissione audio in corso",
+            Self::Zh => "正在传输音频",
+            Self::Ja => "オーディオをストリーミング中",
+        }
+    }
+
+    /// Detailed live status subtitle clarifying that no screen is being shared.
+    #[allow(dead_code)]
+    pub const fn status_audio_only_no_screen(self) -> &'static str {
+        match self {
+            Self::En => "Audio-only mode (no screen shared)",
+            Self::Es => "Modo solo audio (sin compartir pantalla)",
+            Self::Fr => "Mode audio seul (aucun écran partagé)",
+            Self::De => "Nur-Audio-Modus (kein Bildschirm geteilt)",
+            Self::Pt => "Modo somente áudio (nenhuma tela compartilhada)",
+            Self::It => "Modalità solo audio (nessuno schermo condiviso)",
+            Self::Zh => "仅音频模式（不共享屏幕）",
+            Self::Ja => "音声のみモード（画面は共有されません）",
+        }
+    }
+
+    /// Floating Audio Card secondary line while streaming audio without video encode latency.
+    #[allow(dead_code)]
+    pub fn floating_audio_only_active(self, timing_short: &str) -> String {
+        match self {
+            Self::En => format!("{timing_short}  ·  Streaming audio"),
+            Self::Es => format!("{timing_short}  ·  Transmitiendo audio"),
+            Self::Fr => format!("{timing_short}  ·  Diffusion audio"),
+            Self::De => format!("{timing_short}  ·  Audioübertragung"),
+            Self::Pt => format!("{timing_short}  ·  Transmitindo áudio"),
+            Self::It => format!("{timing_short}  ·  Trasmissione audio"),
+            Self::Zh => format!("{timing_short}  ·  仅传输音频"),
+            Self::Ja => format!("{timing_short}  ·  音声ストリーミング中"),
+        }
+    }
+
+    /// Stream Diagnostics value for the pipeline row while in Audio-Only mode.
+    #[allow(dead_code)]
+    pub const fn diag_pipeline_audio_only(self) -> &'static str {
+        match self {
+            Self::En => "PipeWire → Lossless Audio",
+            Self::Es => "PipeWire → Audio sin pérdida",
+            Self::Fr => "PipeWire → Audio sans perte",
+            Self::De => "PipeWire → Verlustfreies Audio",
+            Self::Pt => "PipeWire → Áudio sem perdas",
+            Self::It => "PipeWire → Audio senza perdita",
+            Self::Zh => "PipeWire → 无损音频",
+            Self::Ja => "PipeWire → ロスレスオーディオ",
+        }
+    }
+
+    /// Stream Diagnostics value for the video row while in Audio-Only mode.
+    #[allow(dead_code)]
+    pub const fn diag_video_disabled_audio_only(self) -> &'static str {
+        match self {
+            Self::En => "Off (Audio-only mode)",
+            Self::Es => "Desactivado (modo solo audio)",
+            Self::Fr => "Désactivée (mode audio seul)",
+            Self::De => "Aus (Nur-Audio-Modus)",
+            Self::Pt => "Desativado (modo somente áudio)",
+            Self::It => "Disattivato (modalità solo audio)",
+            Self::Zh => "已关闭（仅音频模式）",
+            Self::Ja => "オフ（音声のみモード）",
+        }
+    }
+
+    /// Direct-IP probe error when a receiver advertises neither screen mirroring nor audio streaming.
+    #[allow(dead_code)]
+    pub fn direct_ip_error_unsupported(self, device_name: &str) -> String {
+        match self {
+            Self::En => {
+                format!("{device_name} does not advertise screen mirroring or audio streaming.")
+            }
+            Self::Es => {
+                format!("{device_name} no anuncia duplicación de pantalla ni transmisión de audio.")
+            }
+            Self::Fr => {
+                format!("{device_name} n’annonce ni la recopie d’écran ni la diffusion audio.")
+            }
+            Self::De => {
+                format!("{device_name} meldet weder Bildschirmspiegelung noch Audioübertragung.")
+            }
+            Self::Pt => {
+                format!("{device_name} não anuncia espelhamento de tela nem transmissão de áudio.")
+            }
+            Self::It => {
+                format!("{device_name} non supporta né la duplicazione dello schermo né l’audio.")
+            }
+            Self::Zh => format!("{device_name} 未声明支持屏幕镜像或音频传输。"),
+            Self::Ja => format!(
+                "{device_name} は画面ミラーリングにも音声ストリーミングにも対応していません。"
+            ),
+        }
+    }
+
+    // ========================================================================
+    // Adaptive Bitrate & Timing Protocol Diagnostics
+    // ========================================================================
+
+    /// Compact Stream Diagnostics row label for live bitrate ("Bitrate").
+    #[allow(dead_code)]
+    pub const fn diag_bitrate(self) -> &'static str {
+        match self {
+            Self::En => "Bitrate",
+            Self::Es => "Tasa de bits",
+            Self::Fr => "Débit",
+            Self::De => "Bitrate",
+            Self::Pt => "Taxa de bits",
+            Self::It => "Bitrate",
+            Self::Zh => "码率",
+            Self::Ja => "ビットレート",
+        }
+    }
+
+    /// Stream Diagnostics row label for adaptive bitrate telemetry ("Adaptive Bitrate").
+    #[allow(dead_code)]
+    pub const fn diag_adaptive_bitrate(self) -> &'static str {
+        match self {
+            Self::En => "Adaptive Bitrate",
+            Self::Es => "Tasa adaptativa",
+            Self::Fr => "Débit adaptatif",
+            Self::De => "Adaptive Bitrate",
+            Self::Pt => "Taxa adaptável",
+            Self::It => "Bitrate adattivo",
+            Self::Zh => "自适应码率",
+            Self::Ja => "適応ビットレート",
+        }
+    }
+
+    /// Standby value for the bitrate row when no video stream is active.
+    #[allow(dead_code)]
+    pub const fn diag_bitrate_standby(self) -> &'static str {
+        match self {
+            Self::En => "Standby",
+            Self::Es => "En espera",
+            Self::Fr => "En veille",
+            Self::De => "Bereitschaft",
+            Self::Pt => "Em espera",
+            Self::It => "In attesa",
+            Self::Zh => "待机",
+            Self::Ja => "待機中",
+        }
+    }
+
+    /// Formats live bitrate in Mbps alongside a localized adaptation/congestion state.
+    #[allow(dead_code)]
+    pub fn diag_bitrate_val(self, mbps: f64, state: &str) -> String {
+        match self {
+            Self::En => format!("{mbps:.1} Mbps ({state})"),
+            Self::Es => format!("{mbps:.1} Mbps ({state})"),
+            Self::Fr => format!("{mbps:.1} Mbit/s ({state})"),
+            Self::De => format!("{mbps:.1} Mbit/s ({state})"),
+            Self::Pt => format!("{mbps:.1} Mbps ({state})"),
+            Self::It => format!("{mbps:.1} Mbps ({state})"),
+            Self::Zh => format!("{mbps:.1} Mbps（{state}）"),
+            Self::Ja => format!("{mbps:.1} Mbps（{state}）"),
+        }
+    }
+
+    /// Adaptive bitrate state: stable target rate with healthy transport.
+    #[allow(dead_code)]
+    pub const fn abr_state_steady(self) -> &'static str {
+        match self {
+            Self::En => "Steady",
+            Self::Es => "Estable",
+            Self::Fr => "Stable",
+            Self::De => "Stabil",
+            Self::Pt => "Estável",
+            Self::It => "Stabile",
+            Self::Zh => "稳定",
+            Self::Ja => "安定",
+        }
+    }
+
+    /// Adaptive bitrate state: actively adjusting bitrate to match link conditions.
+    #[allow(dead_code)]
+    pub const fn abr_state_adapting(self) -> &'static str {
+        match self {
+            Self::En => "Adapting",
+            Self::Es => "Ajustando",
+            Self::Fr => "Adaptation",
+            Self::De => "Anpassung",
+            Self::Pt => "Adaptando",
+            Self::It => "Adattamento",
+            Self::Zh => "调整中",
+            Self::Ja => "調整中",
+        }
+    }
+
+    /// Adaptive bitrate state: stepping down bitrate due to network congestion.
+    #[allow(dead_code)]
+    pub const fn abr_state_congested(self) -> &'static str {
+        match self {
+            Self::En => "Congested",
+            Self::Es => "Congestionado",
+            Self::Fr => "Congestionné",
+            Self::De => "Überlastet",
+            Self::Pt => "Congestionado",
+            Self::It => "Congestionato",
+            Self::Zh => "拥塞",
+            Self::Ja => "混雑中",
+        }
+    }
+
+    /// Adaptive bitrate state: probing upward after congestion subsides.
+    #[allow(dead_code)]
+    pub const fn abr_state_recovering(self) -> &'static str {
+        match self {
+            Self::En => "Recovering",
+            Self::Es => "Recuperando",
+            Self::Fr => "Récupération",
+            Self::De => "Erholt sich",
+            Self::Pt => "Recuperando",
+            Self::It => "In ripresa",
+            Self::Zh => "恢复中",
+            Self::Ja => "回復中",
+        }
+    }
+
+    /// Compact clock-sync timing protocol value for PTP ("PTP").
+    #[allow(dead_code)]
+    pub const fn timing_protocol_ptp(self) -> &'static str {
+        match self {
+            Self::En
+            | Self::Es
+            | Self::Fr
+            | Self::De
+            | Self::Pt
+            | Self::It
+            | Self::Zh
+            | Self::Ja => "PTP",
+        }
+    }
+
+    /// Compact clock-sync timing protocol value for direct NTP ("NTP").
+    #[allow(dead_code)]
+    pub const fn timing_protocol_ntp(self) -> &'static str {
+        match self {
+            Self::En
+            | Self::Es
+            | Self::Fr
+            | Self::De
+            | Self::Pt
+            | Self::It
+            | Self::Zh
+            | Self::Ja => "NTP",
+        }
+    }
+
+    /// Compact clock-sync timing protocol value when automatic NTP fallback is active.
+    #[allow(dead_code)]
+    pub const fn timing_protocol_ntp_fallback(self) -> &'static str {
+        match self {
+            Self::En => "NTP fallback",
+            Self::Es => "NTP (respaldo)",
+            Self::Fr => "NTP (secours)",
+            Self::De => "NTP-Fallback",
+            Self::Pt => "NTP (alternativo)",
+            Self::It => "NTP (fallback)",
+            Self::Zh => "NTP 回退",
+            Self::Ja => "NTP フォールバック",
+        }
+    }
+
+    /// Short Floating Audio Card timing badge when automatic NTP fallback is active.
+    #[allow(dead_code)]
+    pub const fn timing_short_ntp_fallback(self) -> &'static str {
+        match self {
+            Self::En => "NTP Fallback",
+            Self::Es => "NTP (respaldo)",
+            Self::Fr => "NTP (secours)",
+            Self::De => "NTP-Fallback",
+            Self::Pt => "NTP (alternativo)",
+            Self::It => "NTP (fallback)",
+            Self::Zh => "NTP 回退",
+            Self::Ja => "NTP フォールバック",
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1955,6 +2536,139 @@ mod tests {
                     "direct_ip_error_no_mirror",
                     loc.direct_ip_error_no_mirror("Speaker"),
                 ),
+                (
+                    "quality_section_label",
+                    loc.quality_section_label().to_string(),
+                ),
+                ("quality_preset_auto", loc.quality_preset_auto().to_string()),
+                (
+                    "quality_preset_1080p60",
+                    loc.quality_preset_1080p60().to_string(),
+                ),
+                (
+                    "quality_preset_1080p30",
+                    loc.quality_preset_1080p30().to_string(),
+                ),
+                (
+                    "quality_preset_720p60",
+                    loc.quality_preset_720p60().to_string(),
+                ),
+                (
+                    "quality_preset_auto_desc",
+                    loc.quality_preset_auto_desc().to_string(),
+                ),
+                (
+                    "quality_preset_1080p60_desc",
+                    loc.quality_preset_1080p60_desc().to_string(),
+                ),
+                (
+                    "quality_preset_1080p30_desc",
+                    loc.quality_preset_1080p30_desc().to_string(),
+                ),
+                (
+                    "quality_preset_720p60_desc",
+                    loc.quality_preset_720p60_desc().to_string(),
+                ),
+                ("mode_segment_audio", loc.mode_segment_audio().to_string()),
+                (
+                    "mode_segment_audio_only",
+                    loc.mode_segment_audio_only().to_string(),
+                ),
+                (
+                    "mode_tray_audio_only",
+                    loc.mode_tray_audio_only().to_string(),
+                ),
+                (
+                    "tray_audio_only_toggle",
+                    loc.tray_audio_only_toggle().to_string(),
+                ),
+                (
+                    "mode_active_badge_audio_only",
+                    loc.mode_active_badge_audio_only().to_string(),
+                ),
+                (
+                    "mode_stop_verb_audio_only",
+                    loc.mode_stop_verb_audio_only().to_string(),
+                ),
+                (
+                    "receiver_badge_speaker",
+                    loc.receiver_badge_speaker().to_string(),
+                ),
+                (
+                    "receiver_subtitle_audio_speaker",
+                    loc.receiver_subtitle_audio_speaker().to_string(),
+                ),
+                ("pill_audio_only", loc.pill_audio_only().to_string()),
+                (
+                    "pill_audio_only_direct_ip",
+                    loc.pill_audio_only_direct_ip().to_string(),
+                ),
+                (
+                    "status_streaming_audio",
+                    loc.status_streaming_audio().to_string(),
+                ),
+                (
+                    "status_audio_only_no_screen",
+                    loc.status_audio_only_no_screen().to_string(),
+                ),
+                (
+                    "floating_audio_only_active",
+                    loc.floating_audio_only_active(loc.timing_short_ntp_fallback()),
+                ),
+                (
+                    "diag_pipeline_audio_only",
+                    loc.diag_pipeline_audio_only().to_string(),
+                ),
+                (
+                    "diag_video_disabled_audio_only",
+                    loc.diag_video_disabled_audio_only().to_string(),
+                ),
+                (
+                    "direct_ip_error_unsupported",
+                    loc.direct_ip_error_unsupported("Speaker"),
+                ),
+                ("diag_bitrate", loc.diag_bitrate().to_string()),
+                (
+                    "diag_adaptive_bitrate",
+                    loc.diag_adaptive_bitrate().to_string(),
+                ),
+                (
+                    "diag_bitrate_standby",
+                    loc.diag_bitrate_standby().to_string(),
+                ),
+                (
+                    "diag_bitrate_val_steady",
+                    loc.diag_bitrate_val(8.4, loc.abr_state_steady()),
+                ),
+                (
+                    "diag_bitrate_val_adapting",
+                    loc.diag_bitrate_val(6.2, loc.abr_state_adapting()),
+                ),
+                (
+                    "diag_bitrate_val_congested",
+                    loc.diag_bitrate_val(3.5, loc.abr_state_congested()),
+                ),
+                (
+                    "diag_bitrate_val_recovering",
+                    loc.diag_bitrate_val(5.8, loc.abr_state_recovering()),
+                ),
+                ("abr_state_steady", loc.abr_state_steady().to_string()),
+                ("abr_state_adapting", loc.abr_state_adapting().to_string()),
+                ("abr_state_congested", loc.abr_state_congested().to_string()),
+                (
+                    "abr_state_recovering",
+                    loc.abr_state_recovering().to_string(),
+                ),
+                ("timing_protocol_ptp", loc.timing_protocol_ptp().to_string()),
+                ("timing_protocol_ntp", loc.timing_protocol_ntp().to_string()),
+                (
+                    "timing_protocol_ntp_fallback",
+                    loc.timing_protocol_ntp_fallback().to_string(),
+                ),
+                (
+                    "timing_short_ntp_fallback",
+                    loc.timing_short_ntp_fallback().to_string(),
+                ),
             ];
 
             for mode in CaptureModeChoice::ALL {
@@ -1984,6 +2698,147 @@ mod tests {
                 assert!(
                     !lower.contains("apple"),
                     "forbidden Apple trademark substring in {loc:?}::{key}: {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_v02_quality_audio_only_abr_and_timing_translations() {
+        for &loc in Locale::all() {
+            // Compact segment labels stay concise for the 440 px Control Sheet 4-way capsule.
+            for (name, label) in [
+                ("quality_preset_auto", loc.quality_preset_auto()),
+                ("quality_preset_1080p60", loc.quality_preset_1080p60()),
+                ("quality_preset_1080p30", loc.quality_preset_1080p30()),
+                ("quality_preset_720p60", loc.quality_preset_720p60()),
+                ("mode_segment_audio", loc.mode_segment_audio()),
+            ] {
+                assert!(
+                    label.chars().count() <= 10,
+                    "segment label {loc:?}::{name} too wide ({} chars): {label}",
+                    label.chars().count()
+                );
+            }
+
+            // Quality preset descriptions include their target resolution or frame rate cue.
+            assert!(loc.quality_preset_auto_desc().contains("1080p60"));
+            assert!(loc.quality_preset_1080p60_desc().contains("60 fps"));
+            assert!(loc.quality_preset_1080p30_desc().contains("30 fps"));
+            assert!(loc.quality_preset_720p60_desc().contains("720p60"));
+
+            // All 4 ABR congestion/adaptation states are mutually distinct within each locale.
+            let abr_states = [
+                loc.abr_state_steady(),
+                loc.abr_state_adapting(),
+                loc.abr_state_congested(),
+                loc.abr_state_recovering(),
+            ];
+            for i in 0..abr_states.len() {
+                for j in (i + 1)..abr_states.len() {
+                    assert_ne!(
+                        abr_states[i], abr_states[j],
+                        "duplicate ABR state string in {loc:?}: {}",
+                        abr_states[i]
+                    );
+                }
+            }
+
+            // Formatted bitrate value interpolates numeric Mbps and the localized ABR state.
+            let formatted = loc.diag_bitrate_val(8.4, loc.abr_state_steady());
+            assert!(formatted.contains("8.4"), "{loc:?}: {formatted}");
+            assert!(
+                formatted.contains(loc.abr_state_steady()),
+                "{loc:?}: {formatted}"
+            );
+
+            // Compact timing protocol values preserve protocol tokens and distinguish fallback.
+            assert_eq!(loc.timing_protocol_ptp(), "PTP");
+            assert_eq!(loc.timing_protocol_ntp(), "NTP");
+            assert!(loc.timing_protocol_ntp_fallback().contains("NTP"));
+            assert_ne!(
+                loc.timing_protocol_ntp_fallback(),
+                loc.timing_protocol_ntp(),
+                "fallback label must differ from direct NTP in {loc:?}"
+            );
+            assert!(loc.timing_short_ntp_fallback().contains("NTP"));
+            assert!(loc.diag_pipeline_audio_only().contains("PipeWire"));
+            assert!(loc
+                .floating_audio_only_active(loc.timing_short_ptp_locked())
+                .contains(loc.timing_short_ptp_locked()));
+            assert!(loc
+                .direct_ip_error_unsupported("Living Room")
+                .contains("Living Room"));
+
+            // Non-English locales provide localized translations rather than verbatim English copy.
+            if loc != Locale::En {
+                assert_ne!(
+                    loc.quality_section_label(),
+                    Locale::En.quality_section_label()
+                );
+                assert_ne!(
+                    loc.quality_preset_auto_desc(),
+                    Locale::En.quality_preset_auto_desc()
+                );
+                assert_ne!(
+                    loc.quality_preset_1080p60_desc(),
+                    Locale::En.quality_preset_1080p60_desc()
+                );
+                assert_ne!(
+                    loc.quality_preset_1080p30_desc(),
+                    Locale::En.quality_preset_1080p30_desc()
+                );
+                assert_ne!(
+                    loc.quality_preset_720p60_desc(),
+                    Locale::En.quality_preset_720p60_desc()
+                );
+                assert_ne!(
+                    loc.mode_segment_audio_only(),
+                    Locale::En.mode_segment_audio_only()
+                );
+                assert_ne!(
+                    loc.mode_tray_audio_only(),
+                    Locale::En.mode_tray_audio_only()
+                );
+                assert_ne!(
+                    loc.tray_audio_only_toggle(),
+                    Locale::En.tray_audio_only_toggle()
+                );
+                assert_ne!(
+                    loc.mode_stop_verb_audio_only(),
+                    Locale::En.mode_stop_verb_audio_only()
+                );
+                assert_ne!(
+                    loc.receiver_badge_speaker(),
+                    Locale::En.receiver_badge_speaker()
+                );
+                assert_ne!(
+                    loc.receiver_subtitle_audio_speaker(),
+                    Locale::En.receiver_subtitle_audio_speaker()
+                );
+                assert_ne!(loc.pill_audio_only(), Locale::En.pill_audio_only());
+                assert_ne!(
+                    loc.status_streaming_audio(),
+                    Locale::En.status_streaming_audio()
+                );
+                assert_ne!(
+                    loc.status_audio_only_no_screen(),
+                    Locale::En.status_audio_only_no_screen()
+                );
+                assert_ne!(
+                    loc.diag_video_disabled_audio_only(),
+                    Locale::En.diag_video_disabled_audio_only()
+                );
+                assert_ne!(loc.abr_state_steady(), Locale::En.abr_state_steady());
+                assert_ne!(loc.abr_state_adapting(), Locale::En.abr_state_adapting());
+                assert_ne!(loc.abr_state_congested(), Locale::En.abr_state_congested());
+                assert_ne!(
+                    loc.abr_state_recovering(),
+                    Locale::En.abr_state_recovering()
+                );
+                assert_ne!(
+                    loc.timing_protocol_ntp_fallback(),
+                    Locale::En.timing_protocol_ntp_fallback()
                 );
             }
         }
