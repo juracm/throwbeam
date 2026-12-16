@@ -9,7 +9,11 @@ use iced::widget::{
     button, column, container, row, rule, scrollable, slider, svg, text, text_input, Space,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Theme};
-use throwbeam_core::{DiscoveredDevice, DiscoverySource, RealtimeAudioFormat, TimingMode};
+use throwbeam_core::airplay2::{TimingFallbackReason, TimingProtocol};
+use throwbeam_core::{
+    CongestionLevel, DiscoveredDevice, DiscoverySource, RealtimeAudioFormat, StreamQualityPreset,
+    TimingMode,
+};
 use throwbeam_linux::LinuxCodecBackend;
 
 use crate::engine::{InspectorSnapshot, SessionPhase};
@@ -237,6 +241,16 @@ pub fn classify_device_icon(model: &str) -> DeviceIconKind {
     }
 }
 
+/// Classifies a [`DiscoveredDevice`] into a display, speaker, or smart TV icon family,
+/// always returning [`DeviceIconKind::Speaker`] for audio-only speakers regardless of model name.
+pub fn classify_device_icon_for(dev: &DiscoveredDevice) -> DeviceIconKind {
+    if dev.is_audio_only() {
+        DeviceIconKind::Speaker
+    } else {
+        classify_device_icon(&dev.model)
+    }
+}
+
 fn artwork_handle(is_streaming: bool) -> svg::Handle {
     static IDLE: OnceLock<svg::Handle> = OnceLock::new();
     static LIVE: OnceLock<svg::Handle> = OnceLock::new();
@@ -415,7 +429,6 @@ pub fn elevated_tile_style(_theme: &Theme) -> container::Style {
     }
 }
 
-#[cfg(test)]
 pub fn status_pill_style(accent: Color) -> impl Fn(&Theme) -> container::Style {
     let fill = mix_rgb(AP_SHEET_GLASS, accent, 0.18);
     let stroke = mix_rgb(AP_SHEET_GLASS, accent, 0.55);
@@ -648,12 +661,16 @@ pub fn mode_segment_idle_selected_style(_theme: &Theme, status: button::Status) 
     }
 }
 
-/// Unselected segment inside the recessed Display Mode trough.
+/// Unselected segment inside the recessed Display Mode or Quality trough.
 pub fn mode_segment_unselected_style(_theme: &Theme, status: button::Status) -> button::Style {
     let (bg, fg) = match status {
         button::Status::Hovered => (mix_rgb(AP_TROUGH_DARK, AP_PILL_IDLE, 0.55), AP_TEXT_PRIMARY),
         button::Status::Pressed => (AP_PILL_PRESSED, AP_TEXT_PRIMARY),
-        button::Status::Active | button::Status::Disabled => (AP_TROUGH_DARK, AP_TEXT_SECONDARY),
+        button::Status::Disabled => (
+            AP_TROUGH_DARK,
+            mix_rgb(AP_TROUGH_DARK, AP_TEXT_SECONDARY, 0.45),
+        ),
+        button::Status::Active => (AP_TROUGH_DARK, AP_TEXT_SECONDARY),
     };
     button::Style {
         background: Some(Background::Color(bg)),
@@ -875,11 +892,13 @@ pub struct InspectorViewProps<'a, Message> {
     pub tray_available: bool,
     pub discovered_devices: &'a [DiscoveredDevice],
     pub preferred_mode: CaptureModeChoice,
+    pub quality_preset: StreamQualityPreset,
     pub volume_level: f32,
     pub volume_muted: bool,
     pub diagnostics_expanded: bool,
     pub doctor_copy_status: Option<&'a str>,
     pub on_select_mode: fn(CaptureModeChoice) -> Message,
+    pub on_select_quality: fn(StreamQualityPreset) -> Message,
     pub on_cast_mode: fn(DiscoveredDevice, CaptureModeChoice) -> Message,
     pub on_volume_changed: fn(f32) -> Message,
     pub on_toggle_mute: Message,
@@ -894,6 +913,9 @@ pub struct InspectorViewProps<'a, Message> {
 
 /// Formats the active capture -> encode pipeline badge for Stream Diagnostics in `locale`.
 pub fn format_pipeline_badge_for(snap: &InspectorSnapshot, locale: Locale) -> Cow<'static, str> {
+    if snap.audio_only {
+        return Cow::Borrowed(locale.diag_pipeline_audio_only());
+    }
     match snap.backend {
         Some(LinuxCodecBackend::VaApiHardware) => {
             let path = if snap.telemetry.capture_is_dmabuf {
@@ -1001,6 +1023,94 @@ pub fn ellipsize_chars<'a>(input: &'a str, max_chars: usize) -> Cow<'a, str> {
         .unwrap_or(input.len());
     let prefix = input[..cut_byte].trim_end();
     Cow::Owned(format!("{prefix}…"))
+}
+
+fn status_badge_pill<'a, Message: 'a>(label: &'a str, accent: Color) -> Element<'a, Message> {
+    let text_color = mix_rgb(AP_TEXT_PRIMARY, accent, 0.28);
+    container(
+        text(label)
+            .size(10)
+            .color(text_color)
+            .wrapping(text::Wrapping::None),
+    )
+    .padding([2, 7])
+    .style(status_pill_style(accent))
+    .into()
+}
+
+fn metric_kv_with_pill_row<'a, Message: 'a>(
+    label: &'a str,
+    value: impl Into<Cow<'a, str>>,
+    pill_label: &'a str,
+    pill_accent: Color,
+) -> Element<'a, Message> {
+    row![
+        text(label)
+            .size(12)
+            .color(AP_TEXT_SECONDARY)
+            .wrapping(text::Wrapping::None),
+        container(
+            row![
+                text(value.into())
+                    .size(12)
+                    .color(AP_TEXT_PRIMARY)
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .align_x(iced::alignment::Horizontal::Right),
+                status_badge_pill(pill_label, pill_accent),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .align_x(iced::alignment::Horizontal::Right)
+        .clip(true),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn is_ntp_fallback_active(snap: &InspectorSnapshot) -> bool {
+    matches!(snap.timing_mode, Some(TimingMode::NtpFallback))
+        || matches!(
+            snap.timing_fallback_reason,
+            Some(
+                TimingFallbackReason::ReceiverRejectedPtpSetup { .. }
+                    | TimingFallbackReason::LocalPtpSyncFailed
+            )
+        )
+}
+
+fn timing_protocol_pill(snap: &InspectorSnapshot, locale: Locale) -> Option<(&'static str, Color)> {
+    if is_ntp_fallback_active(snap) {
+        return Some((locale.timing_protocol_ntp_fallback(), AP_ORANGE));
+    }
+    match (snap.timing_mode, snap.timing_protocol) {
+        (Some(TimingMode::PtpConfirmed | TimingMode::Ptp), _)
+        | (None, Some(TimingProtocol::Ptp)) => Some((locale.timing_protocol_ptp(), AP_GREEN)),
+        (Some(TimingMode::Ntp), _) | (None, Some(TimingProtocol::Ntp)) => {
+            Some((locale.timing_protocol_ntp(), AP_BLUE))
+        }
+        (Some(TimingMode::NtpFallback), _) => {
+            Some((locale.timing_protocol_ntp_fallback(), AP_ORANGE))
+        }
+        (None, None) => None,
+    }
+}
+
+fn abr_pill_spec(snap: &InspectorSnapshot, locale: Locale) -> (&'static str, Color) {
+    let recovering = snap.abr_congestion_level == CongestionLevel::None
+        && snap.target_bitrate_bps > snap.current_bitrate_bps;
+    let label = locale.abr_congestion_label(snap.abr_congestion_level, recovering);
+    let accent = match snap.abr_congestion_level {
+        CongestionLevel::None if recovering => AP_BLUE,
+        CongestionLevel::None => AP_GREEN,
+        CongestionLevel::Mild | CongestionLevel::Moderate => AP_ORANGE,
+        CongestionLevel::Severe => AP_RED,
+    };
+    (label, accent)
 }
 
 fn metric_kv_row<'a, Message: 'a>(
@@ -1169,7 +1279,17 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
                 AP_ORANGE,
             ),
             SessionPhase::Streaming => {
-                let detail = if t.canvas_width > 0 && t.canvas_height > 0 {
+                let detail = if snap.audio_only || snap.active_mode.is_audio_only() {
+                    Cow::Owned(format!(
+                        "{}  ·  {}",
+                        snap.active_mode.active_badge_for(locale),
+                        format_audio_format_badge_for(
+                            snap.audio_format,
+                            snap.audio_gain_boost,
+                            locale
+                        )
+                    ))
+                } else if t.canvas_width > 0 && t.canvas_height > 0 {
                     Cow::Owned(format!(
                         "{}  ·  {}×{} @ {} fps",
                         snap.active_mode.active_badge_for(locale),
@@ -1257,7 +1377,7 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
     .spacing(8)
     .align_y(Alignment::Center);
 
-    // 3. Segmented Display Mode Capsule (`Mirror Display` · `Extend Display` · `Share Window…`)
+    // 3. 4-Way Segmented Mode Capsule (`Mirror` · `Extend` · `Window…` · `Audio`)
     let is_streaming_or_stopping =
         matches!(snap.phase, SessionPhase::Streaming | SessionPhase::Stopping);
     let highlighted_mode = if is_streaming_or_stopping {
@@ -1265,9 +1385,17 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
     } else {
         props.preferred_mode
     };
+    let connected_device_is_audio_only = is_active
+        && snap.active_device_id.as_deref().is_some_and(|active_id| {
+            props
+                .discovered_devices
+                .iter()
+                .any(|d| d.id == active_id && d.is_audio_only())
+        });
 
     let mut mode_segments = row![].spacing(3).align_y(Alignment::Center);
     for mode in CaptureModeChoice::ALL {
+        let segment_disabled = connected_device_is_audio_only && !mode.is_audio_only();
         let is_selected = highlighted_mode == mode;
         let is_switching_window =
             is_streaming_or_stopping && snap.active_mode == CaptureModeChoice::SingleWindow;
@@ -1282,15 +1410,15 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
             };
         mode_segments = mode_segments.push(
             button(
-                container(text(label).size(12).wrapping(text::Wrapping::None))
+                container(text(label).size(11).wrapping(text::Wrapping::None))
                     .width(Length::Fill)
                     .center_x(Length::Fill)
                     .clip(true),
             )
             .width(Length::Fill)
-            .padding([7, 5])
+            .padding([7, 4])
             .style(seg_style)
-            .on_press((props.on_select_mode)(mode)),
+            .on_press_maybe((!segment_disabled).then(|| (props.on_select_mode)(mode))),
         );
     }
 
@@ -1298,6 +1426,64 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
         .padding(3)
         .width(Length::Fill)
         .style(mode_trough_style);
+
+    // 3b. Compact 1-Row Quality Preset Selector (hidden when Audio-Only mode is active)
+    let hide_quality_row =
+        highlighted_mode.is_audio_only() || (is_streaming_or_stopping && snap.audio_only);
+    let active_quality = if is_streaming_or_stopping {
+        snap.quality_preset
+    } else {
+        props.quality_preset
+    };
+    let quality_row: Option<Element<'a, Message>> = if hide_quality_row {
+        None
+    } else {
+        let mut quality_segments = row![].spacing(3).align_y(Alignment::Center);
+        for preset in StreamQualityPreset::ALL {
+            let is_selected = active_quality == preset;
+            let seg_style: fn(&Theme, button::Status) -> button::Style =
+                if is_selected && is_streaming_or_stopping {
+                    mode_segment_live_selected_style
+                } else if is_selected {
+                    mode_segment_idle_selected_style
+                } else {
+                    mode_segment_unselected_style
+                };
+            quality_segments = quality_segments.push(
+                button(
+                    container(
+                        text(locale.quality_preset_label(preset))
+                            .size(11)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .width(Length::Fill)
+                    .center_x(Length::Fill)
+                    .clip(true),
+                )
+                .width(Length::Fill)
+                .padding([5, 4])
+                .style(seg_style)
+                .on_press((props.on_select_quality)(preset)),
+            );
+        }
+        let quality_trough = container(quality_segments)
+            .padding(3)
+            .width(Length::Fill)
+            .style(mode_trough_style);
+        Some(
+            row![
+                text(locale.quality_section_label())
+                    .size(12)
+                    .color(AP_TEXT_SECONDARY)
+                    .wrapping(text::Wrapping::None),
+                quality_trough,
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .into(),
+        )
+    };
 
     // 4. Pill Stack: `Move to This Computer` (when active) + Discovered Receiver Stadium Capsules
     let mut pills_col = column![].spacing(9).width(Length::Fill);
@@ -1358,7 +1544,7 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
             let name = ellipsize_chars(&raw_name, 52).into_owned();
             let connected_here =
                 is_active && snap.active_device_id.as_deref() == Some(dev.id.as_str());
-            let icon_kind = classify_device_icon(&dev.model);
+            let icon_kind = classify_device_icon_for(dev);
 
             let sub_caption: Option<Cow<'static, str>> = if connected_here {
                 match &snap.phase {
@@ -1374,6 +1560,12 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
                     SessionPhase::Connecting => Some(Cow::Borrowed(locale.status_connecting())),
                     SessionPhase::Stopping => Some(Cow::Borrowed(locale.status_disconnecting())),
                     _ => None,
+                }
+            } else if dev.is_audio_only() {
+                if dev.discovery_source == DiscoverySource::DirectIpGetInfo {
+                    Some(Cow::Borrowed(locale.pill_audio_only_direct_ip()))
+                } else {
+                    Some(Cow::Borrowed(locale.pill_audio_only()))
                 }
             } else if dev.discovery_source == DiscoverySource::DirectIpGetInfo {
                 Some(Cow::Borrowed(locale.pill_direct_ip()))
@@ -1435,7 +1627,12 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
             let action_msg = if connected_here {
                 props.on_stop.clone()
             } else {
-                (props.on_cast_mode)(dev.clone(), launch_mode)
+                let effective_launch_mode = if dev.is_audio_only() {
+                    CaptureModeChoice::AudioOnly
+                } else {
+                    launch_mode
+                };
+                (props.on_cast_mode)(dev.clone(), effective_launch_mode)
             };
 
             pills_col = pills_col.push(
@@ -1448,21 +1645,41 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
         }
     }
 
-    let main_sheet = container(
-        column![header_row, volume_row, mode_trough, pills_col]
-            .spacing(14)
-            .width(Length::Fill),
-    )
-    .padding([18, 18])
-    .width(Length::Fill)
-    .style(control_sheet_style);
+    let mut main_col = column![header_row, volume_row, mode_trough]
+        .spacing(12)
+        .width(Length::Fill);
+    if let Some(q_row) = quality_row {
+        main_col = main_col.push(q_row);
+    }
+    main_col = main_col.push(pills_col);
+
+    let main_sheet = container(main_col)
+        .padding([18, 18])
+        .width(Length::Fill)
+        .style(control_sheet_style);
 
     // 5. Secondary Floating Audio & Session Status Card
     let (floating_primary, floating_secondary): (Cow<'a, str>, Cow<'a, str>) = if is_streaming {
-        let timing_short = match snap.timing_mode {
-            Some(TimingMode::PtpConfirmed | TimingMode::Ptp) => locale.timing_short_ptp_locked(),
-            Some(TimingMode::Ntp | TimingMode::NtpFallback) => locale.timing_short_ntp_locked(),
-            None => locale.timing_short_syncing(),
+        let timing_short = if is_ntp_fallback_active(snap) {
+            locale.timing_short_ntp_fallback()
+        } else {
+            match (snap.timing_mode, snap.timing_protocol) {
+                (Some(TimingMode::PtpConfirmed | TimingMode::Ptp), _)
+                | (None, Some(TimingProtocol::Ptp)) => locale.timing_short_ptp_locked(),
+                (Some(TimingMode::Ntp), _) | (None, Some(TimingProtocol::Ntp)) => {
+                    locale.timing_short_ntp_locked()
+                }
+                (Some(TimingMode::NtpFallback), _) => locale.timing_short_ntp_fallback(),
+                (None, None) => locale.timing_short_syncing(),
+            }
+        };
+        let secondary = if snap.audio_only || snap.active_mode.is_audio_only() {
+            Cow::Owned(locale.floating_audio_only_active(timing_short))
+        } else {
+            Cow::Owned(
+                locale
+                    .floating_encode_latency(timing_short, t.avg_encode_latency_us as f64 / 1000.0),
+            )
         };
         (
             Cow::Owned(format!(
@@ -1470,10 +1687,7 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
                 ellipsize_chars(&snap.target_name, 36),
                 format_audio_format_badge_for(snap.audio_format, snap.audio_gain_boost, locale)
             )),
-            Cow::Owned(
-                locale
-                    .floating_encode_latency(timing_short, t.avg_encode_latency_us as f64 / 1000.0),
-            ),
+            secondary,
         )
     } else {
         let secondary = if props.tray_available {
@@ -1546,7 +1760,9 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
             .video_cipher
             .map(|c| c.as_str())
             .unwrap_or_else(|| locale.diag_standby_lower());
-        let res_str = if t.canvas_width > 0 && t.canvas_height > 0 {
+        let res_str = if snap.audio_only {
+            locale.diag_video_disabled_audio_only().to_string()
+        } else if t.canvas_width > 0 && t.canvas_height > 0 {
             format!(
                 "{}×{} @ {} fps ({:.2} ms)",
                 t.canvas_width,
@@ -1586,40 +1802,81 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
             rule::horizontal(1).style(subtle_rule_style),
             metric_kv_row(locale.diag_pipeline(), pipeline_badge),
             metric_kv_row(locale.diag_canvas_encode(), res_str),
-            metric_kv_row(locale.diag_clock_sync(), timing_badge),
-            metric_kv_row(
-                locale.diag_cipher_wifi(),
+        ]
+        .spacing(6);
+
+        if !snap.audio_only {
+            let bitrate_row = if snap.current_bitrate_bps > 0 {
+                let mbps = snap.current_bitrate_bps as f64 / 1_000_000.0;
+                let preset_label = locale.quality_preset_label(snap.quality_preset);
+                let (abr_label, abr_accent) = abr_pill_spec(snap, locale);
+                metric_kv_with_pill_row(
+                    locale.diag_bitrate(),
+                    format!("{mbps:.1} Mbps · {preset_label}"),
+                    abr_label,
+                    abr_accent,
+                )
+            } else {
+                metric_kv_row(locale.diag_bitrate(), locale.diag_bitrate_standby())
+            };
+            diag_col = diag_col.push(bitrate_row);
+        }
+
+        let clock_sync_row =
+            if let Some((proto_label, proto_accent)) = timing_protocol_pill(snap, locale) {
+                metric_kv_with_pill_row(
+                    locale.diag_clock_sync(),
+                    timing_badge,
+                    proto_label,
+                    proto_accent,
+                )
+            } else {
+                metric_kv_row(locale.diag_clock_sync(), timing_badge)
+            };
+        diag_col = diag_col.push(clock_sync_row);
+
+        diag_col = diag_col.push(metric_kv_row(
+            locale.diag_cipher_wifi(),
+            if snap.audio_only {
+                wifi_str.into_owned()
+            } else {
                 format!("{cipher_str} · {wifi_str}")
-            ),
-            metric_kv_row(
-                locale.diag_video_sent(),
-                locale.diag_video_frames(t.video_frames_sent, &format_bytes(t.video_bytes_sent)),
-            ),
-            metric_kv_row(
-                locale.diag_keepalives_overruns(),
-                format!("{} / {}", t.static_keepalive_frames, t.ring_overruns),
-            ),
-            metric_kv_row(
+            },
+        ));
+
+        if !snap.audio_only {
+            diag_col = diag_col
+                .push(metric_kv_row(
+                    locale.diag_video_sent(),
+                    locale
+                        .diag_video_frames(t.video_frames_sent, &format_bytes(t.video_bytes_sent)),
+                ))
+                .push(metric_kv_row(
+                    locale.diag_keepalives_overruns(),
+                    format!("{} / {}", t.static_keepalive_frames, t.ring_overruns),
+                ));
+        }
+
+        diag_col = diag_col
+            .push(metric_kv_row(
                 locale.diag_audio_format(),
                 format_audio_format_badge_for(snap.audio_format, snap.audio_gain_boost, locale),
-            ),
-            metric_kv_row(
+            ))
+            .push(metric_kv_row(
                 locale.diag_audio_packets(),
                 locale.diag_audio_packets_val(
                     t.audio_packets_sent,
                     t.audio_active_links,
                     t.audio_peak_level_permille / 10,
                 ),
-            ),
-            metric_kv_row(
+            ))
+            .push(metric_kv_row(
                 locale.diag_nacks_heartbeats(),
                 format!(
                     "{} / {} · {} hb",
                     t.audio_nacks_received, t.audio_retransmits_sent, t.feedback_heartbeats_sent
                 ),
-            ),
-        ]
-        .spacing(6);
+            ));
 
         if let Some(copy_msg) = props.doctor_copy_status {
             diag_col = diag_col.push(text(copy_msg).size(12).color(AP_GREEN));
@@ -1917,6 +2174,41 @@ mod tests {
             DeviceIconKind::Speaker
         );
         assert_eq!(classify_device_icon("LG webOS TV"), DeviceIconKind::SmartTv);
+
+        // Capability-aware `classify_device_icon_for` always yields Speaker for audio-only targets
+        let mut generic_speaker = DiscoveredDevice {
+            id: "AA:BB:CC:DD:EE:77".to_string(),
+            name: "Kitchen Sonos".to_string(),
+            host_name: "Kitchen-Sonos.local".to_string(),
+            ip: std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 77)),
+            port: 7000,
+            model: "SonosEra100".to_string(),
+            features: throwbeam_core::AirPlayFeatures(
+                throwbeam_core::AirPlayFeatures::AUDIO
+                    | throwbeam_core::AirPlayFeatures::AUDIO_ALAC,
+            ),
+            status_flags: throwbeam_core::AirPlayStatusFlags(0),
+            public_key_hex: None,
+            pairing_id: None,
+            source_version: None,
+            max_display_mode: None,
+            keep_alive_send_stats_as_body: false,
+            realtime_audio_formats: 0,
+            discovery_source: DiscoverySource::MdnsMulticast,
+        };
+        assert!(generic_speaker.is_audio_only());
+        assert_eq!(
+            classify_device_icon_for(&generic_speaker),
+            DeviceIconKind::Speaker
+        );
+        generic_speaker.features = throwbeam_core::AirPlayFeatures(
+            throwbeam_core::AirPlayFeatures::SCREEN_MIRRORING
+                | throwbeam_core::AirPlayFeatures::AUDIO,
+        );
+        assert_eq!(
+            classify_device_icon_for(&generic_speaker),
+            DeviceIconKind::SmartTv
+        );
     }
 
     #[test]
@@ -1983,6 +2275,44 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2.0 KB");
         assert_eq!(format_bytes(1_572_864), "1.50 MB");
+
+        // Audio-only pipeline badge & ABR / Timing pill helpers
+        let mut audio_snap = InspectorSnapshot {
+            audio_only: true,
+            active_mode: CaptureModeChoice::AudioOnly,
+            timing_mode: Some(TimingMode::NtpFallback),
+            timing_protocol: Some(TimingProtocol::Ntp),
+            timing_fallback_reason: Some(TimingFallbackReason::LocalPtpSyncFailed),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_pipeline_badge(&audio_snap),
+            "PipeWire → Lossless Audio"
+        );
+        assert_eq!(
+            timing_protocol_pill(&audio_snap, Locale::En),
+            Some(("NTP fallback", AP_ORANGE))
+        );
+        audio_snap.timing_mode = Some(TimingMode::PtpConfirmed);
+        audio_snap.timing_protocol = Some(TimingProtocol::Ptp);
+        audio_snap.timing_fallback_reason = None;
+        assert_eq!(
+            timing_protocol_pill(&audio_snap, Locale::En),
+            Some(("PTP", AP_GREEN))
+        );
+        audio_snap.current_bitrate_bps = 5_200_000;
+        audio_snap.target_bitrate_bps = 5_200_000;
+        audio_snap.abr_congestion_level = CongestionLevel::Severe;
+        assert_eq!(
+            abr_pill_spec(&audio_snap, Locale::En),
+            ("Congested", AP_RED)
+        );
+        audio_snap.abr_congestion_level = CongestionLevel::None;
+        audio_snap.target_bitrate_bps = 8_000_000;
+        assert_eq!(
+            abr_pill_spec(&audio_snap, Locale::En),
+            ("Recovering", AP_BLUE)
+        );
     }
 
     #[test]
@@ -2071,11 +2401,13 @@ mod tests {
                         tray_available: true,
                         discovered_devices: &[],
                         preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                        quality_preset: StreamQualityPreset::Auto,
                         volume_level: vol,
                         volume_muted: muted,
                         diagnostics_expanded: expanded,
                         doctor_copy_status: Some("Copied diagnostic report to clipboard."),
                         on_select_mode: |_| (),
+                        on_select_quality: |_| (),
                         on_cast_mode: |_, _| (),
                         on_volume_changed: |_| (),
                         on_toggle_mute: (),
@@ -2093,11 +2425,13 @@ mod tests {
                         tray_available: false,
                         discovered_devices: &devices,
                         preferred_mode: CaptureModeChoice::Virtual1080p60,
+                        quality_preset: StreamQualityPreset::Hd60,
                         volume_level: vol,
                         volume_muted: muted,
                         diagnostics_expanded: expanded,
                         doctor_copy_status: None,
                         on_select_mode: |_| (),
+                        on_select_quality: |_| (),
                         on_cast_mode: |_, _| (),
                         on_volume_changed: |_| (),
                         on_toggle_mute: (),
@@ -2136,11 +2470,13 @@ mod tests {
                         tray_available: true,
                         discovered_devices: &[],
                         preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                        quality_preset: StreamQualityPreset::Auto,
                         volume_level: 0.5,
                         volume_muted: false,
                         diagnostics_expanded: true,
                         doctor_copy_status: None,
                         on_select_mode: |_| (),
+                        on_select_quality: |_| (),
                         on_cast_mode: |_, _| (),
                         on_volume_changed: |_| (),
                         on_toggle_mute: (),

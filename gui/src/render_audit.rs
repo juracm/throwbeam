@@ -12,9 +12,10 @@ use iced_core::renderer::{self as core_renderer, Renderer as CoreRenderer};
 use iced_graphics::{damage, Viewport};
 use iced_runtime::user_interface::{self, UserInterface};
 use iced_tiny_skia::Layer;
+use throwbeam_core::airplay2::{TimingFallbackReason, TimingProtocol};
 use throwbeam_core::{
-    AirPlayFeatures, AirPlayStatusFlags, DiscoveredDevice, DiscoverySource, MirrorCipherMode,
-    RealtimeAudioFormat, TimingMode,
+    AirPlayFeatures, AirPlayStatusFlags, CongestionLevel, DiscoveredDevice, DiscoverySource,
+    MirrorCipherMode, RealtimeAudioFormat, StreamQualityPreset, TimingMode,
 };
 use throwbeam_linux::LinuxCodecBackend;
 
@@ -284,6 +285,40 @@ fn make_dev(id: &str, name: &str, model: &str, ip_last: u8, direct: bool) -> Dis
     }
 }
 
+fn make_audio_speaker(
+    id: &str,
+    name: &str,
+    model: &str,
+    ip_last: u8,
+    direct: bool,
+) -> DiscoveredDevice {
+    DiscoveredDevice {
+        id: id.to_string(),
+        name: name.to_string(),
+        host_name: format!("{}.local", name.replace(' ', "-")),
+        ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, ip_last)),
+        port: 7000,
+        model: model.to_string(),
+        features: AirPlayFeatures(
+            AirPlayFeatures::AUDIO
+                | AirPlayFeatures::AUDIO_ALAC
+                | AirPlayFeatures::SUPPORTS_COREUTILS_PAIRING,
+        ),
+        status_flags: AirPlayStatusFlags(0),
+        public_key_hex: None,
+        pairing_id: None,
+        source_version: None,
+        max_display_mode: None,
+        keep_alive_send_stats_as_body: false,
+        realtime_audio_formats: 0,
+        discovery_source: if direct {
+            DiscoverySource::DirectIpGetInfo
+        } else {
+            DiscoverySource::MdnsMulticast
+        },
+    }
+}
+
 #[test]
 fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
     let preview_dir = std::env::var_os("THROWBEAM_UI_PREVIEW_DIR").map(std::path::PathBuf::from);
@@ -292,7 +327,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
 
     let devices = vec![
         make_dev("AA:11", "Living Room", "AppleTV14,1", 55, false),
-        make_dev("BB:22", "Kitchen", "AudioAccessory5,1", 56, false),
+        make_audio_speaker("BB:22", "Kitchen Speaker", "AudioAccessory5,1", 56, false),
         make_dev("CC:33", "Bedroom TV", "AppleTV11,1", 57, false),
         make_dev("DD:44", "Office 4K TV", "SmartTV1,1", 58, true),
     ];
@@ -303,10 +338,18 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
         active_device_id: Some("AA:11".to_string()),
         target_name: "Living Room".to_string(),
         active_mode: CaptureModeChoice::PrimaryMonitor,
+        quality_preset: StreamQualityPreset::Auto,
+        current_bitrate_bps: 14_000_000,
+        target_bitrate_bps: 14_000_000,
+        abr_congestion_level: CongestionLevel::None,
+        abr_adjustments_count: 0,
+        audio_only: false,
         backend: Some(LinuxCodecBackend::VaApiHardware),
         encoder_label: "Intel iHD VA-API".to_string(),
         video_cipher: Some(MirrorCipherMode::HapDataStreamChaCha),
         timing_mode: Some(TimingMode::PtpConfirmed),
+        timing_protocol: Some(TimingProtocol::Ptp),
+        timing_fallback_reason: None,
         clock_id: 0x0011_22FF_FE33_4455,
         fps: 60,
         audio_format: Some(RealtimeAudioFormat::Alac48kHz16BitStereo),
@@ -360,9 +403,9 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
         }
     };
 
-    // 1. Streaming sheet
+    // 1. Streaming sheet (4-way mode trough + Quality Preset row + mixed TV & audio-only speaker)
     {
-        let mut surf = HeadlessWaylandSurface::new(476, 680, 1.0, AP_BG_BACKDROP);
+        let mut surf = HeadlessWaylandSurface::new(476, 720, 1.0, AP_BG_BACKDROP);
         surf.step_and_verify_damage(
             &[],
             mouse::Cursor::Unavailable,
@@ -375,11 +418,13 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     tray_available: true,
                     discovered_devices: &devices,
                     preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                    quality_preset: StreamQualityPreset::Auto,
                     volume_level: 0.48,
                     volume_muted: false,
                     diagnostics_expanded: false,
                     doctor_copy_status: None,
                     on_select_mode: |_| (),
+                    on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
                     on_volume_changed: |_| (),
                     on_toggle_mute: (),
@@ -399,7 +444,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
 
     // 2. Idle sheet with devices
     {
-        let mut surf = HeadlessWaylandSurface::new(476, 640, 1.0, AP_BG_BACKDROP);
+        let mut surf = HeadlessWaylandSurface::new(476, 680, 1.0, AP_BG_BACKDROP);
         let snap_idle = InspectorSnapshot::default();
         surf.step_and_verify_damage(
             &[],
@@ -413,11 +458,13 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     tray_available: true,
                     discovered_devices: &devices,
                     preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                    quality_preset: StreamQualityPreset::Auto,
                     volume_level: 0.72,
                     volume_muted: false,
                     diagnostics_expanded: false,
                     doctor_copy_status: None,
                     on_select_mode: |_| (),
+                    on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
                     on_volume_changed: |_| (),
                     on_toggle_mute: (),
@@ -437,7 +484,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
 
     // 2b. Idle empty state + Error state ("ThrowBeam" header & "ThrowBeam Interrupted" header)
     {
-        let mut surf_empty = HeadlessWaylandSurface::new(476, 520, 1.0, AP_BG_BACKDROP);
+        let mut surf_empty = HeadlessWaylandSurface::new(476, 560, 1.0, AP_BG_BACKDROP);
         let snap_idle = InspectorSnapshot::default();
         surf_empty.step_and_verify_damage(
             &[],
@@ -451,11 +498,13 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     tray_available: true,
                     discovered_devices: &[],
                     preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                    quality_preset: StreamQualityPreset::Auto,
                     volume_level: 0.72,
                     volume_muted: false,
                     diagnostics_expanded: false,
                     doctor_copy_status: None,
                     on_select_mode: |_| (),
+                    on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
                     on_volume_changed: |_| (),
                     on_toggle_mute: (),
@@ -472,7 +521,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
         assert_squircle_corners_unbled(&surf_empty.buffer, 476, "02b_idle_empty_sheet");
         surf_empty.maybe_save_png(preview_ref, "02b_idle_empty_sheet.png");
 
-        let mut surf_err = HeadlessWaylandSurface::new(476, 640, 1.0, AP_BG_BACKDROP);
+        let mut surf_err = HeadlessWaylandSurface::new(476, 680, 1.0, AP_BG_BACKDROP);
         let snap_err = InspectorSnapshot {
             phase: SessionPhase::Error("Connection reset by wireless display".to_string()),
             ..Default::default()
@@ -489,11 +538,13 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     tray_available: true,
                     discovered_devices: &devices,
                     preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                    quality_preset: StreamQualityPreset::Auto,
                     volume_level: 0.72,
                     volume_muted: false,
                     diagnostics_expanded: false,
                     doctor_copy_status: None,
                     on_select_mode: |_| (),
+                    on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
                     on_volume_changed: |_| (),
                     on_toggle_mute: (),
@@ -513,7 +564,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
 
     // 3. Long receiver name overflow attack (46 chars + unbroken hostname)
     {
-        let mut surf = HeadlessWaylandSurface::new(476, 680, 1.0, AP_BG_BACKDROP);
+        let mut surf = HeadlessWaylandSurface::new(476, 720, 1.0, AP_BG_BACKDROP);
         let long_devs = vec![
             make_dev(
                 "LL:01",
@@ -546,11 +597,13 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     tray_available: true,
                     discovered_devices: &long_devs,
                     preferred_mode: CaptureModeChoice::SingleWindow,
+                    quality_preset: StreamQualityPreset::FullHd60,
                     volume_level: 0.65,
                     volume_muted: false,
                     diagnostics_expanded: false,
                     doctor_copy_status: None,
                     on_select_mode: |_| (),
+                    on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
                     on_volume_changed: |_| (),
                     on_toggle_mute: (),
@@ -578,9 +631,9 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
         surf.maybe_save_png(preview_ref, "03_long_names_attack.png");
     }
 
-    // 4. Expanded diagnostics + modals + narrow min-width (408px)
+    // 4. Expanded diagnostics (476x990 with live ABR bitrate + PTP badge + bottom capsules)
     {
-        let mut surf = HeadlessWaylandSurface::new(476, 860, 1.0, AP_BG_BACKDROP);
+        let mut surf = HeadlessWaylandSurface::new(476, 990, 1.0, AP_BG_BACKDROP);
         surf.step_and_verify_damage(
             &[],
             mouse::Cursor::Unavailable,
@@ -593,11 +646,13 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     tray_available: true,
                     discovered_devices: &devices,
                     preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                    quality_preset: StreamQualityPreset::Auto,
                     volume_level: 0.0,
                     volume_muted: true,
                     diagnostics_expanded: true,
                     doctor_copy_status: Some("Copied diagnostic report to clipboard."),
                     on_select_mode: |_| (),
+                    on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
                     on_volume_changed: |_| (),
                     on_toggle_mute: (),
@@ -612,7 +667,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
             },
         );
         // Verify right-edge scrollbar thumb is subtle/recessed at rest (never bright AP_SHEET_BORDER)
-        for y in 20..840usize {
+        for y in 20..880usize {
             for x in 468..476usize {
                 let px = surf.buffer[y * 476 + x];
                 let r = ((px >> 16) & 0xFF) as u8;
@@ -711,10 +766,11 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
         );
         surf_ip_err.maybe_save_png(preview_ref, "06b_direct_ip_modal_error.png");
 
-        let mut surf_min = HeadlessWaylandSurface::new(408, 860, 1.0, AP_BG_BACKDROP);
+        let mut surf_min = HeadlessWaylandSurface::new(408, 900, 1.0, AP_BG_BACKDROP);
         let mut s_min = snap_live.clone();
         s_min.active_mode = CaptureModeChoice::SingleWindow;
         s_min.timing_mode = Some(TimingMode::Ptp);
+        s_min.timing_protocol = Some(TimingProtocol::Ptp);
         s_min.clock_id = 0;
         surf_min.step_and_verify_damage(
             &[],
@@ -728,11 +784,13 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     tray_available: true,
                     discovered_devices: &devices,
                     preferred_mode: CaptureModeChoice::SingleWindow,
+                    quality_preset: StreamQualityPreset::Auto,
                     volume_level: 0.55,
                     volume_muted: false,
                     diagnostics_expanded: true,
                     doctor_copy_status: None,
                     on_select_mode: |_| (),
+                    on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
                     on_volume_changed: |_| (),
                     on_toggle_mute: (),
@@ -747,7 +805,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
             },
         );
         // Verify right outer backdrop margin & unhovered scrollbar (x = 398..408) have zero overflowing text or bright bar
-        for y in 520..820usize {
+        for y in 520..880usize {
             for x in 398..408usize {
                 let px = surf_min.buffer[y * 408 + x];
                 let r = ((px >> 16) & 0xFF) as u8;
@@ -760,13 +818,249 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
         surf_min.maybe_save_png(preview_ref, "08_min_width_408.png");
     }
 
+    // 4b. NEW v0.2.0 renders: Audio-Only streaming + Audio-Only diagnostics + ABR Congested/NTP Fallback + 720p60 min-width 408px
+    {
+        let mut snap_audio_only = InspectorSnapshot {
+            meta_generation: 2,
+            phase: SessionPhase::Streaming,
+            active_device_id: Some("BB:22".to_string()),
+            target_name: "Kitchen Speaker".to_string(),
+            active_mode: CaptureModeChoice::AudioOnly,
+            quality_preset: StreamQualityPreset::Auto,
+            current_bitrate_bps: 0,
+            target_bitrate_bps: 0,
+            abr_congestion_level: CongestionLevel::None,
+            abr_adjustments_count: 0,
+            audio_only: true,
+            backend: None,
+            encoder_label: "Audio Only".to_string(),
+            video_cipher: None,
+            timing_mode: Some(TimingMode::Ntp),
+            timing_protocol: Some(TimingProtocol::Ntp),
+            timing_fallback_reason: Some(TimingFallbackReason::ReceiverLacksPtp),
+            clock_id: 0,
+            fps: 0,
+            audio_format: Some(RealtimeAudioFormat::Alac44kHz16BitStereo),
+            audio_gain_boost: false,
+            audio_label: "ThrowBeam (Kitchen Speaker)".to_string(),
+            ..Default::default()
+        };
+        snap_audio_only.telemetry.audio_packets_sent = 9420;
+        snap_audio_only.telemetry.audio_active_links = 1;
+        snap_audio_only.telemetry.audio_peak_level_permille = 540;
+        snap_audio_only.telemetry.wifi_signal_dbm = -51;
+        snap_audio_only.telemetry.wifi_link_quality = 61;
+        snap_audio_only.telemetry.feedback_heartbeats_sent = 42;
+
+        // 09_audio_only_streaming.png (476x680)
+        let mut surf_audio = HeadlessWaylandSurface::new(476, 680, 1.0, AP_BG_BACKDROP);
+        surf_audio.step_and_verify_damage(
+            &[],
+            mouse::Cursor::Unavailable,
+            &theme,
+            "audio_only_streaming",
+            || {
+                view_inspector(InspectorViewProps {
+                    locale: Locale::En,
+                    snapshot: &snap_audio_only,
+                    tray_available: true,
+                    discovered_devices: &devices,
+                    preferred_mode: CaptureModeChoice::AudioOnly,
+                    quality_preset: StreamQualityPreset::Auto,
+                    volume_level: 0.62,
+                    volume_muted: false,
+                    diagnostics_expanded: false,
+                    doctor_copy_status: None,
+                    on_select_mode: |_| (),
+                    on_select_quality: |_| (),
+                    on_cast_mode: |_, _| (),
+                    on_volume_changed: |_| (),
+                    on_toggle_mute: (),
+                    on_max_volume: (),
+                    on_toggle_diagnostics: (),
+                    on_stop: (),
+                    on_refresh_discovery: (),
+                    on_open_direct_ip: (),
+                    on_copy_doctor: (),
+                    on_quit: (),
+                })
+            },
+        );
+        assert_squircle_corners_unbled(&surf_audio.buffer, 476, "09_audio_only_streaming");
+        surf_audio.maybe_save_png(preview_ref, "09_audio_only_streaming.png");
+
+        // 09b_audio_only_diagnostics.png (476x860)
+        let mut surf_audio_diag = HeadlessWaylandSurface::new(476, 860, 1.0, AP_BG_BACKDROP);
+        surf_audio_diag.step_and_verify_damage(
+            &[],
+            mouse::Cursor::Unavailable,
+            &theme,
+            "audio_only_diagnostics",
+            || {
+                view_inspector(InspectorViewProps {
+                    locale: Locale::En,
+                    snapshot: &snap_audio_only,
+                    tray_available: true,
+                    discovered_devices: &devices,
+                    preferred_mode: CaptureModeChoice::AudioOnly,
+                    quality_preset: StreamQualityPreset::Auto,
+                    volume_level: 0.62,
+                    volume_muted: false,
+                    diagnostics_expanded: true,
+                    doctor_copy_status: None,
+                    on_select_mode: |_| (),
+                    on_select_quality: |_| (),
+                    on_cast_mode: |_, _| (),
+                    on_volume_changed: |_| (),
+                    on_toggle_mute: (),
+                    on_max_volume: (),
+                    on_toggle_diagnostics: (),
+                    on_stop: (),
+                    on_refresh_discovery: (),
+                    on_open_direct_ip: (),
+                    on_copy_doctor: (),
+                    on_quit: (),
+                })
+            },
+        );
+        for y in 20..840usize {
+            for x in 468..476usize {
+                let px = surf_audio_diag.buffer[y * 476 + x];
+                let r = ((px >> 16) & 0xFF) as u8;
+                assert!(
+                    r < 42,
+                    "audio-only diagnostics overflowed at ({x}, {y}): pixel=0x{px:08X} (r={r})"
+                );
+            }
+        }
+        surf_audio_diag.maybe_save_png(preview_ref, "09b_audio_only_diagnostics.png");
+
+        // 10_abr_congested_ntp_fallback.png (476x990)
+        let mut snap_congested = snap_live.clone();
+        snap_congested.quality_preset = StreamQualityPreset::Auto;
+        snap_congested.current_bitrate_bps = 5_200_000;
+        snap_congested.target_bitrate_bps = 4_800_000;
+        snap_congested.abr_congestion_level = CongestionLevel::Severe;
+        snap_congested.abr_adjustments_count = 4;
+        snap_congested.timing_mode = Some(TimingMode::NtpFallback);
+        snap_congested.timing_protocol = Some(TimingProtocol::Ntp);
+        snap_congested.timing_fallback_reason =
+            Some(TimingFallbackReason::ReceiverRejectedPtpSetup { status: 461 });
+        snap_congested.clock_id = 0;
+        snap_congested.telemetry.wifi_signal_dbm = -76;
+        snap_congested.telemetry.wifi_link_quality = 28;
+        snap_congested.telemetry.audio_nacks_received = 14;
+        snap_congested.telemetry.audio_retransmits_sent = 14;
+
+        let mut surf_congested = HeadlessWaylandSurface::new(476, 990, 1.0, AP_BG_BACKDROP);
+        surf_congested.step_and_verify_damage(
+            &[],
+            mouse::Cursor::Unavailable,
+            &theme,
+            "abr_congested_ntp_fallback",
+            || {
+                view_inspector(InspectorViewProps {
+                    locale: Locale::En,
+                    snapshot: &snap_congested,
+                    tray_available: true,
+                    discovered_devices: &devices,
+                    preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                    quality_preset: StreamQualityPreset::Auto,
+                    volume_level: 0.72,
+                    volume_muted: false,
+                    diagnostics_expanded: true,
+                    doctor_copy_status: None,
+                    on_select_mode: |_| (),
+                    on_select_quality: |_| (),
+                    on_cast_mode: |_, _| (),
+                    on_volume_changed: |_| (),
+                    on_toggle_mute: (),
+                    on_max_volume: (),
+                    on_toggle_diagnostics: (),
+                    on_stop: (),
+                    on_refresh_discovery: (),
+                    on_open_direct_ip: (),
+                    on_copy_doctor: (),
+                    on_quit: (),
+                })
+            },
+        );
+        for y in 20..880usize {
+            for x in 468..476usize {
+                let px = surf_congested.buffer[y * 476 + x];
+                let r = ((px >> 16) & 0xFF) as u8;
+                assert!(
+                    r < 42,
+                    "congested diagnostics overflowed at ({x}, {y}): pixel=0x{px:08X} (r={r})"
+                );
+            }
+        }
+        surf_congested.maybe_save_png(preview_ref, "10_abr_congested_ntp_fallback.png");
+
+        // 11_quality_720p60_min_width_408.png (408x990)
+        let mut snap_720 = snap_live.clone();
+        snap_720.quality_preset = StreamQualityPreset::Hd60;
+        snap_720.current_bitrate_bps = 6_800_000;
+        snap_720.target_bitrate_bps = 7_500_000;
+        snap_720.abr_congestion_level = CongestionLevel::None;
+        snap_720.abr_adjustments_count = 2;
+        snap_720.telemetry.canvas_width = 1280;
+        snap_720.telemetry.canvas_height = 720;
+
+        let mut surf_720 = HeadlessWaylandSurface::new(408, 990, 1.0, AP_BG_BACKDROP);
+        surf_720.step_and_verify_damage(
+            &[],
+            mouse::Cursor::Unavailable,
+            &theme,
+            "quality_720p60_min_width_408",
+            || {
+                view_inspector(InspectorViewProps {
+                    locale: Locale::En,
+                    snapshot: &snap_720,
+                    tray_available: true,
+                    discovered_devices: &devices,
+                    preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                    quality_preset: StreamQualityPreset::Hd60,
+                    volume_level: 0.65,
+                    volume_muted: false,
+                    diagnostics_expanded: true,
+                    doctor_copy_status: None,
+                    on_select_mode: |_| (),
+                    on_select_quality: |_| (),
+                    on_cast_mode: |_, _| (),
+                    on_volume_changed: |_| (),
+                    on_toggle_mute: (),
+                    on_max_volume: (),
+                    on_toggle_diagnostics: (),
+                    on_stop: (),
+                    on_refresh_discovery: (),
+                    on_open_direct_ip: (),
+                    on_copy_doctor: (),
+                    on_quit: (),
+                })
+            },
+        );
+        for y in 20..880usize {
+            for x in 398..408usize {
+                let px = surf_720.buffer[y * 408 + x];
+                let r = ((px >> 16) & 0xFF) as u8;
+                assert!(
+                    r < 42,
+                    "720p60 min-width 408px overflowed at ({x}, {y}): pixel=0x{px:08X} (r={r})"
+                );
+            }
+        }
+        surf_720.maybe_save_png(preview_ref, "11_quality_720p60_min_width_408.png");
+    }
+
     // 5. Partial-damage stress loop across scale_factor = 1.0, 1.25 (fractional!), and 2.0 (HiDPI!)
     for scale in [1.0_f32, 1.25_f32, 2.0_f32] {
-        let mut surf = HeadlessWaylandSurface::new(476, 640, scale, AP_BG_BACKDROP);
+        let mut surf = HeadlessWaylandSurface::new(476, 900, scale, AP_BG_BACKDROP);
         let mut cur_snap = snap_live.clone();
         let mut cur_vol = 0.72_f32;
         let mut cur_muted = false;
         let mut cur_expanded = false;
+        let mut cur_preset = StreamQualityPreset::Auto;
 
         surf.step_and_verify_damage(
             &[],
@@ -780,11 +1074,13 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     tray_available: true,
                     discovered_devices: &devices,
                     preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                    quality_preset: cur_preset,
                     volume_level: cur_vol,
                     volume_muted: cur_muted,
                     diagnostics_expanded: cur_expanded,
                     doctor_copy_status: None,
                     on_select_mode: |_| (),
+                    on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
                     on_volume_changed: |_| (),
                     on_toggle_mute: (),
@@ -804,17 +1100,48 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
             cur_snap.telemetry.video_frames_sent += 15;
             cur_snap.telemetry.avg_encode_latency_us = 3800 + (step as u64) * 95;
             cur_snap.telemetry.audio_packets_sent += 31;
+            // Exercise ABR bitrate & congestion pill transitions under partial damage
+            match step % 4 {
+                0 => {
+                    cur_snap.current_bitrate_bps = 14_000_000;
+                    cur_snap.target_bitrate_bps = 14_000_000;
+                    cur_snap.abr_congestion_level = CongestionLevel::None;
+                }
+                1 => {
+                    cur_snap.current_bitrate_bps = 10_400_000;
+                    cur_snap.target_bitrate_bps = 9_600_000;
+                    cur_snap.abr_congestion_level = CongestionLevel::Moderate;
+                    cur_snap.abr_adjustments_count += 1;
+                }
+                2 => {
+                    cur_snap.current_bitrate_bps = 5_200_000;
+                    cur_snap.target_bitrate_bps = 4_800_000;
+                    cur_snap.abr_congestion_level = CongestionLevel::Severe;
+                    cur_snap.abr_adjustments_count += 1;
+                }
+                _ => {
+                    cur_snap.current_bitrate_bps = 7_100_000;
+                    cur_snap.target_bitrate_bps = 8_500_000;
+                    cur_snap.abr_congestion_level = CongestionLevel::None;
+                }
+            }
             if step == 5 {
                 cur_vol = 0.35;
+                cur_preset = StreamQualityPreset::Hd60;
+                cur_snap.quality_preset = StreamQualityPreset::Hd60;
             } else if step == 6 {
                 cur_vol = 0.0;
                 cur_muted = true;
             } else if step == 7 {
                 cur_vol = 1.0;
                 cur_muted = false;
-            } else if step == 12 {
+            } else if step == 10 {
                 cur_expanded = true;
-            } else if step == 15 {
+            } else if step == 12 {
+                cur_snap.timing_mode = Some(TimingMode::NtpFallback);
+                cur_snap.timing_protocol = Some(TimingProtocol::Ntp);
+                cur_snap.timing_fallback_reason = Some(TimingFallbackReason::LocalPtpSyncFailed);
+            } else if step == 16 {
                 cur_expanded = false;
             }
 
@@ -833,11 +1160,13 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                         tray_available: true,
                         discovered_devices: &devices,
                         preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                        quality_preset: cur_preset,
                         volume_level: cur_vol,
                         volume_muted: cur_muted,
                         diagnostics_expanded: cur_expanded,
                         doctor_copy_status: None,
                         on_select_mode: |_| (),
+                        on_select_quality: |_| (),
                         on_cast_mode: |_, _| (),
                         on_volume_changed: |_| (),
                         on_toggle_mute: (),
@@ -860,6 +1189,7 @@ fn test_headless_tiny_skia_all_eight_locales_no_overflow_or_damage_corruption() 
     let theme = throwbeam_theme();
     let devices = vec![
         make_dev("AA:11", "Living Room", "AppleTV14,1", 55, false),
+        make_audio_speaker("BB:22", "Kitchen Speaker", "AudioAccessory5,1", 56, false),
         make_dev("DD:44", "Office 4K TV", "SmartTV1,1", 58, true),
     ];
 
@@ -869,11 +1199,19 @@ fn test_headless_tiny_skia_all_eight_locales_no_overflow_or_damage_corruption() 
         active_device_id: Some("AA:11".to_string()),
         target_name: "Living Room".to_string(),
         active_mode: CaptureModeChoice::SingleWindow,
+        quality_preset: StreamQualityPreset::FullHd60,
+        current_bitrate_bps: 11_400_000,
+        target_bitrate_bps: 10_200_000,
+        abr_congestion_level: CongestionLevel::Moderate,
+        abr_adjustments_count: 2,
+        audio_only: false,
         backend: Some(LinuxCodecBackend::VaApiHardware),
         encoder_label: "Intel iHD VA-API".to_string(),
         video_cipher: Some(MirrorCipherMode::HapDataStreamChaCha),
-        timing_mode: Some(TimingMode::PtpConfirmed),
-        clock_id: 0x0011_22FF_FE33_4455,
+        timing_mode: Some(TimingMode::NtpFallback),
+        timing_protocol: Some(TimingProtocol::Ntp),
+        timing_fallback_reason: Some(TimingFallbackReason::LocalPtpSyncFailed),
+        clock_id: 0,
         fps: 60,
         audio_format: Some(RealtimeAudioFormat::Alac48kHz16BitStereo),
         audio_gain_boost: false,
@@ -891,7 +1229,7 @@ fn test_headless_tiny_skia_all_eight_locales_no_overflow_or_damage_corruption() 
     snap_live.telemetry.audio_peak_level_permille = 680;
 
     for &loc in Locale::all() {
-        let mut surf = HeadlessWaylandSurface::new(408, 860, 1.0, AP_BG_BACKDROP);
+        let mut surf = HeadlessWaylandSurface::new(408, 900, 1.0, AP_BG_BACKDROP);
         surf.step_and_verify_damage(
             &[],
             mouse::Cursor::Unavailable,
@@ -904,11 +1242,13 @@ fn test_headless_tiny_skia_all_eight_locales_no_overflow_or_damage_corruption() 
                     tray_available: true,
                     discovered_devices: &devices,
                     preferred_mode: CaptureModeChoice::SingleWindow,
+                    quality_preset: StreamQualityPreset::FullHd60,
                     volume_level: 0.60,
                     volume_muted: false,
                     diagnostics_expanded: true,
                     doctor_copy_status: Some(loc.doctor_copy_copied()),
                     on_select_mode: |_| (),
+                    on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
                     on_volume_changed: |_| (),
                     on_toggle_mute: (),
@@ -923,7 +1263,7 @@ fn test_headless_tiny_skia_all_eight_locales_no_overflow_or_damage_corruption() 
             },
         );
         // Right outer backdrop margin (x = 398..408) must stay free of text overflow
-        for y in 20..820usize {
+        for y in 20..880usize {
             for x in 398..408usize {
                 let px = surf.buffer[y * 408 + x];
                 let r = ((px >> 16) & 0xFF) as u8;

@@ -96,14 +96,27 @@ pub enum CaptureModeChoice {
     PrimaryMonitor,
     Virtual1080p60,
     SingleWindow,
+    AudioOnly,
 }
 
 impl CaptureModeChoice {
-    pub const ALL: [Self; 3] = [
+    #[allow(dead_code)]
+    pub const VIDEO_MODES: [Self; 3] = [
         Self::PrimaryMonitor,
         Self::Virtual1080p60,
         Self::SingleWindow,
     ];
+
+    pub const ALL: [Self; 4] = [
+        Self::PrimaryMonitor,
+        Self::Virtual1080p60,
+        Self::SingleWindow,
+        Self::AudioOnly,
+    ];
+
+    pub const fn is_audio_only(self) -> bool {
+        matches!(self, Self::AudioOnly)
+    }
 
     pub fn label_for(self, locale: Locale) -> &'static str {
         locale.mode_tray_label(self)
@@ -119,7 +132,9 @@ impl CaptureModeChoice {
 
     pub fn to_capture_target_mode(self) -> CaptureTargetMode {
         match self {
-            Self::PrimaryMonitor => CaptureTargetMode::PrimaryMonitor { connector: None },
+            Self::PrimaryMonitor | Self::AudioOnly => {
+                CaptureTargetMode::PrimaryMonitor { connector: None }
+            }
             Self::SingleWindow => CaptureTargetMode::SingleWindow {
                 window_id: 0,
                 app_id: None,
@@ -170,12 +185,16 @@ struct TrayMenuIcons {
     searching: Vec<u8>,
     tv_idle: Vec<u8>,
     tv_live: Vec<u8>,
+    speaker_idle: Vec<u8>,
+    speaker_live: Vec<u8>,
     mode_mirror_idle: Vec<u8>,
     mode_mirror_live: Vec<u8>,
     mode_extend_idle: Vec<u8>,
     mode_extend_live: Vec<u8>,
     mode_window_idle: Vec<u8>,
     mode_window_live: Vec<u8>,
+    mode_audio_idle: Vec<u8>,
+    mode_audio_live: Vec<u8>,
     stop_coral: Vec<u8>,
     ip_cyan: Vec<u8>,
     refresh_cyan: Vec<u8>,
@@ -199,12 +218,16 @@ impl TrayMenuIcons {
             searching: render_menu_searching_png(sub_c1, [0x9B, 0xA5, 0xB7]),
             tv_idle: render_menu_tv_png(idle_c1, idle_c2, false),
             tv_live: render_menu_tv_png(live_c1, live_c2, true),
+            speaker_idle: render_menu_speaker_png(idle_c1, idle_c2, false),
+            speaker_live: render_menu_speaker_png(live_c1, live_c2, true),
             mode_mirror_idle: render_menu_mirror_png(sub_c1, sub_c2, false),
             mode_mirror_live: render_menu_mirror_png(live_c1, live_c2, true),
             mode_extend_idle: render_menu_extend_png(sub_c1, idle_c2, false),
             mode_extend_live: render_menu_extend_png(live_c1, live_c2, true),
             mode_window_idle: render_menu_window_png(sub_c1, sub_c2, false),
             mode_window_live: render_menu_window_png(live_c1, live_c2, true),
+            mode_audio_idle: render_menu_audio_png(sub_c1, sub_c2, false),
+            mode_audio_live: render_menu_audio_png(live_c1, live_c2, true),
             stop_coral: render_menu_stop_png([0xFF, 0x45, 0x3A], [0xFF, 0x69, 0x61]),
             ip_cyan: render_menu_ip_png(idle_c1, sub_c1),
             refresh_cyan: render_menu_refresh_png(sub_c1, [0x9B, 0xA5, 0xB7]),
@@ -222,6 +245,8 @@ impl TrayMenuIcons {
             (CaptureModeChoice::Virtual1080p60, true) => self.mode_extend_live.clone(),
             (CaptureModeChoice::SingleWindow, false) => self.mode_window_idle.clone(),
             (CaptureModeChoice::SingleWindow, true) => self.mode_window_live.clone(),
+            (CaptureModeChoice::AudioOnly, false) => self.mode_audio_idle.clone(),
+            (CaptureModeChoice::AudioOnly, true) => self.mode_audio_live.clone(),
         }
     }
 }
@@ -348,6 +373,7 @@ impl Tray for ThrowBeamTray {
         } else {
             for dev in &self.discovered_devices {
                 let name = friendly_device_name(dev);
+                let is_audio_only_dev = dev.is_audio_only();
                 let is_connected_here =
                     self.is_casting && self.active_device_id.as_deref() == Some(dev.id.as_str());
 
@@ -360,8 +386,15 @@ impl Tray for ThrowBeamTray {
                     name.clone()
                 };
 
-                let mut sub_items: Vec<MenuItem<Self>> = Vec::with_capacity(5);
-                for mode in CaptureModeChoice::ALL {
+                let available_modes: &[CaptureModeChoice] = if is_audio_only_dev {
+                    &[CaptureModeChoice::AudioOnly]
+                } else {
+                    &CaptureModeChoice::ALL
+                };
+
+                let mut sub_items: Vec<MenuItem<Self>> =
+                    Vec::with_capacity(available_modes.len() + 2);
+                for &mode in available_modes {
                     let is_this_mode_active = is_connected_here && self.active_mode == mode;
                     let item_label = match (mode, is_this_mode_active) {
                         (CaptureModeChoice::SingleWindow, true) => {
@@ -406,10 +439,11 @@ impl Tray for ThrowBeamTray {
                 items.push(
                     SubMenu {
                         label: parent_label,
-                        icon_data: if is_connected_here {
-                            self.menu_icons.tv_live.clone()
-                        } else {
-                            self.menu_icons.tv_idle.clone()
+                        icon_data: match (is_audio_only_dev, is_connected_here) {
+                            (true, true) => self.menu_icons.speaker_live.clone(),
+                            (true, false) => self.menu_icons.speaker_idle.clone(),
+                            (false, true) => self.menu_icons.tv_live.clone(),
+                            (false, false) => self.menu_icons.tv_idle.clone(),
                         },
                         submenu: sub_items,
                         ..Default::default()
@@ -957,6 +991,70 @@ fn render_menu_tv_png(c1: [u8; 3], c2: [u8; 3], active: bool) -> Vec<u8> {
     })
 }
 
+fn render_menu_speaker_png(c1: [u8; 3], c2: [u8; 3], active: bool) -> Vec<u8> {
+    let n = MENU_ICON_SIZE as f32;
+    render_menu_canvas(|px, py| {
+        let col = lerp_rgb(c1, c2, (py / n).clamp(0.0, 1.0));
+        let mut out = [0u8; 4];
+        let sd_body = sd_rounded_box(px, py, 10.0, 10.0, 5.2, 7.6, 2.2);
+        if active {
+            blend_over_rgba(&mut out, col, smooth_alpha(sd_body + 0.6, 1.0) * 0.28);
+        }
+        blend_over_rgba(&mut out, col, smooth_alpha(sd_body.abs() - 0.92, 1.05));
+        // Tweeter dot
+        let tweeter_d = (px - 10.0).hypot(py - 6.2) - 1.25;
+        let tweeter_col = if active { [0x78, 0xC2, 0xFF] } else { col };
+        blend_over_rgba(&mut out, tweeter_col, smooth_alpha(tweeter_d, 1.0));
+        // Woofer ring + center dust cap
+        let woofer_dist = (px - 10.0).hypot(py - 12.8);
+        let woofer_ring = (woofer_dist - 2.75).abs() - 0.82;
+        let woofer_cap = woofer_dist - 0.95;
+        blend_over_rgba(
+            &mut out,
+            col,
+            smooth_alpha(woofer_ring.min(woofer_cap), 1.0),
+        );
+        out
+    })
+}
+
+fn render_menu_audio_png(c1: [u8; 3], c2: [u8; 3], active: bool) -> Vec<u8> {
+    let n = MENU_ICON_SIZE as f32;
+    render_menu_canvas(|px, py| {
+        let col = lerp_rgb(c1, c2, (px / n).clamp(0.0, 1.0));
+        let mut out = [0u8; 4];
+
+        // Speaker cone body (compact rounded left block + symmetric flared trapezoid horn)
+        let sd_base = sd_rounded_box(px, py, 4.3, 10.0, 1.7, 2.2, 0.85);
+        let dy = (py - 10.0).abs();
+        let d_left = 5.4 - px;
+        let d_right = px - 9.4;
+        // Top slope from (5.4, 2.2) to (9.4, 5.1) in symmetric (px, dy) coordinates
+        let slope_len = 4.0_f32.hypot(2.9);
+        let d_slope = ((px - 5.4) * (-2.9) + (dy - 2.2) * 4.0) / slope_len;
+        let inside_horn = d_left <= 0.0 && d_right <= 0.0 && d_slope <= 0.0;
+        let edge_d = sd_segment(px, dy, 5.4, 0.0, 5.4, 2.2)
+            .min(sd_segment(px, dy, 5.4, 2.2, 9.4, 5.1))
+            .min(sd_segment(px, dy, 9.4, 0.0, 9.4, 5.1));
+        let sd_horn = (if inside_horn { -edge_d } else { edge_d }) - 0.45;
+        let sd_speaker = sd_base.min(sd_horn);
+
+        let speaker_col = if active { [0x78, 0xC2, 0xFF] } else { col };
+        blend_over_rgba(&mut out, speaker_col, smooth_alpha(sd_speaker, 1.02));
+
+        // Twin acoustic waves projecting rightward
+        let w1 = sd_arc_directed((px, py), (9.8, 10.0), 0.0, 0.72, 3.3, 0.85);
+        let w2 = sd_arc_directed((px, py), (9.8, 10.0), 0.0, 0.68, 6.2, 0.85);
+        blend_over_rgba(&mut out, col, smooth_alpha(w1, 1.02));
+        blend_over_rgba(
+            &mut out,
+            col,
+            smooth_alpha(w2, 1.02) * if active { 0.96 } else { 0.82 },
+        );
+        out
+    })
+}
+
 fn render_menu_mirror_png(c1: [u8; 3], c2: [u8; 3], active: bool) -> Vec<u8> {
     let n = MENU_ICON_SIZE as f32;
     render_menu_canvas(|px, py| {
@@ -1189,12 +1287,12 @@ fn adler32(data: &[u8]) -> u32 {
     (s2 << 16) | s1
 }
 
-/// Renders a visual contact sheet (`650 × 276` PNG) of all Wayland window, multi-DPI top-bar,
+/// Renders a visual contact sheet (`650 × 340` PNG) of all Wayland window, multi-DPI top-bar,
 /// and `20×20` (`1×` + `2×` magnified) `ksni` menu glyphs for `THROWBEAM_UI_PREVIEW_DIR` (`07_tray_icons.png`).
 #[cfg(test)]
 pub(crate) fn render_tray_icon_sheet_png() -> Vec<u8> {
     const W: usize = 650;
-    const H: usize = 276;
+    const H: usize = 340;
 
     fn decode_menu_png_20x20(png: &[u8]) -> Vec<u8> {
         const RAW_LEN: usize = (MENU_ICON_SIZE * 4 + 1) * MENU_ICON_SIZE;
@@ -1336,7 +1434,7 @@ pub(crate) fn render_tray_icon_sheet_png() -> Vec<u8> {
     blit_argb_icon(&mut canvas, (484, 54), &render_tray_icon_sized(32, true));
     blit_argb_icon(&mut canvas, (550, 58), &render_tray_icon_sized(24, true));
 
-    // Rows 2 & 3: All 16 20x20 Menu Glyphs (each shown at 2x = 40x40 + 1x = 20x20)
+    // Rows 2, 3 & 4: All 21 20x20 Menu Glyphs (each shown at 2x = 40x40 + 1x = 20x20)
     let menu = TrayMenuIcons::generate();
     let all_menu_pngs = [
         &menu.brand_idle,
@@ -1344,16 +1442,21 @@ pub(crate) fn render_tray_icon_sheet_png() -> Vec<u8> {
         &menu.searching,
         &menu.tv_idle,
         &menu.tv_live,
+        &menu.speaker_idle,
+        &menu.speaker_live,
         &menu.mode_mirror_idle,
         &menu.mode_mirror_live,
         &menu.mode_extend_idle,
         &menu.mode_extend_live,
         &menu.mode_window_idle,
         &menu.mode_window_live,
+        &menu.mode_audio_idle,
+        &menu.mode_audio_live,
         &menu.stop_coral,
         &menu.ip_cyan,
         &menu.refresh_cyan,
         &menu.studio_indigo,
+        &menu.language_slate,
         &menu.quit_slate,
     ];
 
@@ -1564,12 +1667,16 @@ mod tests {
             &icons.searching,
             &icons.tv_idle,
             &icons.tv_live,
+            &icons.speaker_idle,
+            &icons.speaker_live,
             &icons.mode_mirror_idle,
             &icons.mode_mirror_live,
             &icons.mode_extend_idle,
             &icons.mode_extend_live,
             &icons.mode_window_idle,
             &icons.mode_window_live,
+            &icons.mode_audio_idle,
+            &icons.mode_audio_live,
             &icons.stop_coral,
             &icons.ip_cyan,
             &icons.refresh_cyan,
@@ -1631,7 +1738,7 @@ mod tests {
                         assert!(lang_labels.iter().any(|l| l == "Español"));
                         assert!(lang_labels.iter().any(|l| l == "日本語"));
                     } else {
-                        assert_eq!(sub.submenu.len(), 3);
+                        assert_eq!(sub.submenu.len(), 4);
                         for child in &sub.submenu {
                             if let MenuItem::Standard(cs) = child {
                                 assert!(!cs.icon_data.is_empty());
@@ -1689,9 +1796,88 @@ mod tests {
                 "Mirror Display",
                 "Extend Display",
                 "Change Shared Window…   ✓",
+                "Stream Audio Only",
                 "Disconnect",
             ]
         );
+    }
+
+    #[test]
+    fn test_tray_menu_audio_only_speaker_shows_only_audio_mode_and_speaker_icon() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut tray = ThrowBeamTray::new(tx, Locale::En);
+        let mut speaker = sample_device(
+            "AA:BB:CC:DD:EE:99",
+            "Kitchen Speaker",
+            "Kitchen-Speaker.local",
+            "AudioAccessory5,1",
+        );
+        speaker.features = AirPlayFeatures(
+            AirPlayFeatures::AUDIO
+                | AirPlayFeatures::AUDIO_ALAC
+                | AirPlayFeatures::SUPPORTS_COREUTILS_PAIRING,
+        );
+        speaker.max_display_mode = None;
+        assert!(speaker.is_audio_only());
+
+        tray.discovered_devices = vec![speaker.clone()];
+        let idle_menu = tray.menu();
+        let mut spk_sub = idle_menu
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::SubMenu(sub) if sub.label == "Kitchen Speaker" => Some(sub),
+                _ => None,
+            })
+            .expect("Kitchen Speaker submenu present");
+        assert_eq!(spk_sub.icon_data, tray.menu_icons.speaker_idle);
+        assert_eq!(
+            spk_sub.submenu.len(),
+            1,
+            "audio-only speaker must expose ONLY AudioOnly mode (never Mirror/Extend/Window)"
+        );
+
+        let only_item = match spk_sub.submenu.first_mut() {
+            Some(MenuItem::Standard(s)) => s,
+            _ => panic!("expected single StandardItem for AudioOnly"),
+        };
+        assert_eq!(only_item.label, "Stream Audio Only");
+        assert_eq!(only_item.icon_data, tray.menu_icons.mode_audio_idle);
+        (only_item.activate)(&mut tray);
+        match rx.try_recv().expect("AudioOnly command emitted") {
+            TrayCommand::CastWithMode { device, mode } => {
+                assert_eq!(device.id, speaker.id);
+                assert_eq!(mode, CaptureModeChoice::AudioOnly);
+                assert!(mode.is_audio_only());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Active AudioOnly session on speaker -> speaker_live icon, active badge, checkmark + Disconnect
+        tray.is_casting = true;
+        tray.active_device_id = Some(speaker.id);
+        tray.active_target_name = Some("Kitchen Speaker".to_string());
+        tray.active_mode = CaptureModeChoice::AudioOnly;
+        assert_eq!(tray.title(), "ThrowBeam — Kitchen Speaker (Audio Only)");
+
+        let active_menu = tray.menu();
+        let active_sub = active_menu
+            .iter()
+            .find_map(|item| match item {
+                MenuItem::SubMenu(sub) if sub.label.starts_with("Kitchen Speaker") => Some(sub),
+                _ => None,
+            })
+            .expect("active speaker submenu");
+        assert_eq!(active_sub.label, "Kitchen Speaker   ·   Audio Only");
+        assert_eq!(active_sub.icon_data, tray.menu_icons.speaker_live);
+        let sub_labels: Vec<String> = active_sub
+            .submenu
+            .iter()
+            .filter_map(|i| match i {
+                MenuItem::Standard(s) => Some(s.label.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sub_labels, vec!["Stream Audio Only   ✓", "Disconnect"]);
     }
 
     #[test]
