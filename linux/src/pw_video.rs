@@ -202,11 +202,134 @@ pub fn dup_fd_cloexec(raw_fd: RawFd) -> Result<OwnedFd, CoreError> {
     // with `FD_CLOEXEC` set or fails with `-1` and `errno` if invalid.
     let duped = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
     if duped < 0 {
-        return Err(CoreError::from(std::io::Error::last_os_error()));
+        let os_err = std::io::Error::last_os_error();
+        return Err(CoreError::Capture(format!(
+            "fcntl(F_DUPFD_CLOEXEC) failed for fd {raw_fd}: {os_err}"
+        )));
     }
     // SAFETY: `duped >= 0` is a freshly created file descriptor owned exclusively by us.
     let owned = unsafe { OwnedFd::from_raw_fd(duped) };
     Ok(owned)
+}
+
+/// Minimum supported video dimension negotiated over PipeWire (`16x16`).
+const MIN_CAPTURE_DIMENSION: u32 = 16;
+
+/// Maximum supported source video dimension negotiated over PipeWire (`8192x8192`).
+///
+/// Covers portrait 1440p (`1440x2560`), portrait 4K (`2160x3840`), 5K (`5120x2880`),
+/// super-ultrawide (`5120x1440` / `7680x2160`), and 8K displays that VA-API VPP / CPU
+/// letterboxing downscales cleanly into `1920x1080` or `1280x720`.
+const MAX_CAPTURE_DIMENSION: u32 = 8192;
+
+/// Fallback preferred capture size when a caller supplies zero dimensions.
+const DEFAULT_FALLBACK_SIZE: (u32, u32) = (1920, 1080);
+
+/// Minimum negotiated/paced target frame rate (`1 fps`).
+const MIN_CAPTURE_FPS: u32 = 1;
+
+/// Maximum negotiated/paced target frame rate (`60 fps`).
+const MAX_CAPTURE_FPS: u32 = 60;
+
+/// Permissive upper framerate ceiling (`1000 fps`) used on secondary `EnumFormat` fallback pods so
+/// compositors advertising a fixed high refresh rate (`75`/`120`/`144`/`240 Hz`) still negotiate
+/// cleanly (including zero-copy DMA-BUF) under `1080p30` or `720p60` while [`FramePacer`] caps
+/// delivery to `max_fps`.
+const PERMISSIVE_MAX_CAPTURE_FPS: u32 = 1000;
+
+#[inline]
+fn sanitize_default_size(default_size: (u32, u32)) -> (u32, u32) {
+    if default_size.0 == 0 || default_size.1 == 0 {
+        DEFAULT_FALLBACK_SIZE
+    } else {
+        (
+            default_size
+                .0
+                .clamp(MIN_CAPTURE_DIMENSION, MAX_CAPTURE_DIMENSION),
+            default_size
+                .1
+                .clamp(MIN_CAPTURE_DIMENSION, MAX_CAPTURE_DIMENSION),
+        )
+    }
+}
+
+#[inline]
+fn sanitize_max_fps(max_fps: u32) -> u32 {
+    max_fps.clamp(MIN_CAPTURE_FPS, MAX_CAPTURE_FPS)
+}
+
+#[inline]
+fn default_stride_for_format(pixel_format: PixelFormat, width: u32) -> u32 {
+    match pixel_format {
+        PixelFormat::Nv12 | PixelFormat::I420 => width,
+        _ => width.saturating_mul(4),
+    }
+}
+
+/// Phase-locked, jitter-tolerant frame pacer enforcing `max_fps` (`30 fps` for `1080p30`,
+/// `60 fps` for `1080p60` / `720p60`) whenever a compositor ignores `SPA_FORMAT_VIDEO_maxFramerate`
+/// or emits fixed high-refresh (`60`/`75`/`120`/`144`/`240 Hz`) frames.
+#[derive(Debug, Clone, Copy)]
+struct FramePacer {
+    period_ns: u64,
+    early_tolerance_ns: u64,
+    min_gap_ns: u64,
+    last_forwarded_pts_ns: Option<u64>,
+    next_due_pts_ns: Option<u64>,
+}
+
+impl FramePacer {
+    fn new(max_fps: u32) -> Self {
+        let fps = u64::from(sanitize_max_fps(max_fps));
+        let period_ns = (1_000_000_000u64 + fps / 2) / fps;
+        Self {
+            period_ns,
+            // Up to 16.7% early tolerance capped at 3 ms (~2.78 ms @ 60 fps, 3.0 ms @ 30 fps)
+            // absorbs normal compositor vsync / PipeWire IPC jitter without dropping native
+            // 59.94/60 Hz frames or prematurely accepting 240 Hz frames one vsync early at 30 fps.
+            early_tolerance_ns: (period_ns / 6).min(3_000_000),
+            // Hard half-period anti-burst floor prevents back-to-back catch-up spikes.
+            min_gap_ns: period_ns / 2,
+            last_forwarded_pts_ns: None,
+            next_due_pts_ns: None,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.last_forwarded_pts_ns = None;
+        self.next_due_pts_ns = None;
+    }
+
+    /// Returns `true` when a frame at monotonic `pts_ns` is eligible to be forwarded.
+    ///
+    /// Does not mutate pacer state until [`Self::record_forwarded`] confirms the frame was
+    /// valid and accepted into the encoder handoff channel.
+    #[inline]
+    fn should_accept(&self, pts_ns: u64) -> bool {
+        let (Some(last_pts), Some(due)) = (self.last_forwarded_pts_ns, self.next_due_pts_ns) else {
+            return true;
+        };
+        let min_allowed = due
+            .saturating_sub(self.early_tolerance_ns)
+            .max(last_pts.saturating_add(self.min_gap_ns));
+        pts_ns >= min_allowed
+    }
+
+    /// Advances the pacing schedule after a valid frame at `pts_ns` has been forwarded.
+    #[inline]
+    fn record_forwarded(&mut self, pts_ns: u64) {
+        let next_due = match self.next_due_pts_ns {
+            None => pts_ns.saturating_add(self.period_ns),
+            Some(due) if pts_ns >= due.saturating_add(self.period_ns) => {
+                // Stream resumed after a static/idle pause: re-anchor cleanly with zero burst debt.
+                pts_ns.saturating_add(self.period_ns)
+            }
+            Some(due) => due.saturating_add(self.period_ns),
+        };
+        self.last_forwarded_pts_ns = Some(pts_ns);
+        self.next_due_pts_ns = Some(next_due);
+    }
 }
 
 fn spa_video_format_to_throwbeam(fmt: VideoFormat) -> Option<(PixelFormat, u32)> {
@@ -220,19 +343,34 @@ fn spa_video_format_to_throwbeam(fmt: VideoFormat) -> Option<(PixelFormat, u32)>
     }
 }
 
-/// Serializes a `SPA_PARAM_EnumFormat` video pod.
+/// Serializes a `SPA_PARAM_EnumFormat` video pod with optional capped vs permissive framerate range.
+///
+/// Advertises both `SPA_FORMAT_VIDEO_framerate` and `SPA_FORMAT_VIDEO_maxFramerate` so VFR
+/// compositors (GNOME Mutter, KDE KWin, niri, modern Hyprland/wlroots — which advertise
+/// `framerate = 0/1` plus `maxFramerate`) receive our preset target rate (`30/1` for `1080p30`,
+/// `60/1` for `1080p60` / `720p60`).
 ///
 /// When `modifiers` is `Some(mods)`:
+/// - Filters out `DRM_FORMAT_MOD_INVALID` so implicit/invalid modifiers are never fixated.
 /// - If `fixate` is `false`: advertises `SPA_FORMAT_VIDEO_modifier` with
-///   `PropertyFlags::MANDATORY | PropertyFlags::DONT_FIXATE` (Pod 1 for GNOME Mutter DMA-BUF).
+///   `PropertyFlags::MANDATORY | PropertyFlags::DONT_FIXATE`.
 /// - If `fixate` is `true`: advertises the single fixated modifier with `PropertyFlags::MANDATORY`.
-fn build_video_enum_format_pod(
+fn build_video_enum_format_pod_with_fps_cap(
     default_size: (u32, u32),
     max_fps: u32,
+    allow_higher_fps: bool,
     modifiers: Option<&[u64]>,
     fixate: bool,
     fixed_format: Option<VideoFormat>,
 ) -> Result<Vec<u8>, CoreError> {
+    let (def_w, def_h) = sanitize_default_size(default_size);
+    let target_fps = sanitize_max_fps(max_fps);
+    let cap_fps = if allow_higher_fps {
+        PERMISSIVE_MAX_CAPTURE_FPS
+    } else {
+        target_fps
+    };
+
     let format_prop = if let Some(fmt) = fixed_format {
         Property::new(
             spa_sys::SPA_FORMAT_VIDEO_format,
@@ -257,6 +395,21 @@ fn build_video_enum_format_pod(
         )
     };
 
+    let fps_range = Value::Choice(ChoiceValue::Fraction(Choice(
+        ChoiceFlags::empty(),
+        ChoiceEnum::Range {
+            default: Fraction {
+                num: target_fps,
+                denom: 1,
+            },
+            min: Fraction { num: 0, denom: 1 },
+            max: Fraction {
+                num: cap_fps,
+                denom: 1,
+            },
+        },
+    )));
+
     let mut properties = vec![
         Property::new(
             spa_sys::SPA_FORMAT_mediaType,
@@ -273,46 +426,36 @@ fn build_video_enum_format_pod(
                 ChoiceFlags::empty(),
                 ChoiceEnum::Range {
                     default: Rectangle {
-                        width: default_size.0.clamp(16, 3840),
-                        height: default_size.1.clamp(16, 2160),
+                        width: def_w,
+                        height: def_h,
                     },
                     min: Rectangle {
-                        width: 16,
-                        height: 16,
+                        width: MIN_CAPTURE_DIMENSION,
+                        height: MIN_CAPTURE_DIMENSION,
                     },
                     max: Rectangle {
-                        width: 3840,
-                        height: 2160,
+                        width: MAX_CAPTURE_DIMENSION,
+                        height: MAX_CAPTURE_DIMENSION,
                     },
                 },
             ))),
         ),
-        Property::new(
-            spa_sys::SPA_FORMAT_VIDEO_framerate,
-            Value::Choice(ChoiceValue::Fraction(Choice(
-                ChoiceFlags::empty(),
-                ChoiceEnum::Range {
-                    default: Fraction {
-                        num: max_fps.clamp(1, 60),
-                        denom: 1,
-                    },
-                    min: Fraction { num: 0, denom: 1 },
-                    max: Fraction {
-                        num: max_fps.clamp(1, 60),
-                        denom: 1,
-                    },
-                },
-            ))),
-        ),
+        Property::new(spa_sys::SPA_FORMAT_VIDEO_framerate, fps_range.clone()),
+        Property::new(spa_sys::SPA_FORMAT_VIDEO_maxFramerate, fps_range),
     ];
 
     if let Some(mods) = modifiers {
-        if !mods.is_empty() {
+        let valid_mods: Vec<u64> = mods
+            .iter()
+            .copied()
+            .filter(|&m| m != DRM_FORMAT_MOD_INVALID)
+            .collect();
+        if !valid_mods.is_empty() {
             let prop_val = if fixate {
-                Value::Long(mods[0] as i64)
+                Value::Long(valid_mods[0] as i64)
             } else {
-                let default_mod = mods[0] as i64;
-                let alts: Vec<i64> = mods.iter().map(|&m| m as i64).collect();
+                let default_mod = valid_mods[0] as i64;
+                let alts: Vec<i64> = valid_mods.iter().map(|&m| m as i64).collect();
                 Value::Choice(ChoiceValue::Long(Choice(
                     ChoiceFlags::empty(),
                     ChoiceEnum::Enum {
@@ -351,6 +494,146 @@ fn build_video_enum_format_pod(
         })
 }
 
+/// Serializes a capped `SPA_PARAM_EnumFormat` video pod.
+#[cfg(test)]
+fn build_video_enum_format_pod(
+    default_size: (u32, u32),
+    max_fps: u32,
+    modifiers: Option<&[u64]>,
+    fixate: bool,
+    fixed_format: Option<VideoFormat>,
+) -> Result<Vec<u8>, CoreError> {
+    build_video_enum_format_pod_with_fps_cap(
+        default_size,
+        max_fps,
+        false,
+        modifiers,
+        fixate,
+        fixed_format,
+    )
+}
+
+/// Builds the prioritized `SPA_PARAM_EnumFormat` pod ladder for stream connection and format-reset
+/// renegotiation:
+/// - When `prefer_dmabuf` is true: `[dmabuf_capped, dmabuf_permissive, shm_capped, shm_permissive]`.
+/// - When `prefer_dmabuf` is false: `[shm_capped, shm_permissive]`.
+///
+/// Keeping permissive DMA-BUF ahead of SHM ensures fixed high-refresh (`120`/`144`/`240 Hz`) or
+/// fixed `60 Hz` compositors under `1080p30` still negotiate zero-copy DMA-BUF while [`FramePacer`]
+/// caps delivered frames cleanly to `max_fps`.
+fn build_initial_enum_format_pods(
+    default_size: (u32, u32),
+    max_fps: u32,
+    prefer_dmabuf: bool,
+    preferred_modifiers: &[u64],
+) -> Result<Vec<Vec<u8>>, CoreError> {
+    let valid_mods: Vec<u64> = preferred_modifiers
+        .iter()
+        .copied()
+        .filter(|&m| m != DRM_FORMAT_MOD_INVALID)
+        .collect();
+    let mut pods = Vec::with_capacity(if prefer_dmabuf && !valid_mods.is_empty() {
+        4
+    } else {
+        2
+    });
+    if prefer_dmabuf && !valid_mods.is_empty() {
+        pods.push(build_video_enum_format_pod_with_fps_cap(
+            default_size,
+            max_fps,
+            false,
+            Some(&valid_mods),
+            false,
+            None,
+        )?);
+        pods.push(build_video_enum_format_pod_with_fps_cap(
+            default_size,
+            max_fps,
+            true,
+            Some(&valid_mods),
+            false,
+            None,
+        )?);
+    }
+    pods.push(build_video_enum_format_pod_with_fps_cap(
+        default_size,
+        max_fps,
+        false,
+        None,
+        false,
+        None,
+    )?);
+    pods.push(build_video_enum_format_pod_with_fps_cap(
+        default_size,
+        max_fps,
+        true,
+        None,
+        false,
+        None,
+    )?);
+    Ok(pods)
+}
+
+/// Selects the highest-priority explicit DRM modifier supported by both our render node and the
+/// compositor's offered modifier list (never selecting `DRM_FORMAT_MOD_INVALID` or unknown vendor
+/// modifiers). Returns `None` when the stream should fall back cleanly to SHM/MemFd.
+fn select_fixated_modifier(preferred_modifiers: &[u64], offered_mods: &[u64]) -> Option<u64> {
+    preferred_modifiers
+        .iter()
+        .copied()
+        .find(|&m| m != DRM_FORMAT_MOD_INVALID && offered_mods.contains(&m))
+}
+
+/// Builds the post-fixation `SPA_PARAM_EnumFormat` pod ladder for `param_changed`.
+///
+/// When `chosen_modifier` is `Some(m)`, advertises fixated DMA-BUF pods (capped then permissive)
+/// followed by unrestricted-format SHM fallback pods; when `None`, falls back directly to SHM.
+fn build_fixated_enum_format_pods(
+    default_size: (u32, u32),
+    max_fps: u32,
+    chosen_modifier: Option<u64>,
+    negotiated_format: VideoFormat,
+) -> Result<Vec<Vec<u8>>, CoreError> {
+    let mut pods = Vec::with_capacity(if chosen_modifier.is_some() { 4 } else { 2 });
+    if let Some(chosen) = chosen_modifier.filter(|&m| m != DRM_FORMAT_MOD_INVALID) {
+        pods.push(build_video_enum_format_pod_with_fps_cap(
+            default_size,
+            max_fps,
+            false,
+            Some(&[chosen]),
+            true,
+            Some(negotiated_format),
+        )?);
+        pods.push(build_video_enum_format_pod_with_fps_cap(
+            default_size,
+            max_fps,
+            true,
+            Some(&[chosen]),
+            true,
+            Some(negotiated_format),
+        )?);
+    }
+    // Leave pixel format unconstrained on SHM fallback pods in case the compositor exposes a
+    // different pixel format for MemFd than for DMA-BUF.
+    pods.push(build_video_enum_format_pod_with_fps_cap(
+        default_size,
+        max_fps,
+        false,
+        None,
+        false,
+        None,
+    )?);
+    pods.push(build_video_enum_format_pod_with_fps_cap(
+        default_size,
+        max_fps,
+        true,
+        None,
+        false,
+        None,
+    )?);
+    Ok(pods)
+}
+
 fn build_video_buffers_param_pod(use_dmabuf: bool) -> Result<Vec<u8>, CoreError> {
     let data_types: i32 = if use_dmabuf {
         1 << DataType::DmaBuf.as_raw()
@@ -374,7 +657,19 @@ fn build_video_buffers_param_pod(use_dmabuf: bool) -> Result<Vec<u8>, CoreError>
                     },
                 ))),
             ),
-            Property::new(spa_sys::SPA_PARAM_BUFFERS_dataType, Value::Int(data_types)),
+            // Per `spa/param/buffers.h`, `SPA_PARAM_BUFFERS_dataType` is a `SPA_CHOICE_Flags` Int
+            // bitmask so `spa_pod_filter` intersects with bitwise AND against compositors emitting
+            // either `SPA_CHOICE_Flags` or single-bit `SPA_CHOICE_None` dataType values.
+            Property::new(
+                spa_sys::SPA_PARAM_BUFFERS_dataType,
+                Value::Choice(ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Flags {
+                        default: data_types,
+                        flags: Vec::new(),
+                    },
+                ))),
+            ),
         ],
     });
 
@@ -405,8 +700,8 @@ fn build_video_meta_header_pod() -> Result<Vec<u8>, CoreError> {
 }
 
 /// Inspects a negotiated `SPA_PARAM_Format` pod to check whether `SPA_FORMAT_VIDEO_modifier`
-/// still carries `DONT_FIXATE` (requiring GNOME Mutter modifier fixation) and extracts candidate
-/// modifiers if present.
+/// still carries `DONT_FIXATE` (or an unfixated multi-modifier `SPA_CHOICE_Enum`) and extracts
+/// candidate modifiers if present.
 fn inspect_modifier_prop(pod: &Pod) -> (bool, bool, Vec<u64>) {
     let Ok(obj) = pod.as_object() else {
         return (false, false, Vec::new());
@@ -414,7 +709,7 @@ fn inspect_modifier_prop(pod: &Pod) -> (bool, bool, Vec<u64>) {
     let Some(prop) = obj.find_prop(Id(spa_sys::SPA_FORMAT_VIDEO_modifier)) else {
         return (false, false, Vec::new());
     };
-    let needs_fixation = prop.flags().bits() & spa_sys::SPA_POD_PROP_FLAG_DONT_FIXATE != 0;
+    let dont_fixate = prop.flags().bits() & spa_sys::SPA_POD_PROP_FLAG_DONT_FIXATE != 0;
     let val_pod = prop.value();
     let mut mods = Vec::new();
     if let Ok(single) = val_pod.get_long() {
@@ -422,15 +717,17 @@ fn inspect_modifier_prop(pod: &Pod) -> (bool, bool, Vec<u64>) {
     } else if val_pod.is_choice() {
         // SAFETY: `val_pod.is_choice()` guarantees `val_pod.as_raw_ptr()` points to an 8-byte
         // aligned, valid `spa_pod_choice` whose `pod.size` bounds the trailing choice body.
-        // We verify `elem_size == 8` and `body_size >= size_of::<spa_pod_choice_body>()` before
-        // reading `count` trailing `i64` modifier entries within the pod buffer.
+        // We verify `child.type_ == SPA_TYPE_Long`, `elem_size == 8`, and
+        // `body_size >= size_of::<spa_pod_choice_body>()` before reading `count` trailing `i64`
+        // modifier entries within the pod buffer.
         unsafe {
             let choice_ptr = val_pod.as_raw_ptr().cast::<spa_sys::spa_pod_choice>();
             let body = &(*choice_ptr).body;
+            let child_type = body.child.type_;
             let elem_size = body.child.size as usize;
             let body_size = (*choice_ptr).pod.size as usize;
             let header_size = std::mem::size_of::<spa_sys::spa_pod_choice_body>();
-            if elem_size == 8 && body_size >= header_size {
+            if child_type == spa_sys::SPA_TYPE_Long && elem_size == 8 && body_size >= header_size {
                 let count = (body_size - header_size) / 8;
                 let data_ptr = (choice_ptr as *const u8)
                     .add(std::mem::size_of::<spa_sys::spa_pod_choice>())
@@ -444,7 +741,46 @@ fn inspect_modifier_prop(pod: &Pod) -> (bool, bool, Vec<u64>) {
             }
         }
     }
+    let needs_fixation = dont_fixate || (val_pod.is_choice() && mods.len() > 1);
     (true, needs_fixation, mods)
+}
+
+/// Packs 1-plane or 2-plane `NV12` system-memory planes into the contiguous `(Y || UV)` layout
+/// expected by VA-API CPU upload and software encoders (`OpenH264` / `libx264`).
+fn pack_nv12_two_plane_system_memory(
+    width: u32,
+    height: u32,
+    y_plane: &[u8],
+    y_stride: u32,
+    uv_plane: &[u8],
+    uv_stride: u32,
+) -> (Vec<u8>, u32) {
+    let out_stride = y_stride.max(width) as usize;
+    let h = height as usize;
+    let uv_h = h.div_ceil(2);
+    let y_len = out_stride.saturating_mul(h);
+    let uv_len = out_stride.saturating_mul(uv_h);
+    let mut out = vec![0u8; y_len.saturating_add(uv_len)];
+
+    let copy_y = y_plane.len().min(y_len);
+    out[..copy_y].copy_from_slice(&y_plane[..copy_y]);
+
+    let src_uv_stride = uv_stride.max(width) as usize;
+    let row_copy_len = out_stride.min(src_uv_stride);
+    for row in 0..uv_h {
+        let src_start = row.saturating_mul(src_uv_stride);
+        if src_start >= uv_plane.len() {
+            break;
+        }
+        let avail = (uv_plane.len() - src_start).min(row_copy_len);
+        let dst_start = y_len.saturating_add(row.saturating_mul(out_stride));
+        if dst_start.saturating_add(avail) <= out.len() {
+            out[dst_start..dst_start + avail]
+                .copy_from_slice(&uv_plane[src_start..src_start + avail]);
+        }
+    }
+
+    (out, out_stride as u32)
 }
 
 /// Debounce window before treating a `param_changed(Format, None)` without format renegotiation
@@ -534,6 +870,7 @@ impl PipeWireVideoCapture {
             .name("throwbeam-pw-video".to_string())
             .spawn(move || {
                 pw::init();
+                let mut ready_slot = Some(ready_tx);
                 let res = run_pw_video_loop(
                     portal_fd,
                     pw_node_id,
@@ -545,9 +882,12 @@ impl PipeWireVideoCapture {
                     source_generation,
                     quit_rx,
                     tracker_thread,
-                    ready_tx,
+                    &mut ready_slot,
                 );
                 if let Err(e) = res {
+                    if let Some(tx) = ready_slot.take() {
+                        let _ = tx.send(Err(e.clone()));
+                    }
                     eprintln!("[ThrowBeam][pw-video] loop exited with error: {e}");
                 }
             })
@@ -564,12 +904,20 @@ impl PipeWireVideoCapture {
                 let _ = join_handle.join();
                 Err(e)
             }
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 tracker.mark_stopped();
                 let _ = quit_tx.send(());
                 let _ = join_handle.join();
                 Err(CoreError::Capture(
                     "timed out waiting for PipeWire video stream initialization".to_string(),
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                tracker.mark_stopped();
+                let _ = join_handle.join();
+                Err(CoreError::Capture(
+                    "PipeWire video capture thread exited before stream initialization completed"
+                        .to_string(),
                 ))
             }
         }
@@ -633,7 +981,7 @@ impl<'a> RawPwBufferGuard<'a> {
     }
 
     #[inline]
-    fn meta_header_pts(&self) -> Option<i64> {
+    fn meta_header(&self) -> Option<(i64, u32)> {
         // SAFETY: `self.ptr` is a non-null `pw_buffer` exclusively checked out from `self.stream`
         // on the PipeWire mainloop thread and remains valid while owned by this guard.
         let spa_buf = unsafe { (*self.ptr).buffer };
@@ -658,8 +1006,8 @@ impl<'a> RawPwBufferGuard<'a> {
             None
         } else {
             // SAFETY: `meta_ptr` is non-null and points to a valid `spa_meta_header` inside `spa_buf`.
-            let pts = unsafe { (*(meta_ptr.cast::<spa_sys::spa_meta_header>())).pts };
-            Some(pts)
+            let header = unsafe { &*(meta_ptr.cast::<spa_sys::spa_meta_header>()) };
+            Some((header.pts, header.flags))
         }
     }
 
@@ -725,6 +1073,8 @@ impl Drop for RawPwBufferGuard<'_> {
     }
 }
 
+type InFlightBuffersMap = Rc<RefCell<HashMap<usize, (u64, Arc<BlitCompletionSignal>)>>>;
+
 struct VideoStreamState {
     width: u32,
     height: u32,
@@ -739,12 +1089,14 @@ struct VideoStreamState {
     last_pts_ns: u64,
     source_generation: u64,
     max_fps: u32,
+    pacer: FramePacer,
+    next_blit_token: u64,
     preferred_modifiers: Vec<u64>,
     clock_base: Arc<MonotonicClockBase>,
     frame_tx: mpsc::SyncSender<CapturedVideoEnvelope>,
-    buf_return_tx: pw::channel::Sender<usize>,
+    buf_return_tx: pw::channel::Sender<(usize, u64)>,
     live_buffers: Rc<RefCell<HashSet<usize>>>,
-    in_flight_buffers: Rc<RefCell<HashMap<usize, Arc<BlitCompletionSignal>>>>,
+    in_flight_buffers: InFlightBuffersMap,
     tracker: Arc<SourceEndedTracker>,
     format_cleared_since: Rc<Cell<Option<Instant>>>,
 }
@@ -761,8 +1113,11 @@ fn run_pw_video_loop(
     source_generation: u64,
     quit_rx: pw::channel::Receiver<()>,
     tracker: Arc<SourceEndedTracker>,
-    ready_tx: mpsc::SyncSender<Result<(), CoreError>>,
+    ready_tx: &mut Option<mpsc::SyncSender<Result<(), CoreError>>>,
 ) -> Result<(), CoreError> {
+    let default_size = sanitize_default_size(default_size);
+    let max_fps = sanitize_max_fps(max_fps);
+
     let mainloop = pw::main_loop::MainLoopRc::new(None)
         .map_err(|e| CoreError::Capture(format!("PipeWire MainLoop::new failed: {e}")))?;
     let context = pw::context::ContextRc::new(&mainloop, None)
@@ -798,11 +1153,23 @@ fn run_pw_video_loop(
     let init_sync_seq = core.sync(0).ok();
     let saw_target_done = Rc::clone(&saw_target_node);
     let core_done_tracker = Arc::clone(&tracker);
+    let core_err_tracker = Arc::clone(&tracker);
     let _core_listener = core
         .add_listener_local()
         .done(move |id, seq| {
             if id == pw::core::PW_ID_CORE && Some(seq) == init_sync_seq && !saw_target_done.get() {
                 core_done_tracker.signal();
+            }
+        })
+        .error(move |id, _seq, res, message| {
+            if id == pw_node_id
+                || (id == pw::core::PW_ID_CORE
+                    && (res == -libc::EPIPE || res == -libc::ECONNRESET))
+            {
+                eprintln!(
+                    "[ThrowBeam][pw-video] PipeWire core error on object {id} (res={res}): {message}"
+                );
+                core_err_tracker.signal();
             }
         })
         .register();
@@ -823,10 +1190,9 @@ fn run_pw_video_loop(
         pw::stream::StreamRc::new(core.clone(), "ThrowBeam Screen Mirroring", stream_props)
             .map_err(|e| CoreError::Capture(format!("PipeWire video Stream::new failed: {e}")))?;
 
-    let (buf_return_tx, buf_return_rx) = pw::channel::channel::<usize>();
+    let (buf_return_tx, buf_return_rx) = pw::channel::channel::<(usize, u64)>();
     let live_buffers: Rc<RefCell<HashSet<usize>>> = Rc::new(RefCell::new(HashSet::new()));
-    let in_flight_buffers: Rc<RefCell<HashMap<usize, Arc<BlitCompletionSignal>>>> =
-        Rc::new(RefCell::new(HashMap::new()));
+    let in_flight_buffers: InFlightBuffersMap = Rc::new(RefCell::new(HashMap::new()));
 
     let preferred_modifiers = preferred_render_node_drm_modifiers();
     let user_data = VideoStreamState {
@@ -843,6 +1209,8 @@ fn run_pw_video_loop(
         last_pts_ns: 0,
         source_generation,
         max_fps,
+        pacer: FramePacer::new(max_fps),
+        next_blit_token: 1,
         preferred_modifiers: preferred_modifiers.clone(),
         clock_base,
         frame_tx,
@@ -864,7 +1232,7 @@ fn run_pw_video_loop(
             let addr = buffer as usize;
             state.live_buffers.borrow_mut().remove(&addr);
             let pending_sig = state.in_flight_buffers.borrow_mut().remove(&addr);
-            if let Some(sig) = pending_sig {
+            if let Some((_, sig)) = pending_sig {
                 sig.wait_timeout(BUFFER_TEARDOWN_SYNC_TIMEOUT);
             }
         })
@@ -873,7 +1241,8 @@ fn run_pw_video_loop(
                 state.was_streaming = true;
                 state.format_cleared_since.set(None);
             }
-            pw::stream::StreamState::Error(_) => {
+            pw::stream::StreamState::Error(msg) => {
+                eprintln!("[ThrowBeam][pw-video] PipeWire stream entered error state: {msg}");
                 state.tracker.signal();
             }
             pw::stream::StreamState::Unconnected if state.was_streaming => {
@@ -888,44 +1257,25 @@ fn run_pw_video_loop(
                         .in_flight_buffers
                         .borrow_mut()
                         .drain()
-                        .map(|(_, sig)| sig)
+                        .map(|(_, (_, sig))| sig)
                         .collect();
                     for sig in pending {
                         sig.wait_timeout(BUFFER_TEARDOWN_SYNC_TIMEOUT);
                     }
                     state.width = 0;
                     state.height = 0;
-                    // Re-advertise full candidate modifiers so a window resize / maximize that
-                    // switches DRM modifiers can renegotiate immediately, and start the grace
-                    // deadline in case the upstream source disconnected without `global_remove`.
-                    let dmabuf_re = if state.prefer_dmabuf {
-                        build_video_enum_format_pod(
-                            state.default_size,
-                            state.max_fps,
-                            Some(&state.preferred_modifiers),
-                            false,
-                            None,
-                        )
-                        .ok()
-                    } else {
-                        None
-                    };
-                    if let Ok(memfd_re) = build_video_enum_format_pod(
+                    state.pacer.reset();
+                    // Re-advertise full candidate modifiers + capped/permissive fps ladder so a
+                    // window resize / maximize switching DRM modifiers renegotiates immediately,
+                    // and start the grace deadline in case the upstream source disconnected.
+                    if let Ok(re_pods) = build_initial_enum_format_pods(
                         state.default_size,
                         state.max_fps,
-                        None,
-                        false,
-                        None,
+                        state.prefer_dmabuf,
+                        &state.preferred_modifiers,
                     ) {
-                        let mut re_params: Vec<&Pod> = Vec::with_capacity(2);
-                        if let Some(ref b) = dmabuf_re {
-                            if let Some(p) = Pod::from_bytes(b) {
-                                re_params.push(p);
-                            }
-                        }
-                        if let Some(p) = Pod::from_bytes(&memfd_re) {
-                            re_params.push(p);
-                        }
+                        let mut re_params: Vec<&Pod> =
+                            re_pods.iter().filter_map(|b| Pod::from_bytes(b)).collect();
                         if !re_params.is_empty() {
                             let _ = stream.update_params(&mut re_params);
                         }
@@ -956,39 +1306,30 @@ fn run_pw_video_loop(
 
             let (has_mod_prop, needs_fixation, offered_mods) = inspect_modifier_prop(pod);
             if has_mod_prop && needs_fixation {
-                // Complete GNOME Mutter modifier fixation: pick highest-priority supported modifier
-                let chosen = state
-                    .preferred_modifiers
-                    .iter()
-                    .copied()
-                    .find(|m| offered_mods.contains(m))
-                    .or_else(|| offered_mods.first().copied())
-                    .unwrap_or(DRM_FORMAT_MOD_LINEAR);
+                // Complete compositor modifier fixation: pick highest-priority supported explicit
+                // modifier, or fall back cleanly to SHM/MemFd when none match.
+                let chosen = if state.prefer_dmabuf {
+                    select_fixated_modifier(&state.preferred_modifiers, &offered_mods)
+                } else {
+                    None
+                };
 
-                if let (Ok(fixated_bytes), Ok(fallback_bytes)) = (
-                    build_video_enum_format_pod(
-                        state.default_size,
-                        state.max_fps,
-                        Some(&[chosen]),
-                        true,
-                        Some(info.format()),
-                    ),
-                    build_video_enum_format_pod(
-                        state.default_size,
-                        state.max_fps,
-                        None,
-                        false,
-                        Some(info.format()),
-                    ),
+                if let Ok(fix_pods) = build_fixated_enum_format_pods(
+                    state.default_size,
+                    state.max_fps,
+                    chosen,
+                    info.format(),
                 ) {
-                    if let (Some(p1), Some(p2)) = (
-                        Pod::from_bytes(&fixated_bytes),
-                        Pod::from_bytes(&fallback_bytes),
-                    ) {
-                        let mut params = [p1, p2];
+                    let mut params: Vec<&Pod> =
+                        fix_pods.iter().filter_map(|b| Pod::from_bytes(b)).collect();
+                    if !params.is_empty() {
                         let _ = stream.update_params(&mut params);
                     }
                 }
+                return;
+            }
+
+            if info.size().width == 0 || info.size().height == 0 {
                 return;
             }
 
@@ -996,7 +1337,8 @@ fn run_pw_video_loop(
             state.height = info.size().height;
             state.pixel_format = pix_fmt;
             state.drm_fourcc = drm_fourcc;
-            state.is_dmabuf = has_mod_prop && info.modifier() != DRM_FORMAT_MOD_INVALID;
+            state.is_dmabuf =
+                state.prefer_dmabuf && has_mod_prop && info.modifier() != DRM_FORMAT_MOD_INVALID;
             state.drm_modifier = if state.is_dmabuf {
                 info.modifier()
             } else {
@@ -1041,10 +1383,22 @@ fn run_pw_video_loop(
                 return;
             }
 
-            let meta_pts = pw_buf.meta_header_pts();
+            let meta_pts = match pw_buf.meta_header() {
+                Some((_, flags)) if (flags & spa_sys::SPA_META_HEADER_FLAG_CORRUPTED) != 0 => {
+                    return;
+                }
+                Some((pts, _)) => Some(pts),
+                None => None,
+            };
             let pts_ns = state
                 .clock_base
                 .stamp_video_pts(meta_pts, &mut state.last_pts_ns);
+
+            // Enforce target frame-rate ceiling (`30 fps` for `1080p30`, `60 fps` for `1080p60` /
+            // `720p60`) before duplicating DMA-BUF fds or copying SHM memory.
+            if !state.pacer.should_accept(pts_ns) {
+                return;
+            }
 
             let first_type = {
                 let datas = pw_buf.datas();
@@ -1055,7 +1409,10 @@ fn run_pw_video_loop(
             };
 
             if first_type == DataType::DmaBuf {
-                // Keep at most MAX_IN_FLIGHT_DMABUFS checked out asynchronously so GNOME Mutter
+                if !state.prefer_dmabuf {
+                    return;
+                }
+                // Keep at most MAX_IN_FLIGHT_DMABUFS checked out asynchronously so the compositor
                 // always has free buffers AND `.process()` NEVER blocks waiting on VA-API encode!
                 if state.in_flight_buffers.borrow().len() >= MAX_IN_FLIGHT_DMABUFS {
                     return;
@@ -1078,6 +1435,7 @@ fn run_pw_video_loop(
                 }
 
                 let mut planes = Vec::with_capacity(plane_count);
+                let fallback_stride = default_stride_for_format(state.pixel_format, state.width);
                 for d in pw_buf.datas().iter().take(4) {
                     if d.type_() != DataType::DmaBuf {
                         continue;
@@ -1089,7 +1447,7 @@ fn run_pw_video_loop(
                     let stride = if chunk.stride() > 0 {
                         chunk.stride() as u32
                     } else {
-                        state.width.saturating_mul(4)
+                        fallback_stride
                     };
                     planes.push(DmaBufPlane {
                         fd: duped_fd,
@@ -1102,9 +1460,11 @@ fn run_pw_video_loop(
                 let seq = state.sequence;
                 state.sequence = state.sequence.saturating_add(1);
                 let raw_addr = pw_buf.addr();
+                let blit_token = state.next_blit_token;
+                state.next_blit_token = state.next_blit_token.wrapping_add(1).max(1);
                 let return_tx = state.buf_return_tx.clone();
                 let blit_signal = BlitCompletionSignal::with_on_done(move || {
-                    let _ = return_tx.send(raw_addr);
+                    let _ = return_tx.send((raw_addr, blit_token));
                 });
                 let env = CapturedVideoEnvelope {
                     frame: CapturedVideoFrame {
@@ -1126,10 +1486,11 @@ fn run_pw_video_loop(
                 state
                     .in_flight_buffers
                     .borrow_mut()
-                    .insert(raw_addr, blit_signal);
+                    .insert(raw_addr, (blit_token, blit_signal));
                 if state.frame_tx.try_send(env).is_ok() {
                     // Ownership transferred: PipeWire mainloop will re-queue this raw buffer as
                     // soon as `vaSyncSurface(VPP)` invokes `blit_signal.notify_done()`.
+                    state.pacer.record_forwarded(pts_ns);
                     let _ = pw_buf.into_raw_addr();
                 } else {
                     // Encoder channel saturated: cancel async tracking and let `pw_buf` drop to
@@ -1146,18 +1507,62 @@ fn run_pw_video_loop(
                 if chunk_flags.contains(ChunkFlags::CORRUPTED) || chunk_size == 0 {
                     return;
                 }
-                let Some(raw) = datas[0].data() else {
+                let Some(chunk_end) = chunk_offset.checked_add(chunk_size) else {
                     return;
                 };
-                if chunk_offset + chunk_size > raw.len() {
-                    return;
-                }
-                let data = raw[chunk_offset..chunk_offset + chunk_size].to_vec();
                 let stride = if chunk_stride > 0 {
                     chunk_stride as u32
                 } else {
-                    state.width.saturating_mul(4)
+                    default_stride_for_format(state.pixel_format, state.width)
                 };
+
+                let (data, out_stride) = if state.pixel_format == PixelFormat::Nv12
+                    && datas.len() >= 2
+                    && matches!(datas[1].type_(), DataType::MemFd | DataType::MemPtr)
+                    && datas[1].chunk().size() > 0
+                {
+                    let uv_flags = datas[1].chunk().flags();
+                    let uv_size = datas[1].chunk().size() as usize;
+                    let uv_offset = datas[1].chunk().offset() as usize;
+                    let uv_stride = if datas[1].chunk().stride() > 0 {
+                        datas[1].chunk().stride() as u32
+                    } else {
+                        stride
+                    };
+                    if uv_flags.contains(ChunkFlags::CORRUPTED) {
+                        return;
+                    }
+                    let Some(uv_end) = uv_offset.checked_add(uv_size) else {
+                        return;
+                    };
+                    let (p0, p1) = datas.split_at_mut(1);
+                    let Some(raw_y) = p0[0].data() else {
+                        return;
+                    };
+                    let Some(raw_uv) = p1[0].data() else {
+                        return;
+                    };
+                    if chunk_end > raw_y.len() || uv_end > raw_uv.len() {
+                        return;
+                    }
+                    pack_nv12_two_plane_system_memory(
+                        state.width,
+                        state.height,
+                        &raw_y[chunk_offset..chunk_end],
+                        stride,
+                        &raw_uv[uv_offset..uv_end],
+                        uv_stride,
+                    )
+                } else {
+                    let Some(raw) = datas[0].data() else {
+                        return;
+                    };
+                    if chunk_end > raw.len() {
+                        return;
+                    }
+                    (raw[chunk_offset..chunk_end].to_vec(), stride)
+                };
+
                 let seq = state.sequence;
                 state.sequence = state.sequence.saturating_add(1);
                 let env = CapturedVideoEnvelope {
@@ -1167,12 +1572,17 @@ fn run_pw_video_loop(
                         height: state.height,
                         pts_ns,
                         pixel_format: state.pixel_format,
-                        buffer: VideoInputBuffer::SystemMemory { data, stride },
+                        buffer: VideoInputBuffer::SystemMemory {
+                            data,
+                            stride: out_stride,
+                        },
                     },
                     source_generation: state.source_generation,
                     blit_done: None,
                 };
-                let _ = state.frame_tx.try_send(env);
+                if state.frame_tx.try_send(env).is_ok() {
+                    state.pacer.record_forwarded(pts_ns);
+                }
             }
         })
         .register()
@@ -1180,30 +1590,15 @@ fn run_pw_video_loop(
             CoreError::Capture(format!("failed to register PipeWire video listener: {e}"))
         })?;
 
-    // Advertise two EnumFormat pods when DMA-BUF is preferred (Pod 1: MANDATORY|DONT_FIXATE modifiers,
-    // Pod 2: modifier-less MemFd fallback), or single modifier-less pod for OpenH264 software fallback.
-    let pod_dmabuf = if prefer_dmabuf {
-        Some(build_video_enum_format_pod(
-            default_size,
-            max_fps,
-            Some(&preferred_modifiers),
-            false,
-            None,
-        )?)
-    } else {
-        None
-    };
-    let pod_memfd = build_video_enum_format_pod(default_size, max_fps, None, false, None)?;
-
-    let mut params: Vec<&Pod> = Vec::with_capacity(2);
-    if let Some(ref b) = pod_dmabuf {
-        if let Some(p) = Pod::from_bytes(b) {
-            params.push(p);
-        }
-    }
-    if let Some(p) = Pod::from_bytes(&pod_memfd) {
-        params.push(p);
-    }
+    // Advertise prioritized EnumFormat pods:
+    // - When DMA-BUF is preferred: [dmabuf_capped, dmabuf_permissive, shm_capped, shm_permissive]
+    // - Software fallback (OpenH264 / libx264): [shm_capped, shm_permissive]
+    let initial_pods =
+        build_initial_enum_format_pods(default_size, max_fps, prefer_dmabuf, &preferred_modifiers)?;
+    let mut params: Vec<&Pod> = initial_pods
+        .iter()
+        .filter_map(|b| Pod::from_bytes(b))
+        .collect();
 
     let connect_res = stream
         .connect(
@@ -1216,10 +1611,14 @@ fn run_pw_video_loop(
 
     match connect_res {
         Ok(()) => {
-            let _ = ready_tx.send(Ok(()));
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Ok(()));
+            }
         }
         Err(e) => {
-            let _ = ready_tx.send(Err(e.clone()));
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Err(e.clone()));
+            }
             return Err(e);
         }
     }
@@ -1242,13 +1641,23 @@ fn run_pw_video_loop(
     let ret_stream = stream.downgrade();
     let ret_live = Rc::clone(&live_buffers);
     let ret_in_flight = Rc::clone(&in_flight_buffers);
-    let _buf_return_attached = buf_return_rx.attach(mainloop.loop_(), move |addr| {
-        if ret_in_flight.borrow_mut().remove(&addr).is_some() && ret_live.borrow().contains(&addr) {
+    let _buf_return_attached = buf_return_rx.attach(mainloop.loop_(), move |(addr, token)| {
+        let should_queue = {
+            let mut map = ret_in_flight.borrow_mut();
+            if map.get(&addr).is_some_and(|(tok, _)| *tok == token) {
+                map.remove(&addr);
+                true
+            } else {
+                false
+            }
+        };
+        if should_queue && ret_live.borrow().contains(&addr) {
             if let Some(s) = ret_stream.upgrade() {
-                // SAFETY: `addr` originated as a dequeued `*mut pw_buffer` from `s`, was removed
-                // from `in_flight_buffers` (guaranteeing at-most-once return after GPU VPP sync),
-                // is still present in `live_buffers` (not reclaimed by `remove_buffer`), and this
-                // callback runs on `s`'s PipeWire mainloop thread.
+                // SAFETY: `addr` originated as a dequeued `*mut pw_buffer` from `s`, matched its
+                // unique monotonic `token` in `in_flight_buffers` (preventing ABA reuse races and
+                // guaranteeing at-most-once return after GPU VPP sync), is still present in
+                // `live_buffers` (not reclaimed by `remove_buffer`), and runs on `s`'s PipeWire
+                // mainloop thread.
                 unsafe {
                     s.queue_raw_buffer(addr as *mut pw::sys::pw_buffer);
                 }
@@ -1265,16 +1674,26 @@ fn run_pw_video_loop(
 
     mainloop.run();
 
-    // Wait for any remaining GPU VPP blits before tearing down the PipeWire stream so Mutter
-    // never reclaims a DMA-BUF while VA-API is still sampling it.
+    // Wait for any remaining GPU VPP blits before tearing down the PipeWire stream so the
+    // compositor never reclaims a DMA-BUF while VA-API is still sampling it.
     let trailing: Vec<Arc<BlitCompletionSignal>> = in_flight_buffers
         .borrow_mut()
         .drain()
-        .map(|(_, sig)| sig)
+        .map(|(_, (_, sig))| sig)
         .collect();
     for sig in trailing {
         sig.wait_timeout(BUFFER_TEARDOWN_SYNC_TIMEOUT);
     }
+
+    // Tear down loop sources, listeners, and stream link in deterministic reverse order before
+    // dropping `core`, `context`, and `mainloop`.
+    tracker.mark_stopped();
+    drop(_quit_attached);
+    drop(_buf_return_attached);
+    drop(format_eof_timer);
+    drop(_listener);
+    let _ = stream.disconnect();
+    drop(stream);
     Ok(())
 }
 
@@ -1439,6 +1858,375 @@ mod tests {
             drop_calls.load(Ordering::SeqCst),
             1,
             "dropping an unnotified BlitCompletionSignal must still release the PipeWire buffer"
+        );
+    }
+
+    fn deserialize_pod_object(bytes: &[u8]) -> Object {
+        let (_, value) = spa::pod::deserialize::PodDeserializer::deserialize_any_from(bytes)
+            .expect("deserialize SPA pod");
+        match value {
+            Value::Object(obj) => obj,
+            other => panic!("expected SPA Object pod, got {other:?}"),
+        }
+    }
+
+    fn prop_by_key(obj: &Object, key: u32) -> &Property {
+        obj.properties
+            .iter()
+            .find(|p| p.key == key)
+            .expect("expected SPA property")
+    }
+
+    #[test]
+    fn test_quality_presets_enum_format_negotiation_1080p60_1080p30_and_720p60() {
+        let mods = preferred_render_node_drm_modifiers();
+        let presets = [
+            ("1080p60", (1920u32, 1080u32), 60u32),
+            ("1080p30", (1920u32, 1080u32), 30u32),
+            ("720p60", (1280u32, 720u32), 60u32),
+        ];
+
+        for (label, (w, h), fps) in presets {
+            let dmabuf_pods =
+                build_initial_enum_format_pods((w, h), fps, true, &mods).expect("dmabuf ladder");
+            assert_eq!(
+                dmabuf_pods.len(),
+                4,
+                "{label}: expected [dmabuf_capped, dmabuf_permissive, shm_capped, shm_permissive]"
+            );
+
+            // Pod 0 (DMA-BUF capped) & Pod 1 (DMA-BUF permissive) carry modifier DONT_FIXATE
+            // ahead of SHM fallback pods 2 & 3.
+            for (idx, expected_dmabuf, expected_cap_fps) in [
+                (0usize, true, fps),
+                (1usize, true, PERMISSIVE_MAX_CAPTURE_FPS),
+                (2usize, false, fps),
+                (3usize, false, PERMISSIVE_MAX_CAPTURE_FPS),
+            ] {
+                let pod = Pod::from_bytes(&dmabuf_pods[idx]).expect("valid pod");
+                let (has_mod, needs_fix, _) = inspect_modifier_prop(pod);
+                assert_eq!(
+                    has_mod, expected_dmabuf,
+                    "{label} pod {idx} modifier presence"
+                );
+                assert_eq!(needs_fix, expected_dmabuf, "{label} pod {idx} DONT_FIXATE");
+
+                let obj = deserialize_pod_object(&dmabuf_pods[idx]);
+
+                // Size default matches preset canvas, with 8K max covering portrait 4K & 5K displays
+                let size_prop = prop_by_key(&obj, spa_sys::SPA_FORMAT_VIDEO_size);
+                assert_eq!(
+                    size_prop.value,
+                    Value::Choice(ChoiceValue::Rectangle(Choice(
+                        ChoiceFlags::empty(),
+                        ChoiceEnum::Range {
+                            default: Rectangle {
+                                width: w,
+                                height: h
+                            },
+                            min: Rectangle {
+                                width: MIN_CAPTURE_DIMENSION,
+                                height: MIN_CAPTURE_DIMENSION,
+                            },
+                            max: Rectangle {
+                                width: MAX_CAPTURE_DIMENSION,
+                                height: MAX_CAPTURE_DIMENSION,
+                            },
+                        },
+                    ))),
+                    "{label} pod {idx} size range"
+                );
+
+                // Both `framerate` and `maxFramerate` carry preset default and capped/permissive max
+                let expected_fps_choice = Value::Choice(ChoiceValue::Fraction(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Range {
+                        default: Fraction { num: fps, denom: 1 },
+                        min: Fraction { num: 0, denom: 1 },
+                        max: Fraction {
+                            num: expected_cap_fps,
+                            denom: 1,
+                        },
+                    },
+                )));
+                assert_eq!(
+                    prop_by_key(&obj, spa_sys::SPA_FORMAT_VIDEO_framerate).value,
+                    expected_fps_choice,
+                    "{label} pod {idx} framerate"
+                );
+                assert_eq!(
+                    prop_by_key(&obj, spa_sys::SPA_FORMAT_VIDEO_maxFramerate).value,
+                    expected_fps_choice,
+                    "{label} pod {idx} maxFramerate"
+                );
+            }
+
+            // Software encoder (`prefer_dmabuf = false`) emits ONLY SHM pods (never DMA-BUF)
+            let sw_pods =
+                build_initial_enum_format_pods((w, h), fps, false, &mods).expect("shm ladder");
+            assert_eq!(sw_pods.len(), 2, "{label}: software path emits 2 SHM pods");
+            for b in &sw_pods {
+                let (has_mod, _, _) = inspect_modifier_prop(Pod::from_bytes(b).expect("pod"));
+                assert!(!has_mod);
+            }
+        }
+
+        // Zero default_size falls back to 1920x1080 instead of clamping to a 16x16 virtual monitor
+        assert_eq!(sanitize_default_size((0, 0)), (1920, 1080));
+        assert_eq!(sanitize_default_size((0, 720)), (1920, 1080));
+        assert_eq!(sanitize_default_size((1280, 720)), (1280, 720));
+    }
+
+    #[test]
+    fn test_modifier_fixation_rejects_invalid_and_unknown_modifiers_and_buffers_use_flags_choice() {
+        let preferred = preferred_render_node_drm_modifiers();
+
+        // Compositor offering only DRM_FORMAT_MOD_INVALID (implicit modifier) or unknown vendor
+        // modifiers without LINEAR must fall back cleanly to SHM instead of fixating INVALID.
+        assert_eq!(
+            select_fixated_modifier(&preferred, &[DRM_FORMAT_MOD_INVALID]),
+            None
+        );
+        assert_eq!(
+            select_fixated_modifier(&preferred, &[0x0300_0000_0000_0001]),
+            None
+        );
+
+        // AMD / Hyprland / Sway / KWin / niri offering vendor tiles + LINEAR fixates LINEAR.
+        assert_eq!(
+            select_fixated_modifier(
+                &preferred,
+                &[
+                    0x0200_0000_0000_0001,
+                    DRM_FORMAT_MOD_LINEAR,
+                    DRM_FORMAT_MOD_INVALID
+                ]
+            ),
+            Some(DRM_FORMAT_MOD_LINEAR)
+        );
+
+        // Fallback fixation ladder when chosen_modifier = None emits only SHM pods (unconstrained format)
+        let shm_only = build_fixated_enum_format_pods((1280, 720), 60, None, VideoFormat::BGRx)
+            .expect("shm fallback pods");
+        assert_eq!(shm_only.len(), 2);
+        for b in &shm_only {
+            let (has_mod, _, _) = inspect_modifier_prop(Pod::from_bytes(b).expect("pod"));
+            assert!(!has_mod);
+        }
+
+        // Fixated DMA-BUF ladder keeps capped + permissive DMA-BUF ahead of SHM fallback
+        let dmabuf_fix = build_fixated_enum_format_pods(
+            (1920, 1080),
+            30,
+            Some(DRM_FORMAT_MOD_LINEAR),
+            VideoFormat::BGRx,
+        )
+        .expect("fixated pods");
+        assert_eq!(dmabuf_fix.len(), 4);
+        let (h0, f0, m0) = inspect_modifier_prop(Pod::from_bytes(&dmabuf_fix[0]).expect("p0"));
+        let (h1, f1, m1) = inspect_modifier_prop(Pod::from_bytes(&dmabuf_fix[1]).expect("p1"));
+        assert!(h0 && !f0 && m0 == vec![DRM_FORMAT_MOD_LINEAR]);
+        assert!(h1 && !f1 && m1 == vec![DRM_FORMAT_MOD_LINEAR]);
+
+        // SPA_PARAM_BUFFERS_dataType MUST use SPA_CHOICE_Flags so compositors sending single-bit
+        // SPA_CHOICE_None (1 << MemFd) intersect cleanly via bitwise AND instead of -EINVAL!
+        for use_dmabuf in [true, false] {
+            let buf_bytes = build_video_buffers_param_pod(use_dmabuf).expect("buffers pod");
+            let obj = deserialize_pod_object(&buf_bytes);
+            let dt = prop_by_key(&obj, spa_sys::SPA_PARAM_BUFFERS_dataType);
+            let expected_mask = if use_dmabuf {
+                1 << DataType::DmaBuf.as_raw()
+            } else {
+                (1 << DataType::MemFd.as_raw()) | (1 << DataType::MemPtr.as_raw())
+            };
+            assert_eq!(
+                dt.value,
+                Value::Choice(ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Flags {
+                        default: expected_mask,
+                        flags: Vec::new(),
+                    },
+                )))
+            );
+        }
+    }
+
+    #[test]
+    fn test_frame_pacer_invariants_for_1080p60_1080p30_and_720p60_across_refresh_rates() {
+        fn simulate(target_fps: u32, source_hz_milli: u64, duration_secs: u64) -> (u64, u64) {
+            let mut pacer = FramePacer::new(target_fps);
+            let total_ns = duration_secs * 1_000_000_000u64;
+            let mut emitted = 0u64;
+            let mut accepted = 0u64;
+            loop {
+                let t = (emitted * 1_000_000_000_000u64) / source_hz_milli;
+                if t >= total_ns {
+                    break;
+                }
+                if pacer.should_accept(t) {
+                    pacer.record_forwarded(t);
+                    accepted += 1;
+                }
+                emitted += 1;
+            }
+            (emitted, accepted)
+        }
+
+        // 1080p60 / 720p60 (target 60 fps):
+        // - Native 60 Hz & 59.94 Hz: zero spurious frame drops!
+        let (e60, a60) = simulate(60, 60_000, 2);
+        assert_eq!((e60, a60), (120, 120));
+        let (e5994, a5994) = simulate(60, 59_940, 2);
+        assert_eq!(a5994, e5994, "59.94Hz->60fps must drop zero frames");
+        // - High-refresh 75 Hz, 120 Hz, 144 Hz, 240 Hz monitors paced smoothly to ~60 fps!
+        let (_, f75) = simulate(60, 75_000, 2);
+        let (_, f120) = simulate(60, 120_000, 2);
+        let (_, f144) = simulate(60, 144_000, 2);
+        let (_, f240) = simulate(60, 240_000, 2);
+        assert!((118..=122).contains(&f75), "75Hz->60fps got {f75}");
+        assert_eq!(f120, 120, "120Hz->60fps must be exact 1-of-2 cadence");
+        assert!((118..=122).contains(&f144), "144Hz->60fps got {f144}");
+        assert_eq!(f240, 120, "240Hz->60fps must be exact 1-of-4 cadence");
+
+        // 1080p30 (target 30 fps):
+        // - Native 30 Hz: zero drops
+        let (e30, a30) = simulate(30, 30_000, 2);
+        assert_eq!((e30, a30), (60, 60));
+        // - 60 Hz, 120 Hz, 144 Hz, 240 Hz monitors paced smoothly to exact ~30 fps!
+        assert_eq!(
+            simulate(30, 60_000, 2).1,
+            60,
+            "60Hz->30fps must be exact 1-of-2"
+        );
+        assert_eq!(
+            simulate(30, 120_000, 2).1,
+            60,
+            "120Hz->30fps must be exact 1-of-4"
+        );
+        let (_, f144_30) = simulate(30, 144_000, 2);
+        assert!((58..=62).contains(&f144_30), "144Hz->30fps got {f144_30}");
+        assert_eq!(
+            simulate(30, 240_000, 2).1,
+            60,
+            "240Hz->30fps must be exact 1-of-8"
+        );
+
+        // Low-VFR damage-driven stream (4 Hz) + static pause re-anchor: every frame accepted
+        // immediately, and back-to-back burst after a 2 s static screen is still rate-limited.
+        let mut pacer30 = FramePacer::new(30);
+        assert!(pacer30.should_accept(0));
+        pacer30.record_forwarded(0);
+        assert!(pacer30.should_accept(2_000_000_000)); // after 2 s idle pause
+        pacer30.record_forwarded(2_000_000_000);
+        assert!(
+            !pacer30.should_accept(2_005_000_000),
+            "5 ms burst right after static-screen resume must be paced out at 30 fps"
+        );
+        assert!(pacer30.should_accept(2_033_333_333));
+
+        // 60 Hz stream with ±2 ms PipeWire/vsync jitter at 60 fps experiences zero drops.
+        let mut pacer60 = FramePacer::new(60);
+        let jitters_ns: [i64; 6] = [0, -2_000_000, 1_500_000, -1_800_000, 2_000_000, -500_000];
+        for (i, jitter) in jitters_ns.iter().enumerate() {
+            let pts = ((i as i64) * 16_666_667 + *jitter).max(0) as u64;
+            assert!(
+                pacer60.should_accept(pts),
+                "frame {i} with jitter {jitter} ns must not be dropped at 60 fps"
+            );
+            pacer60.record_forwarded(pts);
+        }
+
+        // Unforwarded / rejected frames must NOT advance pacer state
+        let mut pacer_unforwarded = FramePacer::new(30);
+        assert!(pacer_unforwarded.should_accept(0));
+        pacer_unforwarded.record_forwarded(0);
+        assert!(pacer_unforwarded.should_accept(33_333_333));
+        // (simulate try_send rejection: do NOT call record_forwarded)
+        assert!(
+            pacer_unforwarded.should_accept(34_000_000),
+            "next frame after dropped/rejected frame must remain eligible immediately"
+        );
+    }
+
+    #[test]
+    fn test_default_stride_and_two_plane_nv12_system_memory_packing() {
+        assert_eq!(default_stride_for_format(PixelFormat::Bgra8888, 1280), 5120);
+        assert_eq!(default_stride_for_format(PixelFormat::Rgba8888, 1920), 7680);
+        assert_eq!(default_stride_for_format(PixelFormat::Nv12, 1280), 1280);
+        assert_eq!(default_stride_for_format(PixelFormat::Nv12, 1920), 1920);
+
+        // 4x4 2-plane NV12 with Y stride = 6 and UV stride = 8 -> packed with unified stride = 6
+        let y_plane = [
+            10u8, 11, 12, 13, 0, 0, // row 0
+            20, 21, 22, 23, 0, 0, // row 1
+            30, 31, 32, 33, 0, 0, // row 2
+            40, 41, 42, 43, 0, 0, // row 3
+        ];
+        let uv_plane = [
+            100u8, 101, 102, 103, 0, 0, 0, 0, // uv row 0 (stride 8)
+            200, 201, 202, 203, 0, 0, 0, 0, // uv row 1 (stride 8)
+        ];
+        let (packed, stride) = pack_nv12_two_plane_system_memory(4, 4, &y_plane, 6, &uv_plane, 8);
+        assert_eq!(stride, 6);
+        assert_eq!(packed.len(), 6 * 4 + 6 * 2);
+        assert_eq!(&packed[0..24], &y_plane);
+        assert_eq!(&packed[24..28], &[100, 101, 102, 103]);
+        assert_eq!(&packed[30..34], &[200, 201, 202, 203]);
+    }
+
+    #[test]
+    fn test_inspect_modifier_prop_handles_unfixated_enum_without_flag_and_non_long_choice() {
+        // Multi-modifier ChoiceEnum without DONT_FIXATE still signals `needs_fixation = true`
+        let obj_enum = Value::Object(Object {
+            type_: SpaTypes::ObjectParamFormat.as_raw(),
+            id: ParamType::Format.as_raw(),
+            properties: vec![Property {
+                key: spa_sys::SPA_FORMAT_VIDEO_modifier,
+                flags: PropertyFlags::MANDATORY,
+                value: Value::Choice(ChoiceValue::Long(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Enum {
+                        default: 0x0100_0000_0000_0009i64,
+                        alternatives: vec![0x0100_0000_0000_0009i64, 0],
+                    },
+                ))),
+            }],
+        });
+        let (cursor, _) =
+            PodSerializer::serialize(Cursor::new(Vec::new()), &obj_enum).expect("serialize");
+        let bytes = cursor.into_inner();
+        let (has_mod, needs_fix, mods) =
+            inspect_modifier_prop(Pod::from_bytes(&bytes).expect("pod"));
+        assert!(has_mod);
+        assert!(needs_fix);
+        assert_eq!(mods, vec![0x0100_0000_0000_0009u64, DRM_FORMAT_MOD_LINEAR]);
+
+        // Malformed non-Long 8-byte choice (Double) must never be reinterpreted as i64 modifiers
+        let obj_bad_type = Value::Object(Object {
+            type_: SpaTypes::ObjectParamFormat.as_raw(),
+            id: ParamType::Format.as_raw(),
+            properties: vec![Property {
+                key: spa_sys::SPA_FORMAT_VIDEO_modifier,
+                flags: PropertyFlags::MANDATORY,
+                value: Value::Choice(ChoiceValue::Double(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Enum {
+                        default: 1.5,
+                        alternatives: vec![1.5, 2.5],
+                    },
+                ))),
+            }],
+        });
+        let (bad_cursor, _) =
+            PodSerializer::serialize(Cursor::new(Vec::new()), &obj_bad_type).expect("serialize");
+        let bad_bytes = bad_cursor.into_inner();
+        let (has_mod_bad, _, mods_bad) =
+            inspect_modifier_prop(Pod::from_bytes(&bad_bytes).expect("pod"));
+        assert!(has_mod_bad);
+        assert!(
+            mods_bad.is_empty(),
+            "non-Long choice elements must be ignored safely"
         );
     }
 }
