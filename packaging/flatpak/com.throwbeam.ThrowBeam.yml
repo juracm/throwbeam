@@ -15,6 +15,7 @@ finish-args:
   - --share=network
   - --device=dri
   - --filesystem=xdg-run/pipewire-0
+  - --socket=pulseaudio
   - --talk-name=org.kde.StatusNotifierWatcher
   - --system-talk-name=org.freedesktop.Avahi
 

@@ -211,6 +211,7 @@ jobs:
           flatpak info com.throwbeam.ThrowBeam
           flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam --version
           flatpak run --command=throwbeam-gui com.throwbeam.ThrowBeam --version
+          flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam doctor --json >/dev/null
           flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam test-pattern --demo-sink --duration-secs 1
 
       - name: Upload Flatpak bundle and checksum artifacts
