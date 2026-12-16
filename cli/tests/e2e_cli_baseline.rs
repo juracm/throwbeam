@@ -264,3 +264,201 @@ fn test_cli_test_pattern_demo_sink_smoke() {
         "stderr must not expose 'AirPlay' branding:\n{stderr}"
     );
 }
+
+#[test]
+fn test_cli_cast_quality_and_audio_only_flags_and_help() {
+    let help_out = Command::new(cli_bin())
+        .arg("--help")
+        .output()
+        .expect("spawn throwbeam-cli --help");
+    assert!(help_out.status.success());
+    let help_stdout = String::from_utf8_lossy(&help_out.stdout);
+    assert!(help_stdout.contains("--quality"));
+    assert!(help_stdout.contains("--audio-only"));
+    assert!(help_stdout.contains("1080p60"));
+    assert!(help_stdout.contains("1080p30"));
+    assert!(help_stdout.contains("720p60"));
+    assert!(!help_stdout.to_ascii_lowercase().contains("airplay"));
+
+    // Invalid --quality preset -> exit code 2
+    let bad_quality = Command::new(cli_bin())
+        .args(["cast", "--quality", "8k120"])
+        .output()
+        .expect("run cast with invalid --quality");
+    assert_eq!(bad_quality.status.code(), Some(2));
+    let bad_q_err = String::from_utf8_lossy(&bad_quality.stderr);
+    assert!(bad_q_err.contains("invalid --quality"));
+    assert!(!bad_q_err.to_ascii_lowercase().contains("airplay"));
+
+    // Missing value for --quality -> exit code 2
+    let missing_quality = Command::new(cli_bin())
+        .args(["cast", "--quality"])
+        .output()
+        .expect("run cast with missing --quality value");
+    assert_eq!(missing_quality.status.code(), Some(2));
+
+    // --audio-only combined with --audio-app none -> exit code 2
+    let conflicting_audio = Command::new(cli_bin())
+        .args(["cast", "--audio-only", "--audio-app", "none"])
+        .output()
+        .expect("run cast with conflicting --audio-only and --audio-app none");
+    assert_eq!(conflicting_audio.status.code(), Some(2));
+    let conflict_err = String::from_utf8_lossy(&conflicting_audio.stderr);
+    assert!(conflict_err.contains("--audio-only"));
+    assert!(!conflict_err.to_ascii_lowercase().contains("airplay"));
+
+    // Valid --quality presets paired with --help succeed (exit 0)
+    for preset in ["auto", "1080p60", "1080p30", "720p60"] {
+        let out = Command::new(cli_bin())
+            .args(["cast", "--quality", preset, "--help"])
+            .output()
+            .expect("run cast --quality <preset> --help");
+        assert!(
+            out.status.success(),
+            "valid --quality {preset} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // --audio-only paired with --help succeeds (exit 0)
+    let audio_help = Command::new(cli_bin())
+        .args(["cast", "--audio-only", "--help"])
+        .output()
+        .expect("run cast --audio-only --help");
+    assert!(audio_help.status.success());
+}
+
+#[test]
+fn test_cli_discover_audio_only_speaker_text_and_json() {
+    let mut root_map = BTreeMap::new();
+    root_map.insert(
+        "deviceID".to_string(),
+        BplistValue::String("CC:DD:EE:FF:00:11".to_string()),
+    );
+    root_map.insert(
+        "name".to_string(),
+        BplistValue::String("Kitchen Speaker".to_string()),
+    );
+    root_map.insert(
+        "model".to_string(),
+        BplistValue::String("AudioAccessory5,1".to_string()),
+    );
+    // Audio (bit 9) + ALAC (bit 18) + CoreUtils (bit 38) + PTP (bit 41), NO ScreenMirroring (bit 7)
+    root_map.insert(
+        "features".to_string(),
+        BplistValue::UInt((1u64 << 9) | (1u64 << 18) | (1u64 << 38) | (1u64 << 41)),
+    );
+    root_map.insert("statusFlags".to_string(), BplistValue::UInt(0x4));
+    let bplist_bytes = encode_bplist(&BplistValue::Dict(root_map));
+
+    let serve_once = |bytes: Vec<u8>| {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock speaker listener");
+        let addr = listener.local_addr().expect("mock speaker addr");
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept speaker probe");
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).expect("read GET /info");
+            let hdr = format!(
+                "RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+                bytes.len()
+            );
+            stream.write_all(hdr.as_bytes()).expect("write hdr");
+            stream.write_all(&bytes).expect("write body");
+        });
+        (addr, handle)
+    };
+
+    // 1. JSON mode includes backwards-compatible fields + receiver_kind + audio_only
+    let (json_addr, json_srv) = serve_once(bplist_bytes.clone());
+    let json_out = Command::new(cli_bin())
+        .args([
+            "discover",
+            "--timeout-ms",
+            "50",
+            "--direct-ip",
+            &json_addr.to_string(),
+            "--json",
+        ])
+        .output()
+        .expect("run discover --direct-ip --json on audio-only speaker");
+    json_srv.join().expect("join speaker JSON server");
+    assert!(json_out.status.success());
+    let json_stdout = String::from_utf8_lossy(&json_out.stdout);
+    assert!(!json_stdout.to_ascii_lowercase().contains("airplay"));
+    let devices: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("parse speaker JSON");
+    let arr = devices.as_array().expect("speaker JSON array");
+    let spk = arr
+        .iter()
+        .find(|d| d["id"] == "CC:DD:EE:FF:00:11")
+        .expect("audio-only speaker entry");
+    assert_eq!(spk["name"], "Kitchen Speaker");
+    assert_eq!(spk["receiver_kind"], "AudioOnly");
+    assert_eq!(spk["audio_only"], true);
+
+    // 2. Text mode displays [Audio Only] capability cleanly
+    let (txt_addr, txt_srv) = serve_once(bplist_bytes);
+    let txt_out = Command::new(cli_bin())
+        .args([
+            "discover",
+            "--timeout-ms",
+            "50",
+            "--direct-ip",
+            &txt_addr.to_string(),
+        ])
+        .output()
+        .expect("run discover --direct-ip text on audio-only speaker");
+    txt_srv.join().expect("join speaker text server");
+    assert!(txt_out.status.success());
+    let txt_stdout = String::from_utf8_lossy(&txt_out.stdout);
+    assert!(txt_stdout.contains("Kitchen Speaker"));
+    assert!(txt_stdout.contains("[Audio Only]"));
+    assert!(!txt_stdout.to_ascii_lowercase().contains("airplay"));
+}
+
+#[test]
+fn test_cli_doctor_v020_timing_abr_and_audio_only_json_and_bundle() {
+    // 1. Structured JSON output includes timing, adaptive_bitrate, and audio_only sections
+    let json_out = Command::new(cli_bin())
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run throwbeam-cli doctor --json");
+    assert!(
+        json_out.status.success(),
+        "doctor --json failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let json_stdout = String::from_utf8_lossy(&json_out.stdout);
+    assert!(
+        !json_stdout.to_ascii_lowercase().contains("airplay"),
+        "doctor --json must not leak trademarked branding:\n{json_stdout}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("parse doctor --json output");
+    assert!(report["timing"]["effective_mode"].is_string());
+    assert!(report["timing"]["ptp_ports_available"].is_boolean());
+    assert!(report["timing"]["ntp_fallback_active"].is_boolean());
+    assert!(report["adaptive_bitrate"]["any_encoder_ready"].is_boolean());
+    assert!(report["adaptive_bitrate"]["vaapi"]["dynamic_bitrate_ready"].is_boolean());
+    assert!(report["adaptive_bitrate"]["openh264"]["dynamic_bitrate_ready"].is_boolean());
+    assert!(report["adaptive_bitrate"]["x264"]["dynamic_bitrate_ready"].is_boolean());
+    assert!(report["audio_only"]["ready"].is_boolean());
+    assert_eq!(report["audio_only"]["requires_wayland_portal"], false);
+    assert!(report["audio_only"]["speaker_discovery"]["display_service_ready"].is_boolean());
+    assert!(report["audio_only"]["speaker_discovery"]["raop_service_ready"].is_boolean());
+
+    // 2. Human-readable --bundle output renders all three new diagnostic sections cleanly
+    let bundle_out = Command::new(cli_bin())
+        .args(["doctor", "--bundle"])
+        .output()
+        .expect("run throwbeam-cli doctor --bundle");
+    assert!(bundle_out.status.success());
+    let bundle_stdout = String::from_utf8_lossy(&bundle_out.stdout);
+    assert!(bundle_stdout.contains("[Timing Protocol (PTP / NTP)]"));
+    assert!(bundle_stdout.contains("[Adaptive Bitrate (ABR) Readiness]"));
+    assert!(bundle_stdout.contains("[Audio-Only & Speaker Discovery]"));
+    assert!(
+        !bundle_stdout.to_ascii_lowercase().contains("airplay"),
+        "doctor --bundle must not leak trademarked branding:\n{bundle_stdout}"
+    );
+}
