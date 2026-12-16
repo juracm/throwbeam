@@ -6,8 +6,23 @@
 #![deny(clippy::expect_used)]
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{
+    black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput,
+};
+use throwbeam_core::adaptive_bitrate::{
+    AdaptiveBitrateController, AdaptiveBitrateSample, StreamQualityPreset,
+};
+use throwbeam_core::airplay2::{
+    ntp::{compute_ntp_sample, NtpTimingPacket},
+    ptp::{
+        compact_timestamp_from_ns, pack_ntp_timing_response, NTP_EPOCH_OFFSET_SECS,
+        NTP_TIMING_PACKET_LEN,
+    },
+};
+use throwbeam_core::discovery::{AirPlayFeatures, DiscoveredDevice};
+use throwbeam_core::traits::SinkTransportStats;
 use throwbeam_core::{
     convert_annex_b_to_avcc, encode_alac_apple_verbatim, encode_bplist, encode_lpcm_s16be,
     parse_bplist, ApScreenProtocolHeader, AudioFormat, AudioFrame, AudioFramer, BplistValue,
@@ -302,12 +317,276 @@ fn bench_bplist_and_http(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_adaptive_bitrate_controller(c: &mut Criterion) {
+    const SEC_NS: u64 = 1_000_000_000;
+    let mut group = c.benchmark_group("adaptive_bitrate_controller");
+
+    let make_healthy_sample = |sec: u64| AdaptiveBitrateSample {
+        transport: SinkTransportStats {
+            video_frames_sent: sec.saturating_mul(60),
+            video_keyframes_sent: sec / 2 + 1,
+            video_bytes_sent: sec.saturating_mul(1_500_000),
+            audio_packets_sent: sec.saturating_mul(125),
+            audio_nacks_received: 0,
+            audio_retransmits_sent: 0,
+            avg_write_latency_us: 6_000,
+            heartbeats_sent: sec / 2,
+        },
+        rtt_us: Some(8_000),
+        wifi_signal_dbm: Some(-48),
+        wifi_link_quality: Some(64),
+        dropped_video_frames: 0,
+        send_queue_depth: 1,
+        send_queue_capacity: 16,
+    };
+
+    group.bench_function("observe_steady_state", |b| {
+        let mut abr = AdaptiveBitrateController::new(StreamQualityPreset::Auto);
+        for sec in 0..=40u64 {
+            let _ = abr.observe(sec * SEC_NS, &make_healthy_sample(sec));
+        }
+        let mut sec = 41u64;
+        let mut sample = make_healthy_sample(sec);
+        b.iter(|| {
+            sec = sec.saturating_add(1);
+            sample.transport.video_frames_sent =
+                sample.transport.video_frames_sent.saturating_add(60);
+            sample.transport.video_keyframes_sent = sec / 2 + 1;
+            sample.transport.video_bytes_sent =
+                sample.transport.video_bytes_sent.saturating_add(1_500_000);
+            sample.transport.audio_packets_sent =
+                sample.transport.audio_packets_sent.saturating_add(125);
+            sample.transport.heartbeats_sent = sec / 2;
+            let update = abr.observe(black_box(sec.saturating_mul(SEC_NS)), black_box(&sample));
+            black_box(update);
+        });
+    });
+
+    let mut primed_severe = AdaptiveBitrateController::new(StreamQualityPreset::Auto);
+    let _ = primed_severe.observe(0, &make_healthy_sample(0));
+    let _ = primed_severe.observe(SEC_NS, &make_healthy_sample(1));
+
+    let mut severe_sample = make_healthy_sample(3);
+    severe_sample.transport.audio_nacks_received = 15;
+    severe_sample.transport.audio_retransmits_sent = 15;
+    severe_sample.transport.avg_write_latency_us = 95_000;
+    severe_sample.rtt_us = Some(120_000);
+    severe_sample.wifi_signal_dbm = Some(-78);
+    severe_sample.wifi_link_quality = Some(20);
+    severe_sample.dropped_video_frames = 4;
+    severe_sample.send_queue_depth = 14;
+    severe_sample.send_queue_capacity = 16;
+
+    group.bench_function("observe_congestion_step_down", |b| {
+        b.iter_batched_ref(
+            || primed_severe.clone(),
+            |abr| abr.observe(black_box(3 * SEC_NS), black_box(&severe_sample)),
+            BatchSize::LargeInput,
+        );
+    });
+
+    let mut primed_moderate = AdaptiveBitrateController::new(StreamQualityPreset::Auto);
+    let _ = primed_moderate.observe(0, &make_healthy_sample(0));
+    let _ = primed_moderate.observe(SEC_NS, &make_healthy_sample(1));
+    let mut moderate_sample_1 = make_healthy_sample(2);
+    moderate_sample_1.rtt_us = Some(60_000);
+    moderate_sample_1.transport.avg_write_latency_us = 55_000;
+    moderate_sample_1.wifi_signal_dbm = Some(-76);
+    moderate_sample_1.wifi_link_quality = Some(24);
+    moderate_sample_1.send_queue_depth = 9;
+    moderate_sample_1.send_queue_capacity = 16;
+    let _ = primed_moderate.observe(2 * SEC_NS, &moderate_sample_1);
+
+    let mut moderate_sample_2 = moderate_sample_1;
+    moderate_sample_2.transport.video_frames_sent += 60;
+    moderate_sample_2.transport.audio_packets_sent += 125;
+
+    group.bench_function("observe_moderate_step_down", |b| {
+        b.iter_batched_ref(
+            || primed_moderate.clone(),
+            |abr| abr.observe(black_box(3 * SEC_NS), black_box(&moderate_sample_2)),
+            BatchSize::LargeInput,
+        );
+    });
+
+    group.finish();
+}
+
+fn bench_ntp_timing_packets(c: &mut Criterion) {
+    let mut group = c.benchmark_group("ntp_timing_packets");
+    let base_ntp = NTP_EPOCH_OFFSET_SECS << 32;
+    let t1 = base_ntp + compact_timestamp_from_ns(10_000_000_000);
+    let t2 = base_ntp + compact_timestamp_from_ns(10_052_000_000);
+    let t3 = base_ntp + compact_timestamp_from_ns(10_053_000_000);
+    let t4 = base_ntp + compact_timestamp_from_ns(10_005_000_000);
+
+    let req_bytes = NtpTimingPacket::pack_request(0x0007, t1);
+    let Some(resp_bytes) = pack_ntp_timing_response(&req_bytes, t2, t3) else {
+        return;
+    };
+
+    group.bench_function("compute_ntp_sample", |b| {
+        b.iter(|| {
+            let sample =
+                compute_ntp_sample(black_box(t1), black_box(t2), black_box(t3), black_box(t4));
+            black_box(sample);
+        });
+    });
+
+    group.throughput(Throughput::Bytes(NTP_TIMING_PACKET_LEN as u64));
+
+    group.bench_function("pack_request_32", |b| {
+        let mut seq = 0x0007u16;
+        b.iter(|| {
+            seq = seq.wrapping_add(1);
+            let pkt = NtpTimingPacket::pack_request(black_box(seq), black_box(t1));
+            black_box(pkt);
+        });
+    });
+
+    group.bench_function("pack_response_32", |b| {
+        b.iter(|| {
+            let resp =
+                pack_ntp_timing_response(black_box(&req_bytes), black_box(t2), black_box(t3));
+            black_box(resp);
+        });
+    });
+
+    group.bench_function("unpack_response_32", |b| {
+        b.iter(|| {
+            let parsed = NtpTimingPacket::unpack(black_box(&resp_bytes));
+            let _ = black_box(parsed);
+        });
+    });
+
+    group.bench_function("unpack_and_compute_sample_32", |b| {
+        b.iter(|| {
+            if let Ok(pkt) = NtpTimingPacket::unpack(black_box(&resp_bytes)) {
+                let sample = compute_ntp_sample(
+                    pkt.originate_ntp,
+                    pkt.receive_ntp,
+                    pkt.transmit_ntp,
+                    black_box(t4),
+                );
+                black_box(sample);
+            }
+        });
+    });
+
+    group.finish();
+}
+
+fn bench_discovery_features_and_classification(c: &mut Criterion) {
+    let mut group = c.benchmark_group("discovery_features_and_classification");
+
+    let feature_inputs = [
+        ("apple_tv_split_hex", "0x4A7FDFD5,0x3C177FDE"),
+        ("homepod_split_hex", "0x445F8A00,0x1C340"),
+        (
+            "samsung_tv_padded_split",
+            "0x000000004A7FDFD5, 0x000000000001C140",
+        ),
+        ("roku_tv_trailing_comma", "0x5A7FFFF7,"),
+        ("single_u64_hex", "0x3c177fde4a7fdfd5"),
+        ("decimal", "4330070159449382869"),
+    ];
+
+    for (label, raw) in feature_inputs {
+        group.bench_with_input(
+            BenchmarkId::new("airplay_features_parse", label),
+            raw,
+            |b, input| {
+                b.iter(|| {
+                    let parsed = AirPlayFeatures::parse(black_box(input));
+                    let _ = black_box(parsed);
+                });
+            },
+        );
+    }
+
+    let apple_tv = DiscoveredDevice::from_txt(
+        "Living Room",
+        Some("Living-Room.local."),
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+        7000,
+        &[
+            "deviceid=02:AA:BB:CC:DD:01".to_string(),
+            "features=0x4A7FDFD5,0x3C177FDE".to_string(),
+            "flags=0x644".to_string(),
+            "model=AppleTV14,1".to_string(),
+            "srcvers=1005.13.2".to_string(),
+        ],
+    );
+    let homepod = DiscoveredDevice::from_txt(
+        "Kitchen HomePod",
+        Some("Kitchen-HomePod.local."),
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)),
+        7000,
+        &[
+            "deviceid=02:AA:BB:CC:DD:02".to_string(),
+            "features=0x445F8A00,0x1C340".to_string(),
+            "flags=0x4".to_string(),
+            "model=AudioAccessory5,1".to_string(),
+            "srcvers=366.0".to_string(),
+        ],
+    );
+    let samsung_tv = DiscoveredDevice::from_txt(
+        "Samsung Q90 TV",
+        Some("Samsung-Q90.local."),
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12)),
+        7000,
+        &[
+            "deviceid=02:AA:BB:CC:DD:03".to_string(),
+            "features=0x000000004A7FDFD5, 0x000000000001C140".to_string(),
+            "flags=0x44".to_string(),
+            "model=Samsung".to_string(),
+        ],
+    );
+    let roku_tv = DiscoveredDevice::from_txt(
+        "Den Roku TV",
+        Some("Den-Roku.local."),
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 13)),
+        7000,
+        &[
+            "deviceid=02:AA:BB:CC:DD:04".to_string(),
+            "features=0x5A7FFFF7,0x1E".to_string(),
+            "flags=0x44".to_string(),
+            "model=Roku4640X".to_string(),
+        ],
+    );
+
+    let devices = [
+        ("apple_tv", &apple_tv),
+        ("homepod", &homepod),
+        ("samsung_tv", &samsung_tv),
+        ("roku_tv", &roku_tv),
+    ];
+
+    for (label, device) in devices {
+        group.bench_with_input(
+            BenchmarkId::new("receiver_kind", label),
+            device,
+            |b, dev| {
+                b.iter(|| {
+                    let kind = black_box(dev).receiver_kind();
+                    black_box(kind);
+                });
+            },
+        );
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_hap_chacha20_rtsp_framing,
     bench_video_encryption_and_avcc,
     bench_audio_alac_and_red_framing,
     bench_zero_copy_ring_buffer,
-    bench_bplist_and_http
+    bench_bplist_and_http,
+    bench_adaptive_bitrate_controller,
+    bench_ntp_timing_packets,
+    bench_discovery_features_and_classification
 );
 criterion_main!(benches);
