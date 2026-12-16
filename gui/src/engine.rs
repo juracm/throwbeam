@@ -2446,7 +2446,11 @@ async fn run_audio_only_session(
             break;
         }
 
-        let deadline = pump.next_sync_at.min(pump.next_silence_at);
+        let deadline = if pw_audio.uses_silence_pacing() {
+            pump.next_sync_at
+        } else {
+            pump.next_sync_at.min(pump.next_silence_at)
+        };
         tokio::select! {
             biased;
             _ = stop.wait() => break,

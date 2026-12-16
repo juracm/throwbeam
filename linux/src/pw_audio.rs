@@ -3736,6 +3736,9 @@ mod tests {
 
     #[test]
     fn test_live_dynamic_per_app_relink_across_ephemeral_browser_streams() {
+        let _sink_lock = DEFAULT_SINK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Skip gracefully in headless CI / sandbox where PipeWire daemon is unavailable.
         if list_audio_targets().is_err() {
             eprintln!(
@@ -3835,6 +3838,9 @@ mod tests {
 
     #[test]
     fn test_live_system_mix_pre_mute_links_multiple_concurrent_streams() {
+        let _sink_lock = DEFAULT_SINK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if list_audio_targets().is_err() {
             eprintln!("[skip] live PipeWire SystemMix test skipped (daemon unavailable)");
             return;
@@ -4962,6 +4968,9 @@ mod tests {
 
     #[test]
     fn test_live_standalone_audio_only_silence_pacing_pause_resume_and_clean_teardown() {
+        let _sink_lock = DEFAULT_SINK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if list_audio_targets().is_err() {
             eprintln!(
                 "[skip] live standalone audio-only silence/resume test skipped (daemon unavailable)"
