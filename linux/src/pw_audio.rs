@@ -398,8 +398,8 @@ impl AppAudioMatcher {
     }
 }
 
-/// Idle wall-clock jump threshold (`150 ms`, matching AirPlay 2's `had_idle_gap` window) beyond
-/// which an unpadded callback gap re-anchors [`AudioQuantumAccumulator`] forward onto live
+/// Idle wall-clock jump or cumulative PTS lag threshold (`150 ms`, matching AirPlay 2's
+/// `had_idle_gap` window) beyond which [`AudioQuantumAccumulator`] re-anchors forward onto live
 /// `CLOCK_MONOTONIC` while preserving strict PTS monotonicity.
 pub const AUDIO_PTS_GAP_REANCHOR_NS: u64 = 150_000_000;
 
@@ -500,17 +500,22 @@ impl AudioQuantumAccumulator {
     }
 
     fn maybe_reanchor_for_gap(&mut self, base_pts_ns: u64) {
-        if let Some(prev_wall) = self.last_push_wall_ns {
-            let wall_gap = base_pts_ns.saturating_sub(prev_wall);
-            if wall_gap > AUDIO_PTS_GAP_REANCHOR_NS {
-                let expected_next = self.next_expected_pts_ns().unwrap_or(base_pts_ns);
-                if base_pts_ns > expected_next {
-                    let min_mono = self.last_emitted_pts_ns.map_or(base_pts_ns, |prev| {
-                        prev.saturating_add(self.frame_duration_ns)
-                    });
-                    self.anchor_pts_ns = Some(base_pts_ns.max(min_mono));
-                    self.samples_since_anchor = 0;
-                }
+        let expected_next = self.next_expected_pts_ns();
+        let wall_gap_exceeded = self.last_push_wall_ns.is_some_and(|prev_wall| {
+            base_pts_ns.saturating_sub(prev_wall) > AUDIO_PTS_GAP_REANCHOR_NS
+        });
+        let lag_exceeded = expected_next.is_some_and(|expected| {
+            base_pts_ns.saturating_sub(expected) > AUDIO_PTS_GAP_REANCHOR_NS
+        });
+
+        if wall_gap_exceeded || lag_exceeded {
+            let expected = expected_next.unwrap_or(base_pts_ns);
+            if base_pts_ns > expected {
+                let min_mono = self.last_emitted_pts_ns.map_or(base_pts_ns, |prev| {
+                    prev.saturating_add(self.frame_duration_ns)
+                });
+                self.anchor_pts_ns = Some(base_pts_ns.max(min_mono));
+                self.samples_since_anchor = 0;
             }
         }
         self.last_push_wall_ns = Some(
@@ -4525,6 +4530,101 @@ mod tests {
                 "back-to-back burst must never regress pts_ns ({} -> {})",
                 pair[0].pts_ns,
                 pair[1].pts_ns
+            );
+        }
+    }
+
+    #[test]
+    fn test_audio_quantum_accumulator_bounded_pts_lag_across_ten_pause_silence_resume_cycles() {
+        for sample_rate in [AUDIO_SAMPLE_RATE_48K, AUDIO_SAMPLE_RATE] {
+            let mut acc = AudioQuantumAccumulator::with_sample_rate(sample_rate);
+            let mut pacer =
+                AudioSilencePacer::new(sample_rate, 0, SilencePacingConfig::standalone_default());
+            let cb_interval_ns = exact_samples_duration_ns(1024, sample_rate);
+            let tick_ns = SILENCE_PACER_TICK_INTERVAL.as_nanos() as u64;
+            let live_chunk = vec![0x3Cu8; 1024 * 4]; // 1024 stereo S16LE samples
+
+            let mut now_ns = 100_000_000u64;
+            let mut prev_seq: Option<u64> = None;
+            let mut prev_pts: Option<u64> = None;
+            let mut max_observed_lag_ns = 0u64;
+            let mut total_live_frames = 0u64;
+            let mut total_silence_frames = 0u64;
+
+            for _cycle in 0..10 {
+                // Active playback phase (~210 ms of 1024-sample PipeWire callbacks)
+                for _ in 0..10 {
+                    pacer.on_pcm_received(now_ns);
+                    acc.push_bytes(&live_chunk, now_ns, |f| {
+                        if let Some(ps) = prev_seq {
+                            assert_eq!(f.sequence, ps + 1, "sequence must remain contiguous");
+                        }
+                        if let Some(pp) = prev_pts {
+                            assert!(
+                                f.pts_ns > pp,
+                                "pts_ns must stay strictly monotonic ({pp} -> {})",
+                                f.pts_ns
+                            );
+                        }
+                        let lag = now_ns.saturating_sub(f.pts_ns);
+                        assert!(
+                            lag <= AUDIO_PTS_GAP_REANCHOR_NS,
+                            "live PTS lag {lag} ns exceeded reanchor bound {} ns at {sample_rate} Hz",
+                            AUDIO_PTS_GAP_REANCHOR_NS
+                        );
+                        max_observed_lag_ns = max_observed_lag_ns.max(lag);
+                        prev_seq = Some(f.sequence);
+                        prev_pts = Some(f.pts_ns);
+                        total_live_frames += 1;
+                    });
+                    now_ns += cb_interval_ns;
+                }
+
+                // Pause phase (400 ms) with linked silence pacing (120 ms idle threshold <= 150 ms
+                // reanchor window, then 10 ms ticks at 1x rate). Without cumulative lag re-anchoring,
+                // 10 cycles accumulate >1.1 s of permanent PTS lag behind `now_ns`.
+                for _ in 0..40 {
+                    now_ns += tick_ns;
+                    let due = pacer.frames_due(now_ns, true, false);
+                    for _ in 0..due {
+                        acc.emit_silence_frame(now_ns, |f| {
+                            if let Some(ps) = prev_seq {
+                                assert_eq!(f.sequence, ps + 1, "sequence must remain contiguous");
+                            }
+                            if let Some(pp) = prev_pts {
+                                assert!(
+                                    f.pts_ns > pp,
+                                    "pts_ns must stay strictly monotonic ({pp} -> {})",
+                                    f.pts_ns
+                                );
+                            }
+                            let lag = now_ns.saturating_sub(f.pts_ns);
+                            assert!(
+                                lag <= AUDIO_PTS_GAP_REANCHOR_NS,
+                                "silence PTS lag {lag} ns exceeded reanchor bound {} ns at {sample_rate} Hz",
+                                AUDIO_PTS_GAP_REANCHOR_NS
+                            );
+                            max_observed_lag_ns = max_observed_lag_ns.max(lag);
+                            prev_seq = Some(f.sequence);
+                            prev_pts = Some(f.pts_ns);
+                            total_silence_frames += 1;
+                        });
+                    }
+                }
+            }
+
+            assert!(total_live_frames >= 250);
+            assert!(total_silence_frames >= 250);
+            let final_pts = prev_pts.expect("at least one frame emitted");
+            let final_lag = now_ns.saturating_sub(final_pts);
+            assert!(
+                final_lag <= AUDIO_PTS_GAP_REANCHOR_NS,
+                "final PTS lag after 10 pause/silence/resume cycles at {sample_rate} Hz must stay bounded (got {final_lag} ns)"
+            );
+            assert!(
+                max_observed_lag_ns <= AUDIO_PTS_GAP_REANCHOR_NS,
+                "max PTS lag across 10 cycles must stay <= {} ns (got {max_observed_lag_ns} ns)",
+                AUDIO_PTS_GAP_REANCHOR_NS
             );
         }
     }
