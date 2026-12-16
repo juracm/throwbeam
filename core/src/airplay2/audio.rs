@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::f64::consts::TAU;
+use std::time::{Duration, Instant};
 
 use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -181,7 +182,13 @@ pub const RTP_PAYLOAD_TYPE_RESEND: u8 = 0xD6;
 const AEAD_TAG_LEN: usize = 16;
 const NONCE_TRAILER_LEN: usize = 8;
 const MAX_RED_REDUNDANT_FRAMES: usize = 2;
-const MAX_NACK_RANGE_COUNT: u16 = 1024;
+/// Maximum unique audio packets retransmitted in response to a single `0xD5` or RFC 4585 `0xCD`
+/// NACK datagram (bounding per-packet amplification).
+pub const MAX_NACK_RETRANSMITS_PER_DATAGRAM: usize = 32;
+/// Maximum audio retransmissions emitted per second across all incoming NACK datagrams.
+pub const MAX_NACK_RETRANSMITS_PER_SEC: u32 = 256;
+const MAX_NACK_RANGE_COUNT: u16 = MAX_NACK_RETRANSMITS_PER_DATAGRAM as u16;
+const MAX_RFC4585_FCI_BLOCKS: usize = 32;
 
 #[inline]
 fn gain_sample_s16(sample: i16) -> i16 {
@@ -660,6 +667,10 @@ pub struct AudioFramer {
     red_history: VecDeque<(u32, Vec<u8>)>,
     ring_buffer: RetransmitRingBuffer,
     stats: AudioSenderStats,
+    nack_sim_window_start_ns: Option<u64>,
+    nack_sim_retransmits_in_window: u32,
+    nack_wall_window_start: Option<Instant>,
+    nack_wall_retransmits_in_window: u32,
     #[cfg(test)]
     fast_sim_skip_aead: bool,
 }
@@ -688,6 +699,10 @@ impl AudioFramer {
             red_history: VecDeque::with_capacity(MAX_RED_REDUNDANT_FRAMES),
             ring_buffer: RetransmitRingBuffer::new(),
             stats: AudioSenderStats::default(),
+            nack_sim_window_start_ns: None,
+            nack_sim_retransmits_in_window: 0,
+            nack_wall_window_start: None,
+            nack_wall_retransmits_in_window: 0,
             #[cfg(test)]
             fast_sim_skip_aead: false,
         }
@@ -952,23 +967,72 @@ impl AudioFramer {
     }
 
     /// Parses an incoming AirPlay `PT = 0xD5` or RFC 4585 Generic NACK `PT = 0xCD` datagram
-    /// and returns zero or more `[0x80, 0xD6, seq_hi, seq_lo] || stored_wire` retransmission
-    /// UDP datagrams ready to send over `AudioControlUdp`.
+    /// using an explicit monotonic sans-I/O timestamp `now_ns` for per-second rate limiting,
+    /// returning deduplicated, bounded (`<= MAX_NACK_RETRANSMITS_PER_DATAGRAM`) retransmission
+    /// datagrams (`[0x80, 0xD6, seq_hi, seq_lo] || stored_wire`) ready for `AudioControlUdp`.
+    pub fn handle_nack_datagram_at(&mut self, now_ns: u64, data: &[u8]) -> Vec<Vec<u8>> {
+        let reset_window = self
+            .nack_sim_window_start_ns
+            .is_none_or(|start| now_ns.saturating_sub(start) >= 1_000_000_000);
+        if reset_window {
+            self.nack_sim_window_start_ns = Some(now_ns);
+            self.nack_sim_retransmits_in_window = 0;
+        }
+        let budget = MAX_NACK_RETRANSMITS_PER_SEC
+            .saturating_sub(self.nack_sim_retransmits_in_window) as usize;
+        let resends = self.handle_nack_with_budget(data, budget);
+        self.nack_sim_retransmits_in_window = self
+            .nack_sim_retransmits_in_window
+            .saturating_add(resends.len() as u32);
+        resends
+    }
+
+    /// Parses an incoming AirPlay `PT = 0xD5` or RFC 4585 Generic NACK `PT = 0xCD` datagram
+    /// and returns zero or more deduplicated, rate-limited `[0x80, 0xD6, seq_hi, seq_lo] || stored_wire`
+    /// retransmission UDP datagrams ready to send over `AudioControlUdp`.
     pub fn handle_nack_datagram(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+        let now = Instant::now();
+        let reset_window = self
+            .nack_wall_window_start
+            .is_none_or(|start| now.saturating_duration_since(start) >= Duration::from_secs(1));
+        if reset_window {
+            self.nack_wall_window_start = Some(now);
+            self.nack_wall_retransmits_in_window = 0;
+        }
+        let budget = MAX_NACK_RETRANSMITS_PER_SEC
+            .saturating_sub(self.nack_wall_retransmits_in_window) as usize;
+        let resends = self.handle_nack_with_budget(data, budget);
+        self.nack_wall_retransmits_in_window = self
+            .nack_wall_retransmits_in_window
+            .saturating_add(resends.len() as u32);
+        resends
+    }
+
+    fn handle_nack_with_budget(&mut self, data: &[u8], rate_budget: usize) -> Vec<Vec<u8>> {
         if data.len() < 8 {
             return Vec::new();
         }
         let raw_pt = data[1];
         let pt = raw_pt & 0x7F;
+        let max_emitted = rate_budget.min(MAX_NACK_RETRANSMITS_PER_DATAGRAM);
 
-        let mut requested_seqs = Vec::new();
+        let mut requested_seqs = Vec::with_capacity(max_emitted);
+        let push_unique = |list: &mut Vec<u16>, seq: u16| {
+            if list.len() < MAX_NACK_RETRANSMITS_PER_DATAGRAM && !list.contains(&seq) {
+                list.push(seq);
+            }
+        };
+
         if raw_pt == RTP_PAYLOAD_TYPE_NACK || pt == (RTP_PAYLOAD_TYPE_NACK & 0x7F) {
             let seq_start = u16::from_be_bytes([data[2], data[3]]);
             let count = u16::from_be_bytes([data[4], data[5]]);
             self.stats.nacks_received = self.stats.nacks_received.wrapping_add(1);
+            if max_emitted == 0 {
+                return Vec::new();
+            }
             let bounded = count.min(MAX_NACK_RANGE_COUNT);
             for i in 0..bounded {
-                requested_seqs.push(seq_start.wrapping_add(i));
+                push_unique(&mut requested_seqs, seq_start.wrapping_add(i));
             }
         } else if raw_pt == RTP_PAYLOAD_TYPE_RFC4585_NACK
             || pt == (RTP_PAYLOAD_TYPE_RFC4585_NACK & 0x7F)
@@ -977,24 +1041,38 @@ impl AudioFramer {
                 return Vec::new();
             }
             self.stats.nacks_received = self.stats.nacks_received.wrapping_add(1);
+            if max_emitted == 0 {
+                return Vec::new();
+            }
             let mut offset = 12usize;
-            while offset + 4 <= data.len() {
+            let mut fci_blocks = 0usize;
+            while offset + 4 <= data.len()
+                && fci_blocks < MAX_RFC4585_FCI_BLOCKS
+                && requested_seqs.len() < MAX_NACK_RETRANSMITS_PER_DATAGRAM
+            {
                 let pid = u16::from_be_bytes([data[offset], data[offset + 1]]);
                 let blp = u16::from_be_bytes([data[offset + 2], data[offset + 3]]);
-                requested_seqs.push(pid);
+                push_unique(&mut requested_seqs, pid);
                 for bit in 0..16u16 {
+                    if requested_seqs.len() >= MAX_NACK_RETRANSMITS_PER_DATAGRAM {
+                        break;
+                    }
                     if (blp & (1u16 << bit)) != 0 {
-                        requested_seqs.push(pid.wrapping_add(1 + bit));
+                        push_unique(&mut requested_seqs, pid.wrapping_add(1 + bit));
                     }
                 }
                 offset += 4;
+                fci_blocks += 1;
             }
         } else {
             return Vec::new();
         }
 
-        let mut resends = Vec::new();
+        let mut resends = Vec::with_capacity(requested_seqs.len().min(max_emitted));
         for seq in requested_seqs {
+            if resends.len() >= max_emitted {
+                break;
+            }
             if let Some(pkt) = self.ring_buffer.get(seq) {
                 let mut resend = Vec::with_capacity(4 + pkt.len());
                 resend.push(0x80);
@@ -1398,5 +1476,72 @@ mod tests {
             );
         }
         assert_eq!(cur_val, i32::from(i16::MAX));
+    }
+
+    #[test]
+    fn test_nack_amplification_caps_deduplication_and_per_second_rate_limit() {
+        let key = [0x5Au8; 32];
+        let mut framer = AudioFramer::new(&key, false);
+        let payload = vec![0x33u8; 64];
+        for _ in 0..320 {
+            framer
+                .frame_alac_payload(&payload)
+                .expect("populate 320 packets in ring");
+        }
+
+        let t0: u64 = 10_000_000_000;
+
+        // 1. Malicious 0xD5 requesting 1024 packets must be capped at 32 per datagram.
+        let mut huge_d5 = [0u8; 8];
+        huge_d5[0] = 0x80;
+        huge_d5[1] = RTP_PAYLOAD_TYPE_NACK;
+        huge_d5[2..4].copy_from_slice(&INITIAL_RTP_SEQ.to_be_bytes());
+        huge_d5[4..6].copy_from_slice(&1024u16.to_be_bytes());
+        let resends_d5 = framer.handle_nack_datagram_at(t0, &huge_d5);
+        assert_eq!(resends_d5.len(), MAX_NACK_RETRANSMITS_PER_DATAGRAM);
+
+        // 2. Malicious ~2 KiB RFC 4585 0xCD packet repeating overlapping pid/blp=0xFFFF (~500 FCIs)
+        // must be deduplicated and strictly capped at <= 32 retransmits.
+        let mut huge_cd = Vec::with_capacity(12 + 500 * 4);
+        huge_cd.extend_from_slice(&[0x81, RTP_PAYLOAD_TYPE_RFC4585_NACK, 0x01, 0xF6]);
+        huge_cd.extend_from_slice(&[0u8; 8]); // sender + media SSRC
+        for i in 0..500u16 {
+            let pid = INITIAL_RTP_SEQ.wrapping_add(i % 200);
+            huge_cd.extend_from_slice(&pid.to_be_bytes());
+            huge_cd.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        }
+        assert!(huge_cd.len() >= 2000);
+        let resends_cd = framer.handle_nack_datagram_at(t0 + 1_000_000, &huge_cd);
+        assert_eq!(resends_cd.len(), MAX_NACK_RETRANSMITS_PER_DATAGRAM);
+        let mut seen = std::collections::BTreeSet::new();
+        for pkt in &resends_cd {
+            let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
+            assert!(seen.insert(seq), "duplicate retransmit for seq {seq}");
+        }
+
+        // 3. Duplicate FCI blocks requesting the exact same 2 sequences must only emit 2 resends.
+        let mut dup_cd = Vec::with_capacity(12 + 64 * 4);
+        dup_cd.extend_from_slice(&[0x81, RTP_PAYLOAD_TYPE_RFC4585_NACK, 0x00, 0x42]);
+        dup_cd.extend_from_slice(&[0u8; 8]);
+        for _ in 0..64 {
+            dup_cd.extend_from_slice(&50u16.to_be_bytes());
+            dup_cd.extend_from_slice(&0x0001u16.to_be_bytes()); // seq 50 and 51 only
+        }
+        let resends_dup = framer.handle_nack_datagram_at(t0 + 2_000_000, &dup_cd);
+        assert_eq!(resends_dup.len(), 2);
+
+        // 4. Sustained NACK flood within 1 second must hit MAX_NACK_RETRANSMITS_PER_SEC (256),
+        // then recover cleanly once the 1-second window advances.
+        let mut total_in_sec = resends_d5.len() + resends_cd.len() + resends_dup.len();
+        for step in 3..40u64 {
+            let batch = framer.handle_nack_datagram_at(t0 + step * 10_000_000, &huge_d5);
+            total_in_sec += batch.len();
+        }
+        assert_eq!(
+            total_in_sec, MAX_NACK_RETRANSMITS_PER_SEC as usize,
+            "per-second retransmit rate must be capped at MAX_NACK_RETRANSMITS_PER_SEC"
+        );
+        let after_window = framer.handle_nack_datagram_at(t0 + 1_000_000_000, &huge_d5);
+        assert_eq!(after_window.len(), MAX_NACK_RETRANSMITS_PER_DATAGRAM);
     }
 }
