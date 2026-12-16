@@ -6,7 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Closed-Loop Adaptive Bitrate (ABR) & Quality Presets (`throwbeam-core`, `throwbeam-linux`, `throwbeam-cli`, `throwbeam-gui`):**
+  - Added a pure `sans-I/O` AIMD adaptive bitrate controller (`AdaptiveBitrateController`) and `StreamQualityPreset` profiles (`Auto`, `1080p60`, `1080p30`, `720p60`) that respond to transport write-latency spikes, audio NACK/retransmit bursts, and link pressure with multiplicative step-down, smooth stability-window recovery, and cooldown/hysteresis guards.
+  - Implemented live mid-stream `H264VideoEncoder::update_bitrate` across all active Linux encoders — VA-API (in-place rate-control/HRD misc parameter updates without tearing down `VAContextID` or SPS/IDR state), Cisco OpenH264 (`ENCODER_OPTION_BITRATE`), and runtime-loaded `libx264` (`x264_encoder_reconfig`).
+  - Added `--quality <auto|1080p60|1080p30|720p60>` to `throwbeam-cli cast`, a Quality preset selector and live bitrate/adaptation badges in the Control Sheet & Stream Diagnostics drawer, and matching translations across all 8 built-in GUI languages.
+- **Audio-Only AirPlay 2 Casting & Speaker Discovery (`throwbeam-core`, `throwbeam-linux`, `throwbeam-cli`, `throwbeam-gui`):**
+  - Added receiver capability classification distinguishing display-and-audio receivers from audio-only AirPlay 2 speakers (HomePod, HomePod mini, AirPlay 2 speakers) discovered via `_airplay._tcp` and `_raop._tcp` feature masks, retaining audio-capable speakers instead of filtering them out for lacking screen mirroring while keeping macOS receivers excluded.
+  - Added audio-only AirPlay 2 session mode streaming realtime lossless ALAC (`streamType = 96`) with live volume control and clock synchronization while skipping `streamType = 110` video setup and `xdg-desktop-portal` ScreenCast capture, backed by hardened standalone PipeWire audio-monitor capture (`linux/src/pw_audio.rs`), `--audio-only` in `throwbeam-cli cast`, and Audio-Only mode / speaker badges in the Control Sheet and tray.
+- **Automatic NTP Timing Fallback & Third-Party TV Compatibility Hardening (`throwbeam-core`):**
+  - Hardened pure-Rust (`#![forbid(unsafe_code)]`) AirPlay NTP timing fallback (`timingProtocol = "NTP"`) triggered automatically when a receiver lacks `SUPPORTS_PTP`, rejects PTP `SETUP`, or local PTP UDP ports `319`/`320` fail to bind or synchronize, with active clock-sync status (`PTP` / `NTP` / `NTP fallback`) surfaced in Stream Diagnostics.
+  - Hardened feature-bitmask, TXT/`GET /info` binary-plist, RTSP (`SETUP`, `RECORD`, `SET_PARAMETER`), and transient/persistent HAP CoreUtils pairing tolerances for third-party AirPlay 2 TVs (Samsung, LG, Roku, Sony, and older Apple TVs), verified by a headless loopback receiver compatibility regression matrix (`core/tests/receiver_compat_matrix.rs`).
+- **Upgraded `doctor` Diagnostics (`throwbeam-linux`, `throwbeam-cli`):**
+  - Extended `throwbeam-cli doctor` (`--bundle` / `--json`) with non-destructive UDP `319`/`320` PTP vs. NTP timing-fallback checks, per-encoder dynamic bitrate readiness (VA-API, OpenH264, `libx264`), standalone PipeWire/PulseAudio monitor and `_airplay._tcp`/`_raop._tcp` discovery checks independent of Wayland ScreenCast, and privacy-redaction regression tests.
+- **Protocol Specification Documentation (`docs/protocol-specs/`):**
+  - Added [docs/protocol-specs/v0.2-adaptive-audio-timing.md](docs/protocol-specs/v0.2-adaptive-audio-timing.md) documenting audio-only AirPlay 2 sessions (`streamType = 96`), automatic PTP/NTP timing fallback with the third-party TV quirks matrix, and closed-loop ABR / encoder `update_bitrate` invariants, and cross-linked it from `airplay2-wire-spec.md` and `linux-capture-pipeline.md`.
+
 ### Changed
+- **Dependencies & CI Maintenance:**
+  - Updated Rust dependencies (`serde` / `serde_core` / `serde_derive` `1.0.229 -> 1.0.230`, synced with Flatpak offline `packaging/flatpak/cargo-sources.json`) and GitHub Actions workflow pins (`actions/checkout@v7`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`, `actions/upload-pages-artifact@v5` with `include-hidden-files: true`, `actions/deploy-pages@v5`).
 - **Website & README Demo Loop (`throwbeam.com`, `README.md`):**
   - Replaced the `<video>` demo embed with a 720p30 animated AVIF (`site/assets/demo-hd.avif`) with animated WebP fallback (`assets/demo.webp`) for universal autoplay on `throwbeam.com` and embedded the animated WebP demo directly in `README.md`.
 - **Documentation, Packaging Metadata & Code Consolidation:**
