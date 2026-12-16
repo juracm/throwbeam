@@ -28,6 +28,24 @@ pub const MDNS_MULTICAST_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 pub const MDNS_PORT: u16 = 5353;
 /// RFC 6762 §17 maximum mDNS message receive buffer size (`9000` bytes).
 pub const MDNS_RECV_BUF_BYTES: usize = 9000;
+/// RFC 1035 §2.3.4 maximum wire-format DNS domain name length (octets, including terminating NUL).
+const MAX_DNS_WIRE_NAME_BYTES: usize = 255;
+/// RFC 1035 §2.3.4 maximum single DNS label length (octets).
+const MAX_DNS_LABEL_BYTES: usize = 63;
+/// Maximum number of DNS questions parsed from a single inbound mDNS response packet.
+const MAX_MDNS_QUESTIONS_PER_PACKET: usize = 64;
+/// Maximum number of DNS resource records processed from a single inbound mDNS response packet.
+const MAX_MDNS_RECORDS_PER_PACKET: usize = 128;
+/// Maximum number of distinct AirPlay/RAOP service instances retained in [`MdnsRecordCache`].
+const MAX_MDNS_CACHED_INSTANCES: usize = 256;
+/// Maximum number of distinct hostnames retained in each of the `A` and `AAAA` caches.
+const MAX_MDNS_CACHED_HOSTS: usize = 256;
+/// Maximum number of TXT entries retained per cached mDNS instance.
+const MAX_MDNS_TXT_ENTRIES_PER_INSTANCE: usize = 64;
+/// Maximum total UTF-8 byte length of TXT entries retained per cached mDNS instance (4 KiB).
+const MAX_MDNS_TXT_BYTES_PER_INSTANCE: usize = 4 * 1024;
+/// Maximum initial body buffer pre-allocation for Direct-IP `GET /info` responses (16 KiB).
+const DIRECT_IP_BODY_INITIAL_CAP_BYTES: usize = 16 * 1024;
 /// Delay before a single `QM` query retransmission (past RFC 6762 §6.2 1 s suppression).
 pub(crate) const MDNS_RETRANSMIT_DELAY: Duration = Duration::from_millis(1100);
 /// Minimum browse timeout required to schedule a second `QM` query retransmission.
@@ -987,14 +1005,21 @@ pub fn probe_direct_ip(addr_str: &str, timeout: Duration) -> Result<DiscoveredDe
         .next()
         .ok_or_else(|| CoreError::InvalidArgument(format!("could not resolve '{addr_str}'")))?;
 
+    let deadline = Instant::now() + timeout;
     let mut stream = TcpStream::connect_timeout(&sock_addr, timeout)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
+    let initial_rem = deadline.saturating_duration_since(Instant::now());
+    if initial_rem.is_zero() {
+        return Err(CoreError::Network(
+            "timed out before sending GET /info request".to_string(),
+        ));
+    }
+    stream.set_read_timeout(Some(initial_rem))?;
+    stream.set_write_timeout(Some(initial_rem))?;
 
     let req = build_get_info_request(&sock_addr.to_string());
     stream.write_all(&req)?;
 
-    let (status_code, _headers, body) = read_rtsp_or_http_response(&mut stream)?;
+    let (status_code, _headers, body) = read_rtsp_or_http_response(&mut stream, deadline)?;
     if status_code != 200 {
         return Err(CoreError::ProtocolParse(describe_get_info_status(
             status_code,
@@ -1238,13 +1263,37 @@ fn extract_realtime_audio_formats(dict: &BTreeMap<String, BplistValue>) -> u64 {
 
 type RawRtspHttpResponse = (u16, BTreeMap<String, String>, Vec<u8>);
 
-fn read_rtsp_or_http_response(stream: &mut TcpStream) -> Result<RawRtspHttpResponse, CoreError> {
+fn read_chunk_before_deadline(
+    stream: &mut TcpStream,
+    chunk: &mut [u8],
+    deadline: Instant,
+) -> std::io::Result<usize> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "RTSP/HTTP response exceeded total deadline",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(chunk) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+fn read_rtsp_or_http_response(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<RawRtspHttpResponse, CoreError> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 2048];
     let header_end_pos;
 
     loop {
-        let n = stream.read(&mut chunk)?;
+        let n = read_chunk_before_deadline(stream, &mut chunk, deadline)?;
         if n == 0 {
             return Err(CoreError::Network(
                 "EOF while reading RTSP/HTTP response headers".to_string(),
@@ -1252,10 +1301,16 @@ fn read_rtsp_or_http_response(stream: &mut TcpStream) -> Result<RawRtspHttpRespo
         }
         buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = find_crlf_crlf(&buf) {
+            if pos > crate::airplay2::http::MAX_HTTP_HEADER_BYTES {
+                return Err(CoreError::ProtocolParse(format!(
+                    "RTSP/HTTP response header ({pos} bytes) exceeded {} byte limit",
+                    crate::airplay2::http::MAX_HTTP_HEADER_BYTES
+                )));
+            }
             header_end_pos = pos + 4;
             break;
         }
-        if buf.len() > 64 * 1024 {
+        if buf.len() > crate::airplay2::http::MAX_HTTP_HEADER_BYTES {
             return Err(CoreError::ProtocolParse(
                 "RTSP/HTTP response header exceeded 64 KB limit".to_string(),
             ));
@@ -1265,18 +1320,45 @@ fn read_rtsp_or_http_response(stream: &mut TcpStream) -> Result<RawRtspHttpRespo
     let header_str = String::from_utf8_lossy(&buf[..header_end_pos - 4]);
     let mut lines = header_str.split("\r\n");
     let status_line = lines.next().unwrap_or("");
-    let mut parts = status_line.split_whitespace();
-    let _proto = parts.next().unwrap_or("");
-    let status_code = parts
-        .next()
-        .ok_or_else(|| CoreError::ProtocolParse(format!("malformed status line '{status_line}'")))?
+    if status_line.is_empty()
+        || status_line.contains('\r')
+        || status_line.contains('\n')
+        || status_line.starts_with(' ')
+        || status_line.contains('\t')
+    {
+        return Err(CoreError::ProtocolParse(
+            "malformed RTSP/HTTP status line".to_string(),
+        ));
+    }
+    let mut parts = status_line.split(' ');
+    let proto = parts.next().unwrap_or("");
+    let has_valid_proto = proto
+        .strip_prefix("HTTP/")
+        .or_else(|| proto.strip_prefix("RTSP/"))
+        .is_some_and(|version| !version.is_empty());
+    if !has_valid_proto {
+        return Err(CoreError::ProtocolParse(format!(
+            "unexpected response protocol '{proto}' in status line '{status_line}'"
+        )));
+    }
+    let code_str = parts.next().ok_or_else(|| {
+        CoreError::ProtocolParse(format!("malformed status line '{status_line}'"))
+    })?;
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CoreError::ProtocolParse(format!(
+            "invalid 3-digit status code '{code_str}'"
+        )));
+    }
+    let status_code = code_str
         .parse::<u16>()
         .map_err(|e| CoreError::ProtocolParse(format!("invalid status code: {e}")))?;
 
     let (headers, content_length) =
         crate::airplay2::http::parse_http_headers_and_content_length(lines)?;
 
-    let mut body = Vec::with_capacity(content_length);
+    // Grow incrementally instead of eagerly pre-allocating up to MAX_HTTP_BODY_BYTES (4 MiB)
+    // before body bytes arrive over TCP.
+    let mut body = Vec::with_capacity(content_length.min(DIRECT_IP_BODY_INITIAL_CAP_BYTES));
     if status_code == 200 && !headers.contains_key("content-length") {
         // Close-delimited fallback for quirky third-party TVs that omit Content-Length on 200 OK
         // GET /info. Non-200 RTSP responses without Content-Length carry no body per RFC 2326 and
@@ -1291,7 +1373,7 @@ fn read_rtsp_or_http_response(stream: &mut TcpStream) -> Result<RawRtspHttpRespo
             body.extend_from_slice(already);
         }
         loop {
-            match stream.read(&mut chunk) {
+            match read_chunk_before_deadline(stream, &mut chunk, deadline) {
                 Ok(0) => break,
                 Ok(n) => {
                     if body.len().saturating_add(n) > crate::airplay2::http::MAX_HTTP_BODY_BYTES {
@@ -1320,7 +1402,7 @@ fn read_rtsp_or_http_response(stream: &mut TcpStream) -> Result<RawRtspHttpRespo
         }
 
         while body.len() < content_length {
-            let n = stream.read(&mut chunk)?;
+            let n = read_chunk_before_deadline(stream, &mut chunk, deadline)?;
             if n == 0 {
                 return Err(CoreError::Network(format!(
                     "unexpected EOF reading response body ({}/{})",
@@ -1980,26 +2062,45 @@ impl MdnsRecordCache {
         let nscount = u16::from_be_bytes([pkt[8], pkt[9]]) as usize;
         let arcount = u16::from_be_bytes([pkt[10], pkt[11]]) as usize;
 
+        if qdcount > MAX_MDNS_QUESTIONS_PER_PACKET {
+            return Err(CoreError::ProtocolParse(format!(
+                "mDNS question count {qdcount} exceeds limit of {MAX_MDNS_QUESTIONS_PER_PACKET}"
+            )));
+        }
+
         let mut offset = 12;
         for _ in 0..qdcount {
             let (_, next_off) = decode_dns_name(pkt, offset)?;
-            if next_off + 4 > pkt.len() {
+            let Some(after_question) = next_off.checked_add(4) else {
+                return Err(CoreError::ProtocolParse(
+                    "DNS question offset overflow".to_string(),
+                ));
+            };
+            if after_question > pkt.len() {
                 return Err(CoreError::ProtocolParse(
                     "truncated DNS question".to_string(),
                 ));
             }
-            offset = next_off + 4;
+            offset = after_question;
         }
 
-        let total_rr = ancount + nscount + arcount;
-        let mut parsed_records = Vec::new();
+        let total_rr = ancount
+            .saturating_add(nscount)
+            .saturating_add(arcount)
+            .min(MAX_MDNS_RECORDS_PER_PACKET);
+        let mut parsed_records = Vec::with_capacity(total_rr.min(32));
 
         for _ in 0..total_rr {
             if offset >= pkt.len() {
                 break;
             }
             let (rr_name, after_name) = decode_dns_name(pkt, offset)?;
-            if after_name + 10 > pkt.len() {
+            let Some(rdata_start) = after_name.checked_add(10) else {
+                return Err(CoreError::ProtocolParse(
+                    "DNS resource record header offset overflow".to_string(),
+                ));
+            };
+            if rdata_start > pkt.len() {
                 return Err(CoreError::ProtocolParse(
                     "truncated DNS resource record header".to_string(),
                 ));
@@ -2014,8 +2115,11 @@ impl MdnsRecordCache {
                 pkt[after_name + 7],
             ]);
             let rdlength = u16::from_be_bytes([pkt[after_name + 8], pkt[after_name + 9]]) as usize;
-            let rdata_start = after_name + 10;
-            let rdata_end = rdata_start + rdlength;
+            let Some(rdata_end) = rdata_start.checked_add(rdlength) else {
+                return Err(CoreError::ProtocolParse(
+                    "DNS resource record RDATA length overflow".to_string(),
+                ));
+            };
             if rdata_end > pkt.len() {
                 return Err(CoreError::ProtocolParse(
                     "truncated DNS resource record RDATA".to_string(),
@@ -2053,6 +2157,7 @@ impl MdnsRecordCache {
                     // TXT
                     if is_airplay_or_raop_instance(&rr_name) {
                         let mut txts = Vec::new();
+                        let mut txt_bytes = 0usize;
                         let mut pos = rdata_start;
                         while pos < rdata_end {
                             let slen = pkt[pos] as usize;
@@ -2060,8 +2165,20 @@ impl MdnsRecordCache {
                             if pos + slen > rdata_end {
                                 break;
                             }
-                            let s = String::from_utf8_lossy(&pkt[pos..pos + slen]).into_owned();
-                            if !s.is_empty() {
+                            if slen > 0 {
+                                if txts.len() >= MAX_MDNS_TXT_ENTRIES_PER_INSTANCE
+                                    || txt_bytes.saturating_add(slen)
+                                        > MAX_MDNS_TXT_BYTES_PER_INSTANCE
+                                {
+                                    break;
+                                }
+                                let s = String::from_utf8_lossy(&pkt[pos..pos + slen]).into_owned();
+                                if txt_bytes.saturating_add(s.len())
+                                    > MAX_MDNS_TXT_BYTES_PER_INSTANCE
+                                {
+                                    break;
+                                }
+                                txt_bytes += s.len();
                                 txts.push(s);
                             }
                             pos += slen;
@@ -2104,38 +2221,50 @@ impl MdnsRecordCache {
         for rec in parsed_records {
             match rec {
                 ParsedMdnsRecord::Ptr(target_instance) => {
-                    self.record_instance(&target_instance, fallback_ip, false);
+                    let _ = self.record_instance(&target_instance, fallback_ip, false);
                 }
                 ParsedMdnsRecord::Srv {
                     instance,
                     port,
                     target_host,
                 } => {
-                    let key = normalize_dns_key(&instance);
-                    let clean_target = target_host.trim_end_matches('.').to_string();
-                    self.srv_records.insert(key, (port, clean_target));
-                    self.record_instance(&instance, fallback_ip, true);
+                    if self.record_instance(&instance, fallback_ip, true) {
+                        let key = normalize_dns_key(&instance);
+                        let clean_target = target_host.trim_end_matches('.').to_string();
+                        if self.srv_records.contains_key(&key)
+                            || self.srv_records.len() < MAX_MDNS_CACHED_INSTANCES
+                        {
+                            self.srv_records.insert(key, (port, clean_target));
+                        }
+                    }
                 }
                 ParsedMdnsRecord::Txt { instance, entries } => {
-                    let key = normalize_dns_key(&instance);
-                    self.txt_records.insert(key, entries);
-                    self.record_instance(&instance, fallback_ip, true);
+                    if self.record_instance(&instance, fallback_ip, true) {
+                        let key = normalize_dns_key(&instance);
+                        if self.txt_records.contains_key(&key)
+                            || self.txt_records.len() < MAX_MDNS_CACHED_INSTANCES
+                        {
+                            self.txt_records.insert(key, entries);
+                        }
+                    }
                 }
                 ParsedMdnsRecord::A { host, ip } => {
                     let host_key = normalize_dns_key(&host);
-                    let should_insert = self.a_records.get(&host_key).is_none_or(|&existing| {
-                        ip_quality(IpAddr::V4(ip)) >= ip_quality(IpAddr::V4(existing))
-                    });
-                    if should_insert {
+                    if let Some(&existing) = self.a_records.get(&host_key) {
+                        if ip_quality(IpAddr::V4(ip)) >= ip_quality(IpAddr::V4(existing)) {
+                            self.a_records.insert(host_key, ip);
+                        }
+                    } else if self.a_records.len() < MAX_MDNS_CACHED_HOSTS {
                         self.a_records.insert(host_key, ip);
                     }
                 }
                 ParsedMdnsRecord::Aaaa { host, ip } => {
                     let host_key = normalize_dns_key(&host);
-                    let should_insert = self.aaaa_records.get(&host_key).is_none_or(|&existing| {
-                        ip_quality(IpAddr::V6(ip)) >= ip_quality(IpAddr::V6(existing))
-                    });
-                    if should_insert {
+                    if let Some(&existing) = self.aaaa_records.get(&host_key) {
+                        if ip_quality(IpAddr::V6(ip)) >= ip_quality(IpAddr::V6(existing)) {
+                            self.aaaa_records.insert(host_key, ip);
+                        }
+                    } else if self.aaaa_records.len() < MAX_MDNS_CACHED_HOSTS {
                         self.aaaa_records.insert(host_key, ip);
                     }
                 }
@@ -2145,30 +2274,57 @@ impl MdnsRecordCache {
         Ok(true)
     }
 
-    fn record_instance(&mut self, full_instance: &str, fallback_ip: IpAddr, authoritative: bool) {
+    fn record_instance(
+        &mut self,
+        full_instance: &str,
+        fallback_ip: IpAddr,
+        authoritative: bool,
+    ) -> bool {
         let key = normalize_dns_key(full_instance);
         let clean_display = full_instance.trim_end_matches('.').to_string();
-        self.instances
-            .entry(key)
-            .and_modify(|existing| {
-                if authoritative {
-                    if !existing.has_authoritative_rr
-                        || ip_quality(fallback_ip) >= ip_quality(existing.fallback_ip)
-                    {
-                        existing.fallback_ip = fallback_ip;
-                    }
-                    existing.has_authoritative_rr = true;
-                } else if !existing.has_authoritative_rr
-                    && ip_quality(fallback_ip) > ip_quality(existing.fallback_ip)
+        if let Some(existing) = self.instances.get_mut(&key) {
+            if authoritative {
+                if !existing.has_authoritative_rr
+                    || ip_quality(fallback_ip) >= ip_quality(existing.fallback_ip)
                 {
                     existing.fallback_ip = fallback_ip;
                 }
-            })
-            .or_insert(CachedMdnsInstance {
+                existing.has_authoritative_rr = true;
+            } else if !existing.has_authoritative_rr
+                && ip_quality(fallback_ip) > ip_quality(existing.fallback_ip)
+            {
+                existing.fallback_ip = fallback_ip;
+            }
+            return true;
+        }
+
+        if self.instances.len() >= MAX_MDNS_CACHED_INSTANCES {
+            if !authoritative {
+                return false;
+            }
+            // Prefer authoritative SRV/TXT instances over unverified PTR-only stubs when full.
+            let evict_key = self
+                .instances
+                .iter()
+                .find(|(_, meta)| !meta.has_authoritative_rr)
+                .map(|(k, _)| k.clone());
+            let Some(victim) = evict_key else {
+                return false;
+            };
+            self.instances.remove(&victim);
+            self.srv_records.remove(&victim);
+            self.txt_records.remove(&victim);
+        }
+
+        self.instances.insert(
+            key,
+            CachedMdnsInstance {
                 display_full_name: clean_display,
                 fallback_ip,
                 has_authoritative_rr: authoritative,
-            });
+            },
+        );
+        true
     }
 
     /// Materializes merged [`DiscoveredDevice`] entries from all accumulated response packets.
@@ -2334,7 +2490,29 @@ fn strip_service_suffix(full: &str) -> &str {
     full
 }
 
-pub fn encode_dns_name(buf: &mut Vec<u8>, name: &str) {
+/// Wire-encodes a DNS domain name into `buf` per RFC 1035 §2.3.4, rejecting labels longer than
+/// `63` bytes or names whose wire encoding exceeds `255` bytes without modifying `buf`.
+pub fn try_encode_dns_name(buf: &mut Vec<u8>, name: &str) -> Result<(), CoreError> {
+    let mut wire_len = 1usize; // terminating root 0x00
+    for label in name.trim_end_matches('.').split('.') {
+        if label.is_empty() {
+            continue;
+        }
+        let bytes = label.as_bytes();
+        if bytes.len() > MAX_DNS_LABEL_BYTES {
+            return Err(CoreError::InvalidArgument(format!(
+                "DNS label length {} exceeds RFC 1035 maximum of {MAX_DNS_LABEL_BYTES} bytes",
+                bytes.len()
+            )));
+        }
+        wire_len = wire_len.saturating_add(1 + bytes.len());
+        if wire_len > MAX_DNS_WIRE_NAME_BYTES {
+            return Err(CoreError::InvalidArgument(format!(
+                "DNS wire name length exceeds RFC 1035 maximum of {MAX_DNS_WIRE_NAME_BYTES} bytes"
+            )));
+        }
+    }
+
     for label in name.trim_end_matches('.').split('.') {
         if label.is_empty() {
             continue;
@@ -2344,6 +2522,20 @@ pub fn encode_dns_name(buf: &mut Vec<u8>, name: &str) {
         buf.extend_from_slice(bytes);
     }
     buf.push(0);
+    Ok(())
+}
+
+/// Wire-encodes a valid RFC 1035 DNS domain name into `buf`.
+///
+/// # Panics
+///
+/// Panics if any label exceeds `63` bytes or the encoded wire name exceeds `255` bytes (instead
+/// of silently truncating `label.len() as u8`). Callers encoding untrusted names should use
+/// [`try_encode_dns_name`].
+pub fn encode_dns_name(buf: &mut Vec<u8>, name: &str) {
+    if let Err(err) = try_encode_dns_name(buf, name) {
+        panic!("invalid DNS name for encode_dns_name: {err}");
+    }
 }
 
 pub fn decode_dns_name(pkt: &[u8], start_offset: usize) -> Result<(String, usize), CoreError> {
@@ -2351,6 +2543,7 @@ pub fn decode_dns_name(pkt: &[u8], start_offset: usize) -> Result<(String, usize
     let mut pos = start_offset;
     let mut next_offset = None;
     let mut jumps = 0;
+    let mut wire_len = 0usize;
 
     loop {
         if pos >= pkt.len() {
@@ -2360,12 +2553,19 @@ pub fn decode_dns_name(pkt: &[u8], start_offset: usize) -> Result<(String, usize
         }
         let len = pkt[pos];
         if len == 0 {
+            wire_len = wire_len.saturating_add(1);
+            if wire_len > MAX_DNS_WIRE_NAME_BYTES {
+                return Err(CoreError::ProtocolParse(
+                    "DNS name exceeds RFC 1035 255-byte maximum wire length".to_string(),
+                ));
+            }
             if next_offset.is_none() {
                 next_offset = Some(pos + 1);
             }
             break;
         }
-        if (len & 0xC0) == 0xC0 {
+        let label_type = len & 0xC0;
+        if label_type == 0xC0 {
             if pos + 1 >= pkt.len() {
                 return Err(CoreError::ProtocolParse(
                     "truncated DNS compression pointer".to_string(),
@@ -2389,8 +2589,20 @@ pub fn decode_dns_name(pkt: &[u8], start_offset: usize) -> Result<(String, usize
             }
             continue;
         }
+        if label_type != 0x00 {
+            return Err(CoreError::ProtocolParse(format!(
+                "unsupported reserved DNS label type 0x{label_type:02x}"
+            )));
+        }
 
-        let label_len = (len & 0x3F) as usize;
+        let label_len = len as usize;
+        wire_len = wire_len.saturating_add(1 + label_len);
+        // Reserve 1 byte for the terminating root NUL label so total wire length stays <= 255.
+        if wire_len >= MAX_DNS_WIRE_NAME_BYTES {
+            return Err(CoreError::ProtocolParse(
+                "DNS name exceeds RFC 1035 255-byte maximum wire length".to_string(),
+            ));
+        }
         pos += 1;
         if pos + label_len > pkt.len() {
             return Err(CoreError::ProtocolParse(
@@ -3863,5 +4075,414 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_decode_dns_name_rejects_compression_bomb_oversized_wire_name_and_reserved_labels() {
+        // 1. Exact RFC 1035 max wire name (64 + 64 + 64 + 62 + 1 = 255 wire bytes) succeeds.
+        let max_valid_name = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        let mut valid_wire = Vec::new();
+        try_encode_dns_name(&mut valid_wire, &max_valid_name).expect("255-byte wire name valid");
+        assert_eq!(valid_wire.len(), 255);
+        let (decoded, next) = decode_dns_name(&valid_wire, 0).expect("decode 255-byte wire name");
+        assert_eq!(decoded, max_valid_name);
+        assert_eq!(next, 255);
+
+        // 2. Uncompressed 256-byte wire name (64 + 64 + 64 + 63 + 1 = 256) must be rejected.
+        let mut too_long = Vec::new();
+        for ch in *b"abc" {
+            too_long.push(63);
+            too_long.extend(std::iter::repeat_n(ch, 63));
+        }
+        too_long.push(62);
+        too_long.extend(std::iter::repeat_n(b'd', 62));
+        too_long.push(0);
+        assert_eq!(too_long.len(), 256);
+        assert!(
+            matches!(
+                decode_dns_name(&too_long, 0),
+                Err(CoreError::ProtocolParse(msg)) if msg.contains("255-byte")
+            ),
+            "256-byte wire DNS name must be rejected"
+        );
+
+        // 3. Multi-hop DNS compression expansion bomb (chain of pointers each prepending
+        //    three 63-byte labels -> would expand far past 255 bytes within 16 jumps).
+        let mut bomb_pkt = vec![0u8; 12]; // dummy DNS header
+        let mut prev_offset: Option<u16> = None;
+        for level in 0..8u8 {
+            let cur_offset = bomb_pkt.len() as u16;
+            for sub in 0..3u8 {
+                bomb_pkt.push(63);
+                bomb_pkt.extend(std::iter::repeat_n(b'a' + level + sub, 63));
+            }
+            if let Some(prev) = prev_offset {
+                let ptr = 0xC000u16 | prev;
+                bomb_pkt.extend_from_slice(&ptr.to_be_bytes());
+            } else {
+                bomb_pkt.push(0);
+            }
+            prev_offset = Some(cur_offset);
+        }
+        let start = prev_offset.expect("chain root") as usize;
+        assert!(
+            matches!(
+                decode_dns_name(&bomb_pkt, start),
+                Err(CoreError::ProtocolParse(msg)) if msg.contains("255-byte")
+            ),
+            "DNS compression expansion bomb must be rejected at 255-byte wire cap"
+        );
+
+        // 4. Reserved label types 0x40 and 0x80 must be rejected (never treated as literal lengths).
+        for reserved_byte in [0x40u8, 0x41, 0x7F, 0x80, 0x85, 0xBF] {
+            let mut pkt = vec![reserved_byte];
+            pkt.extend(std::iter::repeat_n(b'x', 64));
+            pkt.push(0);
+            assert!(
+                matches!(
+                    decode_dns_name(&pkt, 0),
+                    Err(CoreError::ProtocolParse(msg)) if msg.contains("reserved DNS label type")
+                ),
+                "reserved label byte 0x{reserved_byte:02x} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_encode_dns_name_rejects_labels_over_63_bytes_and_oversized_names() {
+        // 63-byte label succeeds.
+        let ok_label = format!("{}.local", "a".repeat(63));
+        let mut ok_buf = Vec::new();
+        try_encode_dns_name(&mut ok_buf, &ok_label).expect("63-byte label valid");
+        let (roundtrip, _) = decode_dns_name(&ok_buf, 0).expect("decode valid");
+        assert_eq!(roundtrip, ok_label);
+
+        // 64-byte label (would have truncated to 0x40 reserved label type) and 300-byte label
+        // (would have wrapped to 44 via `as u8`) must both be rejected without mutating `buf`.
+        for bad_len in [64usize, 192, 300] {
+            let bad_name = format!("{}.local", "z".repeat(bad_len));
+            let mut buf = vec![0xAA, 0xBB];
+            let err = try_encode_dns_name(&mut buf, &bad_name)
+                .expect_err("label > 63 bytes must be rejected");
+            assert!(matches!(err, CoreError::InvalidArgument(_)));
+            assert_eq!(buf, vec![0xAA, 0xBB], "buffer must remain untouched on err");
+
+            let panicked = std::panic::catch_unwind(|| {
+                let mut tmp = Vec::new();
+                encode_dns_name(&mut tmp, &bad_name);
+            });
+            assert!(
+                panicked.is_err(),
+                "encode_dns_name must reject {bad_len}-byte label instead of truncating"
+            );
+        }
+
+        // Valid individual labels whose total wire length is 256 bytes (> 255) must be rejected.
+        let too_long_name = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(62)
+        );
+        let mut buf = Vec::new();
+        assert!(matches!(
+            try_encode_dns_name(&mut buf, &too_long_name),
+            Err(CoreError::InvalidArgument(_))
+        ));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_mdns_cache_bounds_flood_instances_hosts_txt_and_rrs_per_packet() {
+        use std::time::{Duration, Instant};
+
+        let mut cache = MdnsRecordCache::new();
+        let attacker_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 200));
+
+        // 1. Single packet packing 200 PTR RRs must be capped at MAX_MDNS_RECORDS_PER_PACKET (128).
+        let mut mega_pkt = build_dns_header(0x8400, 0, 200, 0, 0);
+        for i in 0..200u16 {
+            append_ptr_rr(
+                &mut mega_pkt,
+                "_airplay._tcp.local",
+                &format!("FloodSingle{i}._airplay._tcp.local"),
+                120,
+            );
+        }
+        assert!(cache.ingest_packet(&mega_pkt, attacker_ip).expect("ingest"));
+        assert_eq!(
+            cache.instances.len(),
+            MAX_MDNS_RECORDS_PER_PACKET,
+            "single packet must process at most {MAX_MDNS_RECORDS_PER_PACKET} RRs"
+        );
+
+        // 2. Flood 600 distinct PTR + SRV + TXT + A + AAAA records across packets.
+        for i in 0..600u16 {
+            let inst = format!("FloodHost{i}._airplay._tcp.local");
+            let host = format!("flood-host-{i}.local");
+            let mut pkt = build_dns_header(0x8400, 0, 5, 0, 0);
+            append_ptr_rr(&mut pkt, "_airplay._tcp.local", &inst, 120);
+            append_srv_rr(&mut pkt, &inst, 7000, &host, 120);
+            append_txt_rr(
+                &mut pkt,
+                &inst,
+                &[
+                    &format!("deviceid=02:00:00:00:{:02X}:{:02X}", i >> 8, i & 0xFF),
+                    "features=0x4A7FDFD5,0x3C177FDE",
+                    "model=AppleTV11,1",
+                ],
+                120,
+            );
+            append_a_rr(
+                &mut pkt,
+                &host,
+                Ipv4Addr::new(192, 0, (i >> 8) as u8, (i & 0xFF) as u8),
+                120,
+            );
+            append_aaaa_rr(
+                &mut pkt,
+                &host,
+                Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 1, i + 1),
+                120,
+            );
+            cache
+                .ingest_packet(&pkt, attacker_ip)
+                .expect("ingest flood pkt");
+        }
+
+        assert!(cache.instances.len() <= MAX_MDNS_CACHED_INSTANCES);
+        assert!(cache.srv_records.len() <= MAX_MDNS_CACHED_INSTANCES);
+        assert!(cache.txt_records.len() <= MAX_MDNS_CACHED_INSTANCES);
+        assert!(cache.a_records.len() <= MAX_MDNS_CACHED_HOSTS);
+        assert!(cache.aaaa_records.len() <= MAX_MDNS_CACHED_HOSTS);
+
+        let started = Instant::now();
+        let devices = cache.materialize_devices();
+        let elapsed = started.elapsed();
+        assert!(devices.len() <= MAX_MDNS_CACHED_INSTANCES);
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "bounded materialize_devices took too long: {elapsed:?}"
+        );
+
+        // 3. TXT entry count (<= 64) and total TXT bytes (<= 4 KiB) per instance are strictly bounded.
+        let mut txt_cache = MdnsRecordCache::new();
+        let mut huge_txt_pkt = build_dns_header(0x8400, 0, 1, 0, 0);
+        let entries_100: Vec<String> = (0..100).map(|i| format!("k{i:03}=value")).collect();
+        let refs_100: Vec<&str> = entries_100.iter().map(String::as_str).collect();
+        append_txt_rr(
+            &mut huge_txt_pkt,
+            "TxtCount._airplay._tcp.local",
+            &refs_100,
+            120,
+        );
+        txt_cache
+            .ingest_packet(&huge_txt_pkt, attacker_ip)
+            .expect("ingest huge txt count");
+        let stored_count = txt_cache
+            .txt_records
+            .get("txtcount._airplay._tcp.local")
+            .expect("stored txt");
+        assert!(
+            stored_count.len() <= MAX_MDNS_TXT_ENTRIES_PER_INSTANCE,
+            "TXT entry count {} exceeded cap {}",
+            stored_count.len(),
+            MAX_MDNS_TXT_ENTRIES_PER_INSTANCE
+        );
+
+        let mut huge_bytes_pkt = build_dns_header(0x8400, 0, 1, 0, 0);
+        let big_entries: Vec<String> = (0..40)
+            .map(|i| format!("b{i:02}={}", "x".repeat(200)))
+            .collect();
+        let big_refs: Vec<&str> = big_entries.iter().map(String::as_str).collect();
+        append_txt_rr(
+            &mut huge_bytes_pkt,
+            "TxtBytes._airplay._tcp.local",
+            &big_refs,
+            120,
+        );
+        txt_cache
+            .ingest_packet(&huge_bytes_pkt, attacker_ip)
+            .expect("ingest huge txt bytes");
+        let stored_bytes = txt_cache
+            .txt_records
+            .get("txtbytes._airplay._tcp.local")
+            .expect("stored txt bytes");
+        let total_txt_bytes: usize = stored_bytes.iter().map(String::len).sum();
+        assert!(
+            total_txt_bytes <= MAX_MDNS_TXT_BYTES_PER_INSTANCE,
+            "TXT total bytes {total_txt_bytes} exceeded cap {MAX_MDNS_TXT_BYTES_PER_INSTANCE}"
+        );
+    }
+
+    #[test]
+    fn test_probe_direct_ip_enforces_total_deadline_against_slowloris_trickle() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        // 1. Slowloris header trickle: 1 byte every 35 ms must fail within total 200 ms deadline
+        //    rather than resetting the per-read timeout indefinitely.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind slowloris header server");
+        let addr = listener.local_addr().expect("local addr");
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let trickle = b"RTSP/1.0 200 OK\r\nX-Slow: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+            for &b in trickle {
+                if stop_rx.try_recv().is_ok() {
+                    break;
+                }
+                if stream.write_all(&[b]).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(35));
+            }
+        });
+
+        let started = Instant::now();
+        let err = probe_direct_ip(&addr.to_string(), Duration::from_millis(200))
+            .expect_err("slowloris header trickle must time out");
+        let elapsed = started.elapsed();
+        let _ = stop_tx.send(());
+        srv.join().expect("join header trickle server");
+
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "slowloris header trickle exceeded total deadline bound: {elapsed:?} (err={err:?})"
+        );
+
+        // 2. Slowloris body trickle advertising 4 MiB Content-Length: must time out cleanly
+        //    within the total deadline without pre-allocating 4 MiB.
+        let body_listener = TcpListener::bind("127.0.0.1:0").expect("bind slowloris body server");
+        let body_addr = body_listener.local_addr().expect("local addr");
+        let (body_stop_tx, body_stop_rx) = mpsc::channel::<()>();
+
+        let body_srv = std::thread::spawn(move || {
+            let (mut stream, _) = body_listener.accept().expect("accept");
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let hdr = format!(
+                "RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n",
+                crate::airplay2::http::MAX_HTTP_BODY_BYTES
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.flush();
+            for _ in 0..40 {
+                if body_stop_rx.try_recv().is_ok() {
+                    break;
+                }
+                if stream.write_all(b"A").is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(35));
+            }
+        });
+
+        let body_started = Instant::now();
+        let body_err = probe_direct_ip(&body_addr.to_string(), Duration::from_millis(200))
+            .expect_err("slowloris body trickle must time out");
+        let body_elapsed = body_started.elapsed();
+        let _ = body_stop_tx.send(());
+        body_srv.join().expect("join body trickle server");
+
+        assert!(
+            body_elapsed < Duration::from_millis(700),
+            "slowloris body trickle exceeded total deadline bound: {body_elapsed:?} (err={body_err:?})"
+        );
+    }
+
+    #[test]
+    fn test_probe_direct_ip_rejects_non_http_rtsp_status_line_and_handles_incremental_body() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        // 1. Non-HTTP/RTSP status lines must be rejected cleanly.
+        for bad_reply in [
+            "GARBAGE 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "SSH-2.0-OpenSSH 200\r\n\r\n",
+            "HTTP/ 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "RTSP/1.0 2000 OK\r\nContent-Length: 0\r\n\r\n",
+            " HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind bad proto server");
+            let addr = listener.local_addr().expect("local addr");
+            let reply = bad_reply.to_string();
+            let srv = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut req = [0u8; 512];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+            });
+
+            let err = probe_direct_ip(&addr.to_string(), Duration::from_secs(1))
+                .expect_err("non-HTTP/RTSP status line must fail");
+            srv.join().expect("join bad proto server");
+            assert!(
+                matches!(err, CoreError::ProtocolParse(_)),
+                "expected ProtocolParse for '{bad_reply:?}', got {err:?}"
+            );
+        }
+
+        // 2. Valid bplist body larger than DIRECT_IP_BODY_INITIAL_CAP_BYTES (16 KiB) succeeds via
+        //    incremental body growth.
+        let mut big_dict = BTreeMap::new();
+        big_dict.insert(
+            "deviceID".to_string(),
+            BplistValue::String("02:AA:BB:CC:DD:99".to_string()),
+        );
+        big_dict.insert(
+            "name".to_string(),
+            BplistValue::String("Conference TV".to_string()),
+        );
+        big_dict.insert(
+            "model".to_string(),
+            BplistValue::String("AppleTV14,1".to_string()),
+        );
+        big_dict.insert(
+            "features".to_string(),
+            BplistValue::UInt(0x3C17_7FDE_4A7F_DFD5),
+        );
+        big_dict.insert(
+            "padding".to_string(),
+            BplistValue::Data(vec![0x5Au8; 24 * 1024]),
+        );
+        let big_body = encode_bplist(&BplistValue::Dict(big_dict));
+        assert!(big_body.len() > DIRECT_IP_BODY_INITIAL_CAP_BYTES);
+
+        let ok_listener = TcpListener::bind("127.0.0.1:0").expect("bind large valid server");
+        let ok_addr = ok_listener.local_addr().expect("local addr");
+        let srv_body = big_body.clone();
+        let ok_srv = std::thread::spawn(move || {
+            let (mut stream, _) = ok_listener.accept().expect("accept");
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let hdr = format!(
+                "RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+                srv_body.len()
+            );
+            stream.write_all(hdr.as_bytes()).expect("write hdr");
+            stream.write_all(&srv_body).expect("write body");
+            stream.flush().expect("flush");
+        });
+
+        let dev = probe_direct_ip(&ok_addr.to_string(), Duration::from_secs(2))
+            .expect("valid >16 KiB /info must parse");
+        ok_srv.join().expect("join large valid server");
+        assert_eq!(dev.id, "02:AA:BB:CC:DD:99");
+        assert_eq!(dev.name, "Conference TV");
     }
 }

@@ -11,6 +11,9 @@ use crate::error::CoreError;
 pub const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 /// Maximum allowed HTTP/RTSP `Content-Length` body size (4 MB).
 pub const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum total buffered bytes retained inside [`HttpByteDecoder`] before rejecting input
+/// (covers a maximal [`MAX_HTTP_HEADER_BYTES`] header block, `\r\n\r\n`, and [`MAX_HTTP_BODY_BYTES`] body).
+pub const MAX_HTTP_DECODER_BUFFER_BYTES: usize = MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES + 4;
 
 /// Parsed HTTP/1.1 or RTSP/1.0 request or response message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,16 +44,49 @@ impl HttpMessage {
 #[derive(Debug, Clone, Default)]
 pub struct HttpByteDecoder {
     buf: Vec<u8>,
+    overflowed: bool,
 }
 
 impl HttpByteDecoder {
     pub fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self {
+            buf: Vec::new(),
+            overflowed: false,
+        }
+    }
+
+    /// Appends inbound bytes from the transport into the decoder buffer, returning an error if
+    /// doing so would exceed [`MAX_HTTP_DECODER_BUFFER_BYTES`].
+    ///
+    /// Once exceeded, the buffered bytes are dropped so unpolled callers cannot accumulate
+    /// unbounded memory, and all subsequent [`Self::try_feed`] and [`Self::next_message`] calls
+    /// return [`CoreError::ProtocolParse`].
+    pub fn try_feed(&mut self, data: &[u8]) -> Result<(), CoreError> {
+        if self.overflowed {
+            return Err(CoreError::ProtocolParse(format!(
+                "HTTP/RTSP decoder buffer exceeded {MAX_HTTP_DECODER_BUFFER_BYTES} byte limit"
+            )));
+        }
+        let next_len = self.buf.len().checked_add(data.len());
+        if next_len.is_none_or(|total| total > MAX_HTTP_DECODER_BUFFER_BYTES) {
+            self.overflowed = true;
+            self.buf = Vec::new();
+            return Err(CoreError::ProtocolParse(format!(
+                "HTTP/RTSP decoder buffer exceeded {MAX_HTTP_DECODER_BUFFER_BYTES} byte limit"
+            )));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
     }
 
     /// Appends inbound bytes from the transport into the decoder buffer.
+    ///
+    /// Enforces [`MAX_HTTP_DECODER_BUFFER_BYTES`]: if appending `data` would exceed the cap, the
+    /// buffer is dropped rather than grown further and the next [`Self::next_message`] call
+    /// returns [`CoreError::ProtocolParse`]. Callers wanting an immediate `Result` can call
+    /// [`Self::try_feed`].
     pub fn feed(&mut self, data: &[u8]) {
-        self.buf.extend_from_slice(data);
+        let _ = self.try_feed(data);
     }
 
     /// Returns any unconsumed bytes currently buffered (e.g. post-HTTP HAP ciphertext).
@@ -67,6 +103,11 @@ impl HttpByteDecoder {
     ///
     /// Returns `Ok(None)` if more bytes are needed. Consumes only the exact message bytes.
     pub fn next_message(&mut self) -> Result<Option<HttpMessage>, CoreError> {
+        if self.overflowed {
+            return Err(CoreError::ProtocolParse(format!(
+                "HTTP/RTSP decoder buffer exceeded {MAX_HTTP_DECODER_BUFFER_BYTES} byte limit"
+            )));
+        }
         let Some(header_end) = find_crlf_crlf(&self.buf) else {
             if self.buf.len() > MAX_HTTP_HEADER_BYTES {
                 return Err(CoreError::ProtocolParse(format!(
@@ -444,5 +485,82 @@ mod tests {
             .expect("complete message");
         assert_eq!(msg.header("content-length"), Some("3"));
         assert_eq!(msg.body, b"abc");
+    }
+
+    #[test]
+    fn test_http_decoder_enforces_internal_max_buffer_cap_without_unbounded_growth() {
+        // 1. Single oversized try_feed fails immediately without retaining bytes.
+        let mut dec_single = HttpByteDecoder::new();
+        let oversized = vec![b'X'; MAX_HTTP_DECODER_BUFFER_BYTES + 1];
+        assert!(matches!(
+            dec_single.try_feed(&oversized),
+            Err(CoreError::ProtocolParse(msg)) if msg.contains("decoder buffer exceeded")
+        ));
+        assert!(dec_single.remaining().is_empty());
+        assert!(matches!(
+            dec_single.next_message(),
+            Err(CoreError::ProtocolParse(_))
+        ));
+
+        // 2. Chunked try_feed allows up to exact MAX_HTTP_DECODER_BUFFER_BYTES and rejects +1 byte.
+        let mut dec_exact = HttpByteDecoder::new();
+        let chunk = vec![b'A'; 1024 * 1024];
+        for _ in 0..4 {
+            dec_exact
+                .try_feed(&chunk)
+                .expect("within 4 MiB + 64 KiB cap");
+        }
+        let rem_to_cap = MAX_HTTP_DECODER_BUFFER_BYTES - dec_exact.remaining().len();
+        dec_exact
+            .try_feed(&vec![b'B'; rem_to_cap])
+            .expect("exact cap accepted");
+        assert_eq!(dec_exact.remaining().len(), MAX_HTTP_DECODER_BUFFER_BYTES);
+        assert!(matches!(
+            dec_exact.try_feed(b"Z"),
+            Err(CoreError::ProtocolParse(_))
+        ));
+        assert!(
+            dec_exact.remaining().is_empty(),
+            "overflow must drop buffered bytes instead of retaining memory"
+        );
+        assert!(matches!(
+            dec_exact.try_feed(b"more"),
+            Err(CoreError::ProtocolParse(_))
+        ));
+        assert!(matches!(
+            dec_exact.next_message(),
+            Err(CoreError::ProtocolParse(_))
+        ));
+
+        // 3. Unpolled feed() loop cannot accumulate unbounded memory and latches error for next_message().
+        let mut dec_unpolled = HttpByteDecoder::new();
+        for _ in 0..16 {
+            dec_unpolled.feed(&chunk);
+            assert!(dec_unpolled.remaining().len() <= MAX_HTTP_DECODER_BUFFER_BYTES);
+        }
+        assert!(dec_unpolled.remaining().is_empty());
+        assert!(matches!(
+            dec_unpolled.next_message(),
+            Err(CoreError::ProtocolParse(msg)) if msg.contains("decoder buffer exceeded")
+        ));
+
+        // 4. Drained multi-message stream exceeding MAX_HTTP_DECODER_BUFFER_BYTES cumulatively works fine.
+        let mut dec_stream = HttpByteDecoder::new();
+        let payload = vec![b'P'; 1024 * 1024];
+        let hdr = format!(
+            "RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n",
+            payload.len()
+        );
+        for _ in 0..6 {
+            dec_stream.try_feed(hdr.as_bytes()).expect("feed header");
+            dec_stream.try_feed(&payload).expect("feed body");
+            let msg = dec_stream
+                .next_message()
+                .expect("decode ok")
+                .expect("complete msg");
+            assert_eq!(msg.status_code, Some(200));
+            assert_eq!(msg.body.len(), payload.len());
+            assert!(dec_stream.remaining().is_empty());
+        }
     }
 }

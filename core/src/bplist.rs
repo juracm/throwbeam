@@ -68,12 +68,29 @@ impl BplistValue {
 
 /// Maximum decoded-node budget for a single `bplist00` tree (prevents exponential DAG OOM DoS).
 const MAX_BPLIST_NODES: usize = 65_536;
+/// Minimum decoded-memory budget for small valid `bplist00` payloads (64 KiB).
+const MIN_BPLIST_DECODED_BYTES: usize = 64 * 1024;
+/// Maximum decoded-memory budget for a single `bplist00` tree (16 MiB).
+const MAX_BPLIST_DECODED_BYTES: usize = 16 * 1024 * 1024;
+
+#[inline]
+fn charge_bplist_bytes(remaining_bytes: &mut usize, needed: usize) -> Result<(), CoreError> {
+    match remaining_bytes.checked_sub(needed) {
+        Some(left) => {
+            *remaining_bytes = left;
+            Ok(())
+        }
+        None => Err(CoreError::BinaryPlist(
+            "maximum bplist decoded memory budget exceeded".to_string(),
+        )),
+    }
+}
 
 /// Parses an Apple Binary Property List (`bplist00`) byte buffer into a [`BplistValue`].
 ///
-/// Includes recursion depth, object-section boundary, decoded-node budget, and overflow guards
-/// to prevent malformed network inputs from causing stack overflow, out-of-bounds reads, or
-/// exponential DAG allocation DoS.
+/// Includes recursion depth, object-section boundary, decoded-node budget, decoded-memory budget,
+/// string-only dictionary key enforcement, and overflow guards to prevent malformed network inputs
+/// from causing stack overflow, out-of-bounds reads, or shared-object DAG allocation DoS.
 ///
 /// # Examples
 ///
@@ -114,7 +131,7 @@ pub fn parse_bplist(data: &[u8]) -> Result<BplistValue, CoreError> {
     let trailer = &data[data.len() - 32..];
     let offset_int_size = trailer[6] as usize;
     let object_ref_size = trailer[7] as usize;
-    let num_objects = u64::from_be_bytes([
+    let num_objects = usize::try_from(u64::from_be_bytes([
         trailer[8],
         trailer[9],
         trailer[10],
@@ -123,8 +140,9 @@ pub fn parse_bplist(data: &[u8]) -> Result<BplistValue, CoreError> {
         trailer[13],
         trailer[14],
         trailer[15],
-    ]) as usize;
-    let top_object = u64::from_be_bytes([
+    ]))
+    .map_err(|_| CoreError::BinaryPlist("num_objects exceeds platform usize".to_string()))?;
+    let top_object = usize::try_from(u64::from_be_bytes([
         trailer[16],
         trailer[17],
         trailer[18],
@@ -133,8 +151,9 @@ pub fn parse_bplist(data: &[u8]) -> Result<BplistValue, CoreError> {
         trailer[21],
         trailer[22],
         trailer[23],
-    ]) as usize;
-    let offset_table_offset = u64::from_be_bytes([
+    ]))
+    .map_err(|_| CoreError::BinaryPlist("top_object exceeds platform usize".to_string()))?;
+    let offset_table_offset = usize::try_from(u64::from_be_bytes([
         trailer[24],
         trailer[25],
         trailer[26],
@@ -143,7 +162,10 @@ pub fn parse_bplist(data: &[u8]) -> Result<BplistValue, CoreError> {
         trailer[29],
         trailer[30],
         trailer[31],
-    ]) as usize;
+    ]))
+    .map_err(|_| {
+        CoreError::BinaryPlist("offset_table_offset exceeds platform usize".to_string())
+    })?;
 
     if !(1..=8).contains(&offset_int_size) || !(1..=8).contains(&object_ref_size) {
         return Err(CoreError::BinaryPlist(format!(
@@ -169,10 +191,20 @@ pub fn parse_bplist(data: &[u8]) -> Result<BplistValue, CoreError> {
         ));
     }
 
+    let mut remaining_bytes = data
+        .len()
+        .saturating_mul(8)
+        .clamp(MIN_BPLIST_DECODED_BYTES, MAX_BPLIST_DECODED_BYTES);
+    let offsets_mem = num_objects
+        .checked_mul(std::mem::size_of::<usize>())
+        .ok_or_else(|| CoreError::BinaryPlist("offset table memory overflow".to_string()))?;
+    charge_bplist_bytes(&mut remaining_bytes, offsets_mem)?;
+
     let mut offsets = Vec::with_capacity(num_objects);
     for i in 0..num_objects {
         let start = offset_table_offset + i * offset_int_size;
-        let off = read_be_uint(&data[start..start + offset_int_size]) as usize;
+        let off = usize::try_from(read_be_uint(&data[start..start + offset_int_size]))
+            .map_err(|_| CoreError::BinaryPlist("object offset exceeds usize".to_string()))?;
         if off < 8 || off >= offset_table_offset {
             return Err(CoreError::BinaryPlist(format!(
                 "object {i} offset {off} out of object section bounds"
@@ -192,6 +224,7 @@ pub fn parse_bplist(data: &[u8]) -> Result<BplistValue, CoreError> {
         top_object,
         0,
         &mut remaining_nodes,
+        &mut remaining_bytes,
     )
 }
 
@@ -202,6 +235,7 @@ fn decode_object(
     obj_idx: usize,
     depth: usize,
     remaining_nodes: &mut usize,
+    remaining_bytes: &mut usize,
 ) -> Result<BplistValue, CoreError> {
     if depth > 32 {
         return Err(CoreError::BinaryPlist(
@@ -311,6 +345,7 @@ fn decode_object(
             if end > data.len() {
                 return Err(CoreError::BinaryPlist("truncated data object".to_string()));
             }
+            charge_bplist_bytes(remaining_bytes, len)?;
             Ok(BplistValue::Data(data[payload_start..end].to_vec()))
         }
         0x5 => {
@@ -324,7 +359,20 @@ fn decode_object(
                     "truncated string object".to_string(),
                 ));
             }
-            let s = String::from_utf8_lossy(&data[payload_start..end]).into_owned();
+            let raw = &data[payload_start..end];
+            let s = match std::str::from_utf8(raw) {
+                Ok(valid) => {
+                    charge_bplist_bytes(remaining_bytes, valid.len())?;
+                    valid.to_owned()
+                }
+                Err(_) => {
+                    let max_utf8 = len.checked_mul(3).ok_or_else(|| {
+                        CoreError::BinaryPlist("string length overflow".to_string())
+                    })?;
+                    charge_bplist_bytes(remaining_bytes, max_utf8)?;
+                    String::from_utf8_lossy(raw).into_owned()
+                }
+            };
             Ok(BplistValue::String(s))
         }
         0x6 => {
@@ -341,11 +389,20 @@ fn decode_object(
                     "truncated utf16 string object".to_string(),
                 ));
             }
-            let mut u16_units = Vec::with_capacity(char_count);
-            for chunk in data[payload_start..end].as_chunks::<2>().0 {
-                u16_units.push(u16::from_be_bytes(*chunk));
+            let max_utf8 = char_count.checked_mul(3).ok_or_else(|| {
+                CoreError::BinaryPlist("utf16 decoded length overflow".to_string())
+            })?;
+            charge_bplist_bytes(remaining_bytes, max_utf8)?;
+            let mut s = String::with_capacity(char_count);
+            for decoded in char::decode_utf16(
+                data[payload_start..end]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|chunk| u16::from_be_bytes(*chunk)),
+            ) {
+                s.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
             }
-            let s = String::from_utf16_lossy(&u16_units);
             Ok(BplistValue::String(s))
         }
         0xA => {
@@ -365,10 +422,17 @@ fn decode_object(
                     "maximum bplist decoded node budget exceeded".to_string(),
                 ));
             }
+            let array_mem = count
+                .checked_mul(std::mem::size_of::<BplistValue>())
+                .ok_or_else(|| CoreError::BinaryPlist("array allocation overflow".to_string()))?;
+            charge_bplist_bytes(remaining_bytes, array_mem)?;
             let mut items = Vec::with_capacity(count);
             for i in 0..count {
                 let r_pos = refs_start + i * object_ref_size;
-                let ref_idx = read_be_uint(&data[r_pos..r_pos + object_ref_size]) as usize;
+                let ref_idx = usize::try_from(read_be_uint(&data[r_pos..r_pos + object_ref_size]))
+                    .map_err(|_| {
+                        CoreError::BinaryPlist("array object reference exceeds usize".to_string())
+                    })?;
                 items.push(decode_object(
                     data,
                     offsets,
@@ -376,6 +440,7 @@ fn decode_object(
                     ref_idx,
                     depth + 1,
                     remaining_nodes,
+                    remaining_bytes,
                 )?);
             }
             Ok(BplistValue::Array(items))
@@ -398,13 +463,40 @@ fn decode_object(
                     "maximum bplist decoded node budget exceeded".to_string(),
                 ));
             }
+            let dict_entry_mem = std::mem::size_of::<String>() + std::mem::size_of::<BplistValue>();
+            let dict_mem = count
+                .checked_mul(dict_entry_mem)
+                .ok_or_else(|| CoreError::BinaryPlist("dict allocation overflow".to_string()))?;
+            charge_bplist_bytes(remaining_bytes, dict_mem)?;
             let val_refs_start = refs_start + count * object_ref_size;
             let mut map = BTreeMap::new();
             for i in 0..count {
                 let k_pos = refs_start + i * object_ref_size;
                 let v_pos = val_refs_start + i * object_ref_size;
-                let k_idx = read_be_uint(&data[k_pos..k_pos + object_ref_size]) as usize;
-                let v_idx = read_be_uint(&data[v_pos..v_pos + object_ref_size]) as usize;
+                let k_idx = usize::try_from(read_be_uint(&data[k_pos..k_pos + object_ref_size]))
+                    .map_err(|_| {
+                        CoreError::BinaryPlist("dict key reference exceeds usize".to_string())
+                    })?;
+                let v_idx = usize::try_from(read_be_uint(&data[v_pos..v_pos + object_ref_size]))
+                    .map_err(|_| {
+                        CoreError::BinaryPlist("dict value reference exceeds usize".to_string())
+                    })?;
+
+                let &k_off = offsets.get(k_idx).ok_or_else(|| {
+                    CoreError::BinaryPlist(format!("object reference {k_idx} out of bounds"))
+                })?;
+                if k_off < 8 || k_off >= data.len() {
+                    return Err(CoreError::BinaryPlist(format!(
+                        "object {k_idx} offset {k_off} out of object section bounds"
+                    )));
+                }
+                let k_hi = data[k_off] >> 4;
+                if k_hi != 0x5 && k_hi != 0x6 {
+                    return Err(CoreError::BinaryPlist(format!(
+                        "bplist dictionary key must be a string, got marker 0x{:02x}",
+                        data[k_off]
+                    )));
+                }
 
                 let key_val = decode_object(
                     data,
@@ -413,10 +505,12 @@ fn decode_object(
                     k_idx,
                     depth + 1,
                     remaining_nodes,
+                    remaining_bytes,
                 )?;
-                let key_str = match key_val {
-                    BplistValue::String(s) => s,
-                    other => format!("{other:?}"),
+                let BplistValue::String(key_str) = key_val else {
+                    return Err(CoreError::BinaryPlist(
+                        "bplist dictionary key must be a string".to_string(),
+                    ));
                 };
                 let val = decode_object(
                     data,
@@ -425,6 +519,7 @@ fn decode_object(
                     v_idx,
                     depth + 1,
                     remaining_nodes,
+                    remaining_bytes,
                 )?;
                 map.insert(key_str, val);
             }
@@ -471,7 +566,9 @@ fn read_object_length(
             "truncated extended length integer".to_string(),
         ));
     }
-    let len = read_be_uint(&data[after_marker_pos + 1..end]) as usize;
+    let len = usize::try_from(read_be_uint(&data[after_marker_pos + 1..end])).map_err(|_| {
+        CoreError::BinaryPlist("extended length exceeds platform usize".to_string())
+    })?;
     Ok((len, end))
 }
 
@@ -745,5 +842,170 @@ mod tests {
         let encoded = encode_bplist(&root);
         let decoded = parse_bplist(&encoded).expect("roundtrip parse");
         assert_eq!(decoded, root);
+    }
+
+    fn build_raw_bplist_u32_offsets(
+        object_section_bytes: &[u8],
+        offsets: &[u32],
+        object_ref_size: u8,
+        top_object: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(8 + object_section_bytes.len() + offsets.len() * 4 + 32);
+        buf.extend_from_slice(b"bplist00");
+        buf.extend_from_slice(object_section_bytes);
+        let offset_table_offset = buf.len() as u64;
+        for &off in offsets {
+            buf.extend_from_slice(&off.to_be_bytes());
+        }
+
+        let mut trailer = [0u8; 32];
+        trailer[6] = 4; // offset_int_size = 4 bytes
+        trailer[7] = object_ref_size;
+        trailer[8..16].copy_from_slice(&(offsets.len() as u64).to_be_bytes());
+        trailer[16..24].copy_from_slice(&top_object.to_be_bytes());
+        trailer[24..32].copy_from_slice(&offset_table_offset.to_be_bytes());
+        buf.extend_from_slice(&trailer);
+        buf
+    }
+
+    #[test]
+    fn test_bplist_rejects_shared_object_dag_memory_bomb() {
+        use std::time::{Duration, Instant};
+
+        // 1. Array of 10,000 refs all pointing to a single 64 KiB Data blob (~640 MiB naive expansion).
+        let mut objects = Vec::new();
+        let arr_off = 8u32;
+        write_type_and_len(&mut objects, 0xA0, 10_000);
+        objects.extend(std::iter::repeat_n(1u8, 10_000));
+
+        let blob_off = (8 + objects.len()) as u32;
+        let blob_len = 64 * 1024;
+        write_type_and_len(&mut objects, 0x40, blob_len);
+        objects.extend(std::iter::repeat_n(0xABu8, blob_len));
+
+        let data_bomb = build_raw_bplist_u32_offsets(&objects, &[arr_off, blob_off], 1, 0);
+        let started = Instant::now();
+        let err = parse_bplist(&data_bomb).expect_err("shared Data DAG bomb must be rejected");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(&err, CoreError::BinaryPlist(msg) if msg.contains("memory budget")),
+            "expected decoded memory budget error, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "shared Data DAG bomb rejection took too long: {elapsed:?}"
+        );
+
+        // 2. Array of 10,000 refs pointing to a single 32 KiB UTF-8 String blob (~320 MiB naive).
+        let mut str_objects = Vec::new();
+        let str_arr_off = 8u32;
+        write_type_and_len(&mut str_objects, 0xA0, 10_000);
+        str_objects.extend(std::iter::repeat_n(1u8, 10_000));
+        let str_off = (8 + str_objects.len()) as u32;
+        write_type_and_len(&mut str_objects, 0x50, 32 * 1024);
+        str_objects.extend(std::iter::repeat_n(b'A', 32 * 1024));
+        let str_bomb = build_raw_bplist_u32_offsets(&str_objects, &[str_arr_off, str_off], 1, 0);
+        assert!(
+            matches!(
+                parse_bplist(&str_bomb),
+                Err(CoreError::BinaryPlist(msg)) if msg.contains("memory budget")
+            ),
+            "shared UTF-8 String DAG bomb must hit memory budget"
+        );
+
+        // 3. Array of 10,000 refs pointing to a single 16,384-char UTF-16 BE String blob.
+        let mut u16_objects = Vec::new();
+        let u16_arr_off = 8u32;
+        write_type_and_len(&mut u16_objects, 0xA0, 10_000);
+        u16_objects.extend(std::iter::repeat_n(1u8, 10_000));
+        let u16_off = (8 + u16_objects.len()) as u32;
+        write_type_and_len(&mut u16_objects, 0x60, 16 * 1024);
+        for _ in 0..(16 * 1024) {
+            u16_objects.extend_from_slice(&0x0041u16.to_be_bytes());
+        }
+        let u16_bomb = build_raw_bplist_u32_offsets(&u16_objects, &[u16_arr_off, u16_off], 1, 0);
+        assert!(
+            matches!(
+                parse_bplist(&u16_bomb),
+                Err(CoreError::BinaryPlist(msg)) if msg.contains("memory budget")
+            ),
+            "shared UTF-16 String DAG bomb must hit memory budget"
+        );
+
+        // 4. Dict with 10,000 entries sharing a single 64 KiB Data value.
+        let mut dict_objects = Vec::new();
+        let dict_off = 8u32;
+        write_type_and_len(&mut dict_objects, 0xD0, 10_000);
+        dict_objects.extend(std::iter::repeat_n(1u8, 10_000)); // keys -> obj 1 ("k")
+        dict_objects.extend(std::iter::repeat_n(2u8, 10_000)); // vals -> obj 2 (64 KiB blob)
+        let key_off = (8 + dict_objects.len()) as u32;
+        dict_objects.extend_from_slice(&[0x51, b'k']);
+        let val_off = (8 + dict_objects.len()) as u32;
+        write_type_and_len(&mut dict_objects, 0x40, blob_len);
+        dict_objects.extend(std::iter::repeat_n(0xCDu8, blob_len));
+        let dict_bomb =
+            build_raw_bplist_u32_offsets(&dict_objects, &[dict_off, key_off, val_off], 1, 0);
+        assert!(
+            matches!(
+                parse_bplist(&dict_bomb),
+                Err(CoreError::BinaryPlist(msg)) if msg.contains("memory budget")
+            ),
+            "shared Dict value DAG bomb must hit memory budget"
+        );
+    }
+
+    #[test]
+    fn test_bplist_rejects_non_string_dict_keys_and_accepts_utf16_keys() {
+        // Dict with Data key -> must be rejected instead of unbounded Debug-formatting.
+        let mut bad_data_key = Vec::new();
+        let dict_off = 8u8;
+        bad_data_key.extend_from_slice(&[0xD1, 0x01, 0x02]);
+        let key_off = (8 + bad_data_key.len()) as u8;
+        bad_data_key.extend_from_slice(&[0x44, 0xDE, 0xAD, 0xBE, 0xEF]); // Data key
+        let val_off = (8 + bad_data_key.len()) as u8;
+        bad_data_key.push(0x09); // Bool(true)
+        let pkt_data_key = build_raw_bplist(&bad_data_key, &[dict_off, key_off, val_off], 0);
+        assert!(
+            matches!(
+                parse_bplist(&pkt_data_key),
+                Err(CoreError::BinaryPlist(msg)) if msg.contains("dictionary key must be a string")
+            ),
+            "non-string Data dict key must be rejected"
+        );
+
+        // Dict with Int key -> must also be rejected.
+        let mut bad_int_key = Vec::new();
+        let dict_off2 = 8u8;
+        bad_int_key.extend_from_slice(&[0xD1, 0x01, 0x02]);
+        let key_off2 = (8 + bad_int_key.len()) as u8;
+        bad_int_key.extend_from_slice(&[0x10, 0x2A]); // Int(42)
+        let val_off2 = (8 + bad_int_key.len()) as u8;
+        bad_int_key.push(0x09);
+        let pkt_int_key = build_raw_bplist(&bad_int_key, &[dict_off2, key_off2, val_off2], 0);
+        assert!(
+            matches!(
+                parse_bplist(&pkt_int_key),
+                Err(CoreError::BinaryPlist(msg)) if msg.contains("dictionary key must be a string")
+            ),
+            "non-string Int dict key must be rejected"
+        );
+
+        // Valid Dict with UTF-16 BE (0x6) string key "hi" -> must parse cleanly.
+        let mut utf16_key = Vec::new();
+        let dict_off3 = 8u8;
+        utf16_key.extend_from_slice(&[0xD1, 0x01, 0x02]);
+        let key_off3 = (8 + utf16_key.len()) as u8;
+        utf16_key.extend_from_slice(&[0x62, 0x00, b'h', 0x00, b'i']); // UTF-16 BE "hi"
+        let val_off3 = (8 + utf16_key.len()) as u8;
+        utf16_key.push(0x09); // Bool(true)
+        let pkt_utf16 = build_raw_bplist(&utf16_key, &[dict_off3, key_off3, val_off3], 0);
+        let parsed = parse_bplist(&pkt_utf16).expect("UTF-16 string dict key must succeed");
+        assert_eq!(
+            parsed
+                .as_dict()
+                .and_then(|d| d.get("hi"))
+                .and_then(BplistValue::as_bool),
+            Some(true)
+        );
     }
 }
