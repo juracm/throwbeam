@@ -109,6 +109,10 @@ pub use airplay2::{
     hap::{derive_hap_control_keys, derive_hap_event_keys, hkdf_sha512_32, HapCodec, HapStream},
     http::{HttpByteDecoder, HttpMessage},
     is_handshake_timeout_error,
+    ntp::{
+        can_fallback_to_ntp, compute_ntp_sample, NtpClockSample, NtpTimingMachine, NtpTimingPacket,
+        NtpTimingUdpLoop, TimingFallbackReason, TimingProtocol, NTP_TIMING_PROBE_INTERVAL_NS,
+    },
     ptp::{
         pack_ntp_time_announce, pack_ntp_timing_request, pack_ntp_timing_response,
         pack_ptp_time_announce, unpack_ntp_time_announce, unpack_ptp_time_announce,
@@ -119,14 +123,19 @@ pub use airplay2::{
         PTP_PROBE_TIMEOUT_NS, PTP_SYNC_FIRST_SEQ_WORD, PTP_SYNC_PACKET_LEN, PTP_SYNC_SEQ_WORD,
         SENDER_BOOT_OFFSET_SECS,
     },
+    recommended_auth_strategy,
     rtsp::{
-        AudioSessionParams, RtspClient, RtspResponse, RtspSignalingMachine, RtspSignalingState,
-        SansIoAudioParams, VideoSessionParams, FEEDBACK_INTERVAL_NS, OPTIONS_PROBE_INTERVAL_NS,
+        clamp_airplay_volume_db, linear_volume_to_airplay_db, AudioSessionParams, RtspClient,
+        RtspResponse, RtspSignalingMachine, RtspSignalingState, SansIoAudioParams,
+        SessionStreamMode, VideoSessionParams, AIRPLAY_VOLUME_MAX_DB, AIRPLAY_VOLUME_MIN_DB,
+        AIRPLAY_VOLUME_MUTED_DB, FEEDBACK_INTERVAL_NS, OPTIONS_PROBE_INTERVAL_NS,
+        SLOW_TV_RTSP_HANDSHAKE_STEP_TIMEOUT_NS,
     },
     srp::{
-        CredentialVault, DeviceCredential, PairSetupEvent, PairSetupMachine,
-        PairSetupMachineOutcome, PairSetupMachineState, PairSetupMode, SrpClient,
-        PAIR_SETUP_BACKOFF_NS, RFC5054_3072_PRIME_BYTES, TRANSIENT_PAIRING_PIN,
+        is_credential_rejected_error, is_transient_pairing_rejected_error, CredentialVault,
+        DeviceCredential, PairSetupEvent, PairSetupMachine, PairSetupMachineOutcome,
+        PairSetupMachineState, PairSetupMode, SrpClient, PAIR_SETUP_BACKOFF_NS,
+        RFC5054_3072_PRIME_BYTES, TRANSIENT_PAIRING_PIN,
     },
     tlv8::{decode_tlv8, encode_tlv8, screen_capture_acl_opack, TlvItem},
     verify::{PairVerifyMachine, PairVerifyOutcome, PairVerifyState, VerifyResult},
@@ -151,9 +160,9 @@ pub use demo_sink::{
 pub use discovery::{
     build_get_info_request, build_mdns_ptr_query, discover_mdns_on_target, discover_receivers,
     is_macos_model, parse_get_info_http_message, parse_get_info_response,
-    parse_mdns_response_packet, probe_direct_ip, AirPlayFeatures, AirPlayStatusFlags,
-    DiscoveredDevice, DiscoverySource, MdnsRecordCache, DEFAULT_AIRPLAY_PORT, MDNS_MULTICAST_V4,
-    MDNS_PORT,
+    parse_mdns_response_packet, probe_direct_ip, retain_supported_receivers, AirPlayFeatures,
+    AirPlayStatusFlags, DiscoveredDevice, DiscoverySource, MdnsRecordCache, ReceiverKind,
+    DEFAULT_AIRPLAY_PORT, MDNS_MULTICAST_V4, MDNS_PORT,
 };
 pub use error::CoreError;
 pub use hex::{decode_hex_exact, decode_hex_vec, encode_hex};

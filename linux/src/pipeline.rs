@@ -7,7 +7,7 @@
 //! background H.264 encoding (with static-screen keepalive repeats and live source hot-swapping),
 //! lock-free ring buffers, and [`EngineTelemetry`] counters driven over `TokioAirPlay2Client`.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -15,14 +15,22 @@ use std::time::{Duration, Instant};
 use ashpd::WindowIdentifier;
 use serde::{Deserialize, Serialize};
 use throwbeam_core::{
-    AudioFrame, CaptureTargetMode, CoreError, FramePoolRingBuffer, PixelFormat, ZeroCopyRingBuffer,
+    AdaptiveBitrateController, AdaptiveBitrateSample, AdaptiveBitrateState, AudioFrame,
+    AudioIsolationTarget, CaptureTargetMode, CongestionLevel, CoreError, FramePoolRingBuffer,
+    PixelFormat, StreamQualityPreset, TimestampNs, ZeroCopyRingBuffer,
 };
 use tokio::sync::Notify;
 
 use crate::clock::MonotonicClockBase;
-use crate::encoder::{create_h264_encoder, EncoderConfig, EncoderPreference, H264VideoEncoder};
+use crate::encoder::{
+    clamp_encoder_bitrate_bps, create_h264_encoder, EncoderConfig, EncoderPreference,
+    H264VideoEncoder,
+};
 use crate::portal::{open_screencast_session, PortalRestoreTokenStore, PortalStreamHandle};
-use crate::pw_audio::PipeWireAudioCapture;
+use crate::pw_audio::{
+    normalize_audio_sample_rate, AudioCaptureSource, PipeWireAudioCapture,
+    StandaloneAudioCaptureConfig,
+};
 use crate::pw_video::{CapturedVideoEnvelope, PipeWireVideoCapture};
 use crate::{LinuxCodecBackend, WifiLinkMetrics};
 
@@ -50,6 +58,11 @@ pub struct EngineTelemetry {
     pub capture_is_dmabuf: AtomicBool,
     pub audio_active_links: AtomicU32,
     pub audio_peak_level_permille: AtomicU32,
+    pub current_bitrate_bps: AtomicU32,
+    pub target_bitrate_bps: AtomicU32,
+    pub abr_congestion_level: AtomicU8,
+    pub abr_adjustments_count: AtomicU64,
+    pub audio_only_mode: AtomicBool,
 }
 
 /// Serializable point-in-time snapshot of [`EngineTelemetry`].
@@ -74,6 +87,24 @@ pub struct EngineTelemetrySnapshot {
     pub capture_is_dmabuf: bool,
     pub audio_active_links: u32,
     pub audio_peak_level_permille: u32,
+    #[serde(default)]
+    pub current_bitrate_bps: u32,
+    #[serde(default)]
+    pub target_bitrate_bps: u32,
+    #[serde(default)]
+    pub abr_congestion_level: u8,
+    #[serde(default)]
+    pub abr_adjustments_count: u64,
+    #[serde(default)]
+    pub audio_only_mode: bool,
+}
+
+impl EngineTelemetrySnapshot {
+    /// Decodes [`Self::abr_congestion_level`] into a typed [`CongestionLevel`].
+    #[inline]
+    pub const fn congestion_level(&self) -> CongestionLevel {
+        CongestionLevel::from_u8(self.abr_congestion_level)
+    }
 }
 
 impl EngineTelemetry {
@@ -101,6 +132,19 @@ impl EngineTelemetry {
             .store(wifi.link_quality, Ordering::Relaxed);
     }
 
+    /// Records the latest [`AdaptiveBitrateState`] into lock-free atomic counters for 4 Hz UI
+    /// polling and CLI telemetry without mutex contention or heap allocation.
+    pub fn record_abr_state(&self, state: &AdaptiveBitrateState) {
+        self.current_bitrate_bps
+            .store(state.current_bitrate_bps, Ordering::Relaxed);
+        self.target_bitrate_bps
+            .store(state.target_bitrate_bps, Ordering::Relaxed);
+        self.abr_congestion_level
+            .store(state.congestion_level.as_u8(), Ordering::Relaxed);
+        self.abr_adjustments_count
+            .store(state.adjustments_count, Ordering::Relaxed);
+    }
+
     pub fn snapshot(&self) -> EngineTelemetrySnapshot {
         EngineTelemetrySnapshot {
             capture_frames_received: self.capture_frames_received.load(Ordering::Relaxed),
@@ -122,6 +166,11 @@ impl EngineTelemetry {
             capture_is_dmabuf: self.capture_is_dmabuf.load(Ordering::Relaxed),
             audio_active_links: self.audio_active_links.load(Ordering::Relaxed),
             audio_peak_level_permille: self.audio_peak_level_permille.load(Ordering::Relaxed),
+            current_bitrate_bps: self.current_bitrate_bps.load(Ordering::Relaxed),
+            target_bitrate_bps: self.target_bitrate_bps.load(Ordering::Relaxed),
+            abr_congestion_level: self.abr_congestion_level.load(Ordering::Relaxed),
+            abr_adjustments_count: self.abr_adjustments_count.load(Ordering::Relaxed),
+            audio_only_mode: self.audio_only_mode.load(Ordering::Relaxed),
         }
     }
 }
@@ -162,6 +211,187 @@ impl Default for LinuxCastPipelineConfig {
             use_restore_token: true,
             virtual_sink_description: None,
         }
+    }
+}
+
+/// Additive launch options wrapping [`LinuxCastPipelineConfig`] with [`StreamQualityPreset`]
+/// and standalone audio-only mode selection without breaking existing struct literals.
+#[derive(Debug, Clone)]
+pub struct LinuxCastPipelineOptions {
+    /// Base video/audio/portal pipeline configuration.
+    pub config: LinuxCastPipelineConfig,
+    /// Quality preset governing canvas geometry, target FPS, and ABR `[min, max]` envelope.
+    pub quality_preset: StreamQualityPreset,
+    /// When `true`, bypasses Wayland ScreenCast portal, PipeWire video capture, and H.264
+    /// encoding and starts standalone PipeWire audio capture only.
+    pub audio_only: bool,
+    /// When `true`, honors `config.fps` verbatim instead of adopting `quality_preset.target_fps()`.
+    pub explicit_fps: bool,
+    /// Optional explicit standalone PipeWire audio capture config used when `audio_only == true`.
+    /// When `None`, derived from `config.audio_target`, `config.audio_sample_rate`, and
+    /// `config.virtual_sink_description`.
+    pub standalone_audio_config: Option<StandaloneAudioCaptureConfig>,
+}
+
+impl Default for LinuxCastPipelineOptions {
+    fn default() -> Self {
+        Self {
+            config: LinuxCastPipelineConfig::default(),
+            quality_preset: StreamQualityPreset::Auto,
+            audio_only: false,
+            explicit_fps: false,
+            standalone_audio_config: None,
+        }
+    }
+}
+
+impl LinuxCastPipelineOptions {
+    /// Wraps an existing [`LinuxCastPipelineConfig`] using [`StreamQualityPreset::Auto`] and
+    /// preserving `config.fps` verbatim (identical to [`LinuxCastPipeline::start`]).
+    pub fn from_config(config: LinuxCastPipelineConfig) -> Self {
+        Self {
+            config,
+            quality_preset: StreamQualityPreset::Auto,
+            audio_only: false,
+            explicit_fps: true,
+            standalone_audio_config: None,
+        }
+    }
+
+    /// Wraps an existing [`LinuxCastPipelineConfig`] with an explicit [`StreamQualityPreset`].
+    pub fn with_quality(
+        config: LinuxCastPipelineConfig,
+        quality_preset: StreamQualityPreset,
+    ) -> Self {
+        Self {
+            config,
+            quality_preset,
+            audio_only: false,
+            explicit_fps: false,
+            standalone_audio_config: None,
+        }
+    }
+
+    /// Builds audio-only launch options backed by `audio_cfg` (zero portal prompt or video encoder).
+    pub fn audio_only(audio_cfg: StandaloneAudioCaptureConfig) -> Self {
+        let config = LinuxCastPipelineConfig {
+            audio_sample_rate: normalize_audio_sample_rate(audio_cfg.sample_rate),
+            ..LinuxCastPipelineConfig::default()
+        };
+        Self {
+            config,
+            quality_preset: StreamQualityPreset::Auto,
+            audio_only: true,
+            explicit_fps: false,
+            standalone_audio_config: Some(audio_cfg),
+        }
+    }
+
+    /// Sets the target [`StreamQualityPreset`].
+    pub const fn quality_preset(mut self, quality_preset: StreamQualityPreset) -> Self {
+        self.quality_preset = quality_preset;
+        self
+    }
+
+    /// Enables or disables audio-only mode.
+    pub const fn set_audio_only(mut self, audio_only: bool) -> Self {
+        self.audio_only = audio_only;
+        self
+    }
+
+    /// Controls whether `config.fps` overrides `quality_preset.target_fps()`.
+    pub const fn with_explicit_fps(mut self, explicit_fps: bool) -> Self {
+        self.explicit_fps = explicit_fps;
+        self
+    }
+
+    /// Overrides the standalone PipeWire audio configuration used in audio-only mode.
+    pub fn with_standalone_audio_config(mut self, audio_cfg: StandaloneAudioCaptureConfig) -> Self {
+        self.standalone_audio_config = Some(audio_cfg);
+        self
+    }
+}
+
+/// Resolves the initial [`EncoderConfig`] from pipeline configuration, [`StreamQualityPreset`],
+/// explicit FPS override flag, and host Wi-Fi metrics.
+pub fn resolve_encoder_config(
+    cfg: &LinuxCastPipelineConfig,
+    quality_preset: StreamQualityPreset,
+    explicit_fps: bool,
+    wifi: &WifiLinkMetrics,
+) -> EncoderConfig {
+    let mut enc = EncoderConfig::from_quality_preset(quality_preset);
+
+    let (canvas_w, canvas_h) = if let Some(dims) = cfg.override_canvas {
+        dims
+    } else if let CaptureTargetMode::VirtualExtendedDisplay { width, height, .. } =
+        &cfg.capture_mode
+    {
+        (*width, *height)
+    } else if quality_preset == StreamQualityPreset::Auto {
+        if wifi.recommended_initial_resolution() == "1080p" {
+            (1920, 1080)
+        } else {
+            (1280, 720)
+        }
+    } else {
+        quality_preset.canvas_dimensions()
+    };
+
+    let fps = if explicit_fps {
+        cfg.fps.clamp(1, 60)
+    } else {
+        quality_preset.target_fps()
+    };
+
+    enc.width = canvas_w;
+    enc.height = canvas_h;
+    enc.fps = fps;
+    enc.gop_size = fps.saturating_mul(2);
+    if quality_preset == StreamQualityPreset::Auto && canvas_w < 1920 {
+        enc.bitrate_bps = StreamQualityPreset::Hd60.initial_bitrate_bps();
+    }
+    enc
+}
+
+/// Resolves the [`StandaloneAudioCaptureConfig`] used when launching [`LinuxCastPipeline`] in
+/// audio-only mode (`options.audio_only == true`).
+pub fn resolve_standalone_audio_config(
+    options: &LinuxCastPipelineOptions,
+) -> Result<StandaloneAudioCaptureConfig, CoreError> {
+    if let Some(cfg) = options.standalone_audio_config.clone() {
+        let sr = normalize_audio_sample_rate(cfg.sample_rate);
+        return Ok(cfg.with_sample_rate(sr));
+    }
+    let target = options.config.audio_target.clone().ok_or_else(|| {
+        CoreError::InvalidArgument(
+            "audio-only pipeline requires an active audio capture target".to_string(),
+        )
+    })?;
+    Ok(StandaloneAudioCaptureConfig::for_target(
+        target,
+        options.config.virtual_sink_description.clone(),
+    )
+    .with_sample_rate(options.config.audio_sample_rate))
+}
+
+#[inline]
+const fn quality_preset_to_u8(preset: StreamQualityPreset) -> u8 {
+    match preset {
+        StreamQualityPreset::Auto => 0,
+        StreamQualityPreset::FullHd60 => 1,
+        StreamQualityPreset::FullHd30 => 2,
+        StreamQualityPreset::Hd60 => 3,
+    }
+}
+
+#[inline]
+const fn quality_preset_from_u8(val: u8) -> StreamQualityPreset {
+    match val {
+        1 => StreamQualityPreset::FullHd60,
+        2 => StreamQualityPreset::FullHd30,
+        3 => StreamQualityPreset::Hd60,
+        _ => StreamQualityPreset::Auto,
     }
 }
 
@@ -237,14 +467,19 @@ pub const VIDEO_RING_SLOT_CAPACITY_BYTES: usize = 2 * 1024 * 1024;
 /// Running end-to-end Linux capture + encode pipeline feeding lock-free `FramePoolRingBuffer<16>`
 /// (video) and `ZeroCopyRingBuffer<AudioFrame, 64>` (audio) for `TokioAirPlay2Client`.
 pub struct LinuxCastPipeline {
-    backend: LinuxCodecBackend,
+    backend: Option<LinuxCodecBackend>,
     encoder_label: String,
     canvas_dims: (u32, u32),
     fps: u32,
+    audio_only: bool,
+    quality_preset: AtomicU8,
+    desired_bitrate_bps: Arc<AtomicU32>,
+    abr_controller: Mutex<AdaptiveBitrateController>,
     prefer_dmabuf: bool,
     audio_target: Option<throwbeam_core::AudioIsolationTarget>,
     audio_sample_rate: u32,
     virtual_sink_description: Option<String>,
+    standalone_audio_config: Option<StandaloneAudioCaptureConfig>,
     clock_base: Arc<MonotonicClockBase>,
     frame_tx: Option<mpsc::SyncSender<CapturedVideoEnvelope>>,
     video_ring: Arc<FramePoolRingBuffer<16>>,
@@ -274,34 +509,156 @@ impl LinuxCastPipeline {
         window_id: Option<WindowIdentifier>,
         clock_base: Arc<MonotonicClockBase>,
     ) -> Result<Self, CoreError> {
+        Self::start_with_options(
+            LinuxCastPipelineOptions::from_config(cfg),
+            window_id,
+            clock_base,
+        )
+        .await
+    }
+
+    /// Launches the Linux capture & encode pipeline using an explicit [`StreamQualityPreset`]
+    /// (`Auto`, `1080p60`, `1080p30`, or `720p60`) with closed-loop ABR initialized to that preset.
+    pub async fn start_with_quality(
+        cfg: LinuxCastPipelineConfig,
+        quality_preset: StreamQualityPreset,
+        window_id: Option<WindowIdentifier>,
+        clock_base: Arc<MonotonicClockBase>,
+    ) -> Result<Self, CoreError> {
+        Self::start_with_options(
+            LinuxCastPipelineOptions::with_quality(cfg, quality_preset),
+            window_id,
+            clock_base,
+        )
+        .await
+    }
+
+    /// Launches a standalone audio-only PipeWire capture pipeline via
+    /// [`PipeWireAudioCapture::start_standalone`] with **zero** Wayland `xdg-desktop-portal`
+    /// `ScreenCast` prompt, zero video capture, and zero H.264 encoder allocation.
+    pub async fn start_audio_only(
+        audio_cfg: StandaloneAudioCaptureConfig,
+        clock_base: Arc<MonotonicClockBase>,
+    ) -> Result<Self, CoreError> {
         let telemetry = EngineTelemetry::new();
         let wifi = WifiLinkMetrics::read_from_proc();
         telemetry.record_wifi(&wifi);
+        telemetry.audio_only_mode.store(true, Ordering::Relaxed);
 
-        let (canvas_w, canvas_h) = if let Some(dims) = cfg.override_canvas {
-            dims
-        } else if let CaptureTargetMode::VirtualExtendedDisplay { width, height, .. } =
-            &cfg.capture_mode
-        {
-            (*width, *height)
-        } else if wifi.recommended_initial_resolution() == "1080p" {
-            (1920, 1080)
-        } else {
-            (1280, 720)
+        let audio_sample_rate = normalize_audio_sample_rate(audio_cfg.sample_rate);
+        let normalized_cfg = audio_cfg.with_sample_rate(audio_sample_rate);
+        let virtual_sink_description = match &normalized_cfg.source {
+            AudioCaptureSource::VirtualSink { description } => description.clone(),
+            _ => None,
+        };
+        let saved_audio_target = match &normalized_cfg.source {
+            AudioCaptureSource::IsolatedTarget(target) => Some(target.clone()),
+            AudioCaptureSource::VirtualSink { .. } => Some(AudioIsolationTarget::SystemMix {
+                mute_local_speakers: true,
+            }),
+            AudioCaptureSource::DefaultSinkMonitor | AudioCaptureSource::PreMuteSystemMix => {
+                Some(AudioIsolationTarget::SystemMix {
+                    mute_local_speakers: false,
+                })
+            }
         };
 
-        let bitrate_bps = if canvas_w >= 1920 {
-            14_000_000
-        } else {
-            7_500_000
-        };
-        let enc_cfg = EncoderConfig {
-            width: canvas_w,
-            height: canvas_h,
-            fps: cfg.fps.clamp(1, 60),
-            bitrate_bps,
-            gop_size: cfg.fps.clamp(1, 60).saturating_mul(2),
-        };
+        // Zero-byte payload pool in audio-only mode (avoids allocating 32 MiB of unused video slots)
+        let video_ring = Arc::new(FramePoolRingBuffer::<16>::new(0));
+        let video_notify = Arc::new(Notify::new());
+        let source_ended_notify = Arc::new(Notify::new());
+        let source_watch = VideoSourceWatchState::new(0);
+        let audio_ring = Arc::new(ZeroCopyRingBuffer::<AudioFrame, 64>::new());
+        let audio_notify = Arc::new(Notify::new());
+        let latest_avcc = Arc::new(Mutex::new(None));
+        let avcc_generation = Arc::new(AtomicU64::new(0));
+        let keyframe_requested = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let desired_bitrate_bps = Arc::new(AtomicU32::new(0));
+
+        let start_cfg = normalized_cfg.clone();
+        let start_audio_clock = Arc::clone(&clock_base);
+        let start_audio_ring = Arc::clone(&audio_ring);
+        let start_audio_notify = Arc::clone(&audio_notify);
+        let pw_audio = tokio::task::spawn_blocking(move || {
+            PipeWireAudioCapture::start_standalone(
+                start_cfg,
+                start_audio_clock,
+                start_audio_ring,
+                start_audio_notify,
+                None,
+                None,
+            )
+        })
+        .await
+        .map_err(|e| {
+            CoreError::Capture(format!("pw-audio standalone startup task failed: {e}"))
+        })??;
+        if pw_audio.uses_virtual_sink() {
+            pw_audio.reassert_virtual_sink();
+        }
+
+        Ok(Self {
+            backend: None,
+            encoder_label: "Audio Only".to_string(),
+            canvas_dims: (0, 0),
+            fps: 0,
+            audio_only: true,
+            quality_preset: AtomicU8::new(quality_preset_to_u8(StreamQualityPreset::Auto)),
+            desired_bitrate_bps,
+            abr_controller: Mutex::new(AdaptiveBitrateController::new(StreamQualityPreset::Auto)),
+            prefer_dmabuf: false,
+            audio_target: saved_audio_target,
+            audio_sample_rate,
+            virtual_sink_description,
+            standalone_audio_config: Some(normalized_cfg),
+            clock_base,
+            frame_tx: None,
+            video_ring,
+            video_notify,
+            source_ended_notify,
+            source_watch,
+            next_source_generation: 1,
+            audio_ring,
+            audio_notify,
+            telemetry,
+            latest_avcc,
+            avcc_generation,
+            keyframe_requested,
+            stop_flag,
+            pw_video: None,
+            pw_audio: Some(pw_audio),
+            encoder_thread: None,
+            portal: None,
+        })
+    }
+
+    /// Launches either a full video+audio capture/encode pipeline or a portal-free audio-only
+    /// pipeline according to [`LinuxCastPipelineOptions`].
+    pub async fn start_with_options(
+        options: LinuxCastPipelineOptions,
+        window_id: Option<WindowIdentifier>,
+        clock_base: Arc<MonotonicClockBase>,
+    ) -> Result<Self, CoreError> {
+        if options.audio_only {
+            let standalone_cfg = resolve_standalone_audio_config(&options)?;
+            return Self::start_audio_only(standalone_cfg, clock_base).await;
+        }
+
+        let LinuxCastPipelineOptions {
+            config: cfg,
+            quality_preset,
+            explicit_fps,
+            ..
+        } = options;
+
+        let telemetry = EngineTelemetry::new();
+        let wifi = WifiLinkMetrics::read_from_proc();
+        telemetry.record_wifi(&wifi);
+        telemetry.audio_only_mode.store(false, Ordering::Relaxed);
+
+        let enc_cfg = resolve_encoder_config(&cfg, quality_preset, explicit_fps, &wifi);
+        let initial_bitrate_bps = clamp_encoder_bitrate_bps(enc_cfg.bitrate_bps);
 
         let encoder = create_h264_encoder(cfg.encoder_preference, enc_cfg)?;
         let backend = encoder.backend();
@@ -314,6 +671,16 @@ impl LinuxCastPipeline {
         telemetry
             .canvas_height
             .store(canvas_dims.1, Ordering::Relaxed);
+        telemetry
+            .current_bitrate_bps
+            .store(initial_bitrate_bps, Ordering::Relaxed);
+        telemetry
+            .target_bitrate_bps
+            .store(initial_bitrate_bps, Ordering::Relaxed);
+        telemetry
+            .abr_congestion_level
+            .store(CongestionLevel::None.as_u8(), Ordering::Relaxed);
+        telemetry.abr_adjustments_count.store(0, Ordering::Relaxed);
 
         let token_store = cfg
             .use_restore_token
@@ -340,6 +707,7 @@ impl LinuxCastPipeline {
         let avcc_generation = Arc::new(AtomicU64::new(initial_avcc_gen));
         let keyframe_requested = Arc::new(AtomicBool::new(true));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let desired_bitrate_bps = Arc::new(AtomicU32::new(initial_bitrate_bps));
 
         // Bounded 2-slot video handoff channel (pw_video waits on VPP blit sync for DMA-BUF)
         let (frame_tx, frame_rx) = mpsc::sync_channel::<CapturedVideoEnvelope>(2);
@@ -353,6 +721,7 @@ impl LinuxCastPipeline {
         let enc_stop = Arc::clone(&stop_flag);
         let enc_watch = Arc::clone(&source_watch);
         let enc_clock = Arc::clone(&clock_base);
+        let enc_desired_bitrate = Arc::clone(&desired_bitrate_bps);
         let keepalive_interval = cfg.static_keepalive_interval.max(Duration::from_millis(50));
 
         let encoder_thread = thread::Builder::new()
@@ -371,6 +740,8 @@ impl LinuxCastPipeline {
                     enc_watch,
                     enc_clock,
                     keepalive_interval,
+                    enc_desired_bitrate,
+                    initial_bitrate_bps,
                 );
             })
             .map_err(|e| CoreError::Encode(format!("failed to spawn encoder worker: {e}")))?;
@@ -383,7 +754,7 @@ impl LinuxCastPipeline {
                 refresh_hz,
                 ..
             } => ((*width, *height), (*refresh_hz).clamp(1, 60)),
-            _ => (canvas_dims, cfg.fps.clamp(1, 60)),
+            _ => (canvas_dims, enc_cfg.fps),
         };
         let hook_watch = Arc::clone(&source_watch);
         let start_clock = Arc::clone(&clock_base);
@@ -412,11 +783,7 @@ impl LinuxCastPipeline {
             portal_tracker.signal();
         });
 
-        let audio_sample_rate = if cfg.audio_sample_rate == throwbeam_core::AUDIO_SAMPLE_RATE_48K {
-            throwbeam_core::AUDIO_SAMPLE_RATE_48K
-        } else {
-            throwbeam_core::AUDIO_SAMPLE_RATE
-        };
+        let audio_sample_rate = normalize_audio_sample_rate(cfg.audio_sample_rate);
         let saved_audio_target = cfg.audio_target.clone();
         let virtual_sink_description = cfg.virtual_sink_description.clone();
         let pw_audio = match cfg.audio_target {
@@ -446,14 +813,19 @@ impl LinuxCastPipeline {
         };
 
         Ok(Self {
-            backend,
+            backend: Some(backend),
             encoder_label,
             canvas_dims,
-            fps: cfg.fps.clamp(1, 60),
+            fps: enc_cfg.fps,
+            audio_only: false,
+            quality_preset: AtomicU8::new(quality_preset_to_u8(quality_preset)),
+            desired_bitrate_bps,
+            abr_controller: Mutex::new(AdaptiveBitrateController::new(quality_preset)),
             prefer_dmabuf,
             audio_target: saved_audio_target,
             audio_sample_rate,
             virtual_sink_description,
+            standalone_audio_config: None,
             clock_base,
             frame_tx: Some(frame_tx),
             video_ring,
@@ -475,17 +847,166 @@ impl LinuxCastPipeline {
         })
     }
 
+    /// Returns the active Linux H.264 encoder backend (for video pipelines).
+    ///
+    /// For audio-only-aware callers that distinguish `None`, prefer [`Self::active_backend`].
     pub fn backend(&self) -> LinuxCodecBackend {
+        self.backend
+            .unwrap_or(LinuxCodecBackend::CiscoOpenH264Fallback)
+    }
+
+    /// Returns the active H.264 encoder backend, or `None` when running in audio-only mode.
+    #[inline]
+    pub const fn active_backend(&self) -> Option<LinuxCodecBackend> {
         self.backend
     }
 
-    /// Returns a concise human-readable encoder/driver label (e.g., `"Intel iHD VA-API EncSliceLP"`).
+    /// Returns `true` when this pipeline was started in portal-free audio-only mode.
+    #[inline]
+    pub const fn is_audio_only(&self) -> bool {
+        self.audio_only
+    }
+
+    /// Returns a concise human-readable encoder/driver label (e.g., `"Intel iHD VA-API EncSliceLP"`,
+    /// or `"Audio Only"` when running in audio-only mode).
     pub fn encoder_label(&self) -> &str {
         &self.encoder_label
     }
 
     pub fn canvas_dimensions(&self) -> (u32, u32) {
         self.canvas_dims
+    }
+
+    /// Returns the configured target video frame rate (`0` in audio-only mode).
+    #[inline]
+    pub const fn fps(&self) -> u32 {
+        self.fps
+    }
+
+    /// Lock-free read of the active [`StreamQualityPreset`].
+    #[inline]
+    pub fn quality_preset(&self) -> StreamQualityPreset {
+        quality_preset_from_u8(self.quality_preset.load(Ordering::Acquire))
+    }
+
+    /// Lock-free read of the currently applied encoder bitrate in bits per second (`0` in audio-only mode).
+    #[inline]
+    pub fn current_bitrate_bps(&self) -> u32 {
+        self.telemetry.current_bitrate_bps.load(Ordering::Relaxed)
+    }
+
+    /// Lock-free read of the latest target encoder bitrate in bits per second (`0` in audio-only mode).
+    #[inline]
+    pub fn target_bitrate_bps(&self) -> u32 {
+        self.telemetry.target_bitrate_bps.load(Ordering::Relaxed)
+    }
+
+    /// Exposes the shared atomic bitrate target signal read by the encoder worker thread.
+    #[inline]
+    pub fn desired_bitrate_handle(&self) -> &Arc<AtomicU32> {
+        &self.desired_bitrate_bps
+    }
+
+    /// Returns the latest point-in-time [`AdaptiveBitrateState`] snapshot from the pipeline's
+    /// closed-loop [`AdaptiveBitrateController`].
+    pub fn abr_state(&self) -> AdaptiveBitrateState {
+        self.abr_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state()
+    }
+
+    /// Lock-free dynamic bitrate control: signals the background encoder worker to call
+    /// `encoder.update_bitrate(bitrate_bps)` mid-stream without stalling PipeWire capture or
+    /// tearing down the encoder context.
+    ///
+    /// No-op when running in audio-only mode (`is_audio_only() == true`).
+    pub fn update_bitrate(&self, bitrate_bps: u32) {
+        if self.audio_only {
+            return;
+        }
+        let clamped = clamp_encoder_bitrate_bps(bitrate_bps);
+        self.telemetry
+            .target_bitrate_bps
+            .store(clamped, Ordering::Relaxed);
+        self.desired_bitrate_bps.store(clamped, Ordering::Release);
+    }
+
+    /// Alias for [`Self::update_bitrate`] matching the ABR target-bitrate naming convention.
+    #[inline]
+    pub fn set_target_bitrate_bps(&self, bitrate_bps: u32) {
+        self.update_bitrate(bitrate_bps);
+    }
+
+    /// Dynamically updates the active [`StreamQualityPreset`] on the closed-loop ABR controller
+    /// and signals the encoder worker lock-free whenever the target bitrate changes.
+    ///
+    /// Returns `Some(new_bitrate_bps)` when an encoder bitrate update was queued, or `None` when
+    /// unchanged or in audio-only mode.
+    pub fn set_quality_preset(&self, preset: StreamQualityPreset) -> Option<u32> {
+        self.quality_preset
+            .store(quality_preset_to_u8(preset), Ordering::Release);
+        if self.audio_only {
+            return None;
+        }
+        let mut abr = self
+            .abr_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let adjusted = abr.set_preset(preset);
+        let state = abr.state();
+        drop(abr);
+        self.telemetry.record_abr_state(&state);
+        if let Some(new_bps) = adjusted {
+            self.update_bitrate(new_bps);
+        }
+        adjusted
+    }
+
+    /// Synchronizes the internal [`AdaptiveBitrateController`] baseline counters without emitting
+    /// an adjustment (call once streaming starts after handshake).
+    pub fn sync_abr_baseline(&self, now_ns: TimestampNs, sample: &AdaptiveBitrateSample) {
+        if self.audio_only {
+            return;
+        }
+        let mut abr = self
+            .abr_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        abr.sync_baseline(now_ns, sample);
+    }
+
+    /// Feeds transport, latency, Wi-Fi, and send-queue telemetry into the closed-loop
+    /// [`AdaptiveBitrateController`], updates lock-free [`EngineTelemetry`] counters, and signals
+    /// the encoder worker whenever a new target bitrate is selected.
+    ///
+    /// Returns `Some(new_bitrate_bps)` if an encoder bitrate update was triggered, or `None` when
+    /// holding steady or in audio-only mode.
+    pub fn observe_transport_stats(
+        &self,
+        now_ns: TimestampNs,
+        sample: &AdaptiveBitrateSample,
+    ) -> Option<u32> {
+        if self.audio_only {
+            return None;
+        }
+        let mut abr = self
+            .abr_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let adjusted = abr.observe(now_ns, sample);
+        let mut state = abr.state();
+        drop(abr);
+        if let Some(new_bps) = adjusted {
+            self.update_bitrate(new_bps);
+        } else {
+            let applied = self.telemetry.current_bitrate_bps.load(Ordering::Relaxed);
+            if applied != 0 {
+                state.current_bitrate_bps = applied;
+            }
+        }
+        self.telemetry.record_abr_state(&state);
+        adjusted
     }
 
     pub fn video_ring(&self) -> &Arc<FramePoolRingBuffer<16>> {
@@ -501,8 +1022,12 @@ impl LinuxCastPipeline {
         &self.source_ended_notify
     }
 
-    /// Returns `true` if the active video capture source / portal session ended on its own.
+    /// Returns `true` if the active video capture source / portal session ended on its own
+    /// (always `false` in audio-only mode).
     pub fn is_video_source_ended(&self) -> bool {
+        if self.audio_only {
+            return false;
+        }
         self.source_watch.is_active_ended()
             || self
                 .pw_video
@@ -603,14 +1128,33 @@ impl LinuxCastPipeline {
             .and_then(PipeWireAudioCapture::virtual_sink_node_id)
     }
 
+    /// Returns the total number of drift-free idle silence keepalive frames emitted by the active
+    /// audio capture worker (`0` when silence pacing is disabled).
+    pub fn audio_silence_frames_emitted(&self) -> u64 {
+        self.pw_audio
+            .as_ref()
+            .map_or(0, PipeWireAudioCapture::silence_frames_emitted)
+    }
+
+    /// Returns `true` when standalone silence keepalive pacing is active on the audio worker.
+    pub fn uses_silence_pacing(&self) -> bool {
+        self.pw_audio
+            .as_ref()
+            .is_some_and(PipeWireAudioCapture::uses_silence_pacing)
+    }
+
     pub fn request_keyframe(&self) {
-        self.keyframe_requested.store(true, Ordering::Release);
+        if !self.audio_only {
+            self.keyframe_requested.store(true, Ordering::Release);
+        }
     }
 
     /// Re-asserts virtual ThrowBeam audio sink routing across Wayland display/portal changes.
     pub fn ensure_audio_routing(&self) {
         if let Some(ref audio) = self.pw_audio {
-            audio.reassert_virtual_sink();
+            if audio.uses_virtual_sink() {
+                audio.reassert_virtual_sink();
+            }
         }
     }
 
@@ -619,11 +1163,13 @@ impl LinuxCastPipeline {
     /// arms an immediate IDR keyframe so live streaming begins at `0 ms` ring latency.
     pub fn reset_for_streaming_start(&self) {
         let _ = self.audio_ring.drain_all();
-        let _ = self.video_ring.drain_all();
         consume_notify_permit(&self.audio_notify);
-        consume_notify_permit(&self.video_notify);
+        if !self.audio_only {
+            let _ = self.video_ring.drain_all();
+            consume_notify_permit(&self.video_notify);
+            self.request_keyframe();
+        }
         self.telemetry.ring_overruns.store(0, Ordering::Relaxed);
-        self.request_keyframe();
         self.ensure_audio_routing();
     }
 
@@ -636,11 +1182,7 @@ impl LinuxCastPipeline {
     /// Reconfigures the PipeWire audio capture stream to `sample_rate` (`48,000 Hz` or `44,100 Hz`)
     /// if the receiver fell back from `48 kHz` to `44.1 kHz` during RTSP Phase 2 `SETUP`.
     pub async fn set_audio_sample_rate(&mut self, sample_rate: u32) -> Result<(), CoreError> {
-        let normalized_sr = if sample_rate == throwbeam_core::AUDIO_SAMPLE_RATE_48K {
-            throwbeam_core::AUDIO_SAMPLE_RATE_48K
-        } else {
-            throwbeam_core::AUDIO_SAMPLE_RATE
-        };
+        let normalized_sr = normalize_audio_sample_rate(sample_rate);
         if self.audio_sample_rate == normalized_sr {
             return Ok(());
         }
@@ -650,6 +1192,35 @@ impl LinuxCastPipeline {
         let _ = self.audio_ring.drain_all();
         consume_notify_permit(&self.audio_notify);
         self.audio_sample_rate = normalized_sr;
+
+        if self.audio_only {
+            if let Some(ref mut standalone_cfg) = self.standalone_audio_config {
+                standalone_cfg.sample_rate = normalized_sr;
+                let start_cfg = standalone_cfg.clone();
+                let start_clock = Arc::clone(&self.clock_base);
+                let start_ring = Arc::clone(&self.audio_ring);
+                let start_notify = Arc::clone(&self.audio_notify);
+                let new_audio = tokio::task::spawn_blocking(move || {
+                    PipeWireAudioCapture::start_standalone(
+                        start_cfg,
+                        start_clock,
+                        start_ring,
+                        start_notify,
+                        None,
+                        None,
+                    )
+                })
+                .await
+                .map_err(|e| {
+                    CoreError::Capture(format!("pw-audio standalone rate switch task failed: {e}"))
+                })??;
+                if new_audio.uses_virtual_sink() {
+                    new_audio.reassert_virtual_sink();
+                }
+                self.pw_audio = Some(new_audio);
+            }
+            return Ok(());
+        }
 
         if let Some(target) = self.audio_target.clone() {
             let start_clock = Arc::clone(&self.clock_base);
@@ -689,6 +1260,32 @@ impl LinuxCastPipeline {
         while self.audio_ring.try_pop().is_some() {}
         self.audio_target = target.clone();
 
+        if self.audio_only {
+            if let Some(audio_target) = target {
+                let standalone_cfg = StandaloneAudioCaptureConfig::for_target(
+                    audio_target,
+                    self.virtual_sink_description.clone(),
+                )
+                .with_sample_rate(self.audio_sample_rate);
+                let new_audio = PipeWireAudioCapture::start_standalone(
+                    standalone_cfg.clone(),
+                    Arc::clone(&self.clock_base),
+                    Arc::clone(&self.audio_ring),
+                    Arc::clone(&self.audio_notify),
+                    None,
+                    None,
+                )?;
+                if new_audio.uses_virtual_sink() {
+                    new_audio.reassert_virtual_sink();
+                }
+                self.standalone_audio_config = Some(standalone_cfg);
+                self.pw_audio = Some(new_audio);
+            } else {
+                self.standalone_audio_config = None;
+            }
+            return Ok(());
+        }
+
         if let Some(audio_target) = target {
             let new_audio = PipeWireAudioCapture::start_with_rate(
                 audio_target,
@@ -710,12 +1307,19 @@ impl LinuxCastPipeline {
     /// without tearing down the active RTSP/AirPlay 2 session.
     ///
     /// Opens the new portal session FIRST so if the user cancels the GNOME dialog, the existing
-    /// capture stream continues uninterrupted.
+    /// capture stream continues uninterrupted. Returns [`CoreError::Unsupported`] when running in
+    /// audio-only mode.
     pub async fn set_capture_mode(
         &mut self,
         capture_mode: CaptureTargetMode,
         use_restore_token: bool,
     ) -> Result<(), CoreError> {
+        if self.audio_only {
+            return Err(CoreError::Unsupported(
+                "cannot switch video capture mode while pipeline is running in audio-only mode"
+                    .to_string(),
+            ));
+        }
         // Pre-arm the PipeWire virtual-sink hotplug guard BEFORE calling `open_screencast_session`
         // because GNOME Mutter creates `Meta-0` inside `proxy.start()` before `open_pipe_wire_remote`
         // and token persistence return.
@@ -838,6 +1442,36 @@ impl Drop for LinuxCastPipeline {
     }
 }
 
+#[inline]
+fn apply_pending_bitrate_update(
+    encoder: &mut dyn H264VideoEncoder,
+    desired_bitrate_bps: &AtomicU32,
+    applied_bitrate_bps: &mut u32,
+    last_attempted_bitrate_bps: &mut u32,
+    telemetry: &EngineTelemetry,
+) {
+    let wanted = desired_bitrate_bps.load(Ordering::Acquire);
+    if wanted == 0 || wanted == *applied_bitrate_bps || wanted == *last_attempted_bitrate_bps {
+        return;
+    }
+    let clamped = clamp_encoder_bitrate_bps(wanted);
+    *last_attempted_bitrate_bps = wanted;
+    if clamped == *applied_bitrate_bps {
+        return;
+    }
+    match encoder.update_bitrate(clamped) {
+        Ok(()) => {
+            *applied_bitrate_bps = clamped;
+            telemetry
+                .current_bitrate_bps
+                .store(clamped, Ordering::Relaxed);
+        }
+        Err(e) => {
+            eprintln!("[ThrowBeam][encoder] dynamic bitrate update ({clamped} bps) failed: {e}");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_encoder_worker(
     mut encoder: Box<dyn H264VideoEncoder>,
@@ -852,6 +1486,8 @@ fn run_encoder_worker(
     source_watch: Arc<VideoSourceWatchState>,
     clock_base: Arc<MonotonicClockBase>,
     keepalive_interval: Duration,
+    desired_bitrate_bps: Arc<AtomicU32>,
+    initial_bitrate_bps: u32,
 ) {
     const MIN_POLL_SLICE: Duration = Duration::from_millis(1);
     const MAX_POLL_SLICE: Duration = Duration::from_millis(20);
@@ -861,12 +1497,22 @@ fn run_encoder_worker(
     let mut last_encoded_generation = 0u64;
     let mut last_encoded_at = Instant::now();
     let mut last_idr_at: Option<Instant> = None;
+    let mut applied_bitrate_bps = clamp_encoder_bitrate_bps(initial_bitrate_bps);
+    let mut last_attempted_bitrate_bps = applied_bitrate_bps;
     let mut last_published_avcc = latest_avcc
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
 
     while !stop_flag.load(Ordering::Acquire) {
+        apply_pending_bitrate_update(
+            &mut *encoder,
+            &desired_bitrate_bps,
+            &mut applied_bitrate_bps,
+            &mut last_attempted_bitrate_bps,
+            &telemetry,
+        );
+
         let poll_slice = keepalive_interval
             .saturating_sub(last_encoded_at.elapsed())
             .clamp(MIN_POLL_SLICE, MAX_POLL_SLICE);
@@ -932,6 +1578,13 @@ fn run_encoder_worker(
                     ),
                     Ordering::Relaxed,
                 );
+                apply_pending_bitrate_update(
+                    &mut *encoder,
+                    &desired_bitrate_bps,
+                    &mut applied_bitrate_bps,
+                    &mut last_attempted_bitrate_bps,
+                    &telemetry,
+                );
                 let idr_due_by_wall_clock =
                     last_idr_at.is_none_or(|t| t.elapsed() >= MAX_IDR_INTERVAL);
                 let force_idr =
@@ -978,6 +1631,13 @@ fn run_encoder_worker(
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                apply_pending_bitrate_update(
+                    &mut *encoder,
+                    &desired_bitrate_bps,
+                    &mut applied_bitrate_bps,
+                    &mut last_attempted_bitrate_bps,
+                    &telemetry,
+                );
                 // Static-screen keepalive for tvOS 27.2 (24K157): when PipeWire ScreenCast drops
                 // to 0 fps on static screens, re-encode the cached VASurface at 10 Hz (`100 ms`) —
                 // ONLY while the active capture source is still alive and matches `last_encoded_generation`.
@@ -1282,6 +1942,8 @@ mod tests {
                 t_watch,
                 t_clock,
                 Duration::from_millis(80),
+                Arc::new(AtomicU32::new(14_000_000)),
+                14_000_000,
             );
         });
 
@@ -1358,6 +2020,8 @@ mod tests {
                 t_watch,
                 t_clock,
                 Duration::from_millis(50),
+                Arc::new(AtomicU32::new(14_000_000)),
+                14_000_000,
             );
         });
 
@@ -1578,6 +2242,8 @@ mod tests {
                 t_watch,
                 t_clock,
                 Duration::from_secs(10),
+                Arc::new(AtomicU32::new(14_000_000)),
+                14_000_000,
             );
         });
 
@@ -1735,6 +2401,8 @@ mod tests {
                 t_watch,
                 t_clock,
                 def_cfg.static_keepalive_interval,
+                Arc::new(AtomicU32::new(14_000_000)),
+                14_000_000,
             );
         });
 
@@ -1805,5 +2473,469 @@ mod tests {
         stop.store(true, Ordering::Release);
         drop(tx);
         worker.join().expect("join encoder worker");
+    }
+
+    struct MockBitrateTrackingEncoder {
+        applied_updates: Arc<Mutex<Vec<u32>>>,
+        reject_bps: Option<u32>,
+    }
+
+    impl H264VideoEncoder for MockBitrateTrackingEncoder {
+        fn backend(&self) -> LinuxCodecBackend {
+            LinuxCodecBackend::VaApiHardware
+        }
+        fn canvas_dimensions(&self) -> (u32, u32) {
+            (1920, 1080)
+        }
+        fn avcc_record(&self) -> Option<&[u8]> {
+            Some(&[1, 100, 0, 42])
+        }
+        fn update_bitrate(&mut self, bitrate_bps: u32) -> Result<(), CoreError> {
+            if self.reject_bps == Some(bitrate_bps) {
+                return Err(CoreError::Encode("simulated bitrate reject".to_string()));
+            }
+            self.applied_updates
+                .lock()
+                .expect("lock updates")
+                .push(bitrate_bps);
+            Ok(())
+        }
+        fn encode_frame(
+            &mut self,
+            frame: &CapturedVideoFrame,
+            force_idr: bool,
+        ) -> Result<EncodedAccessUnit, CoreError> {
+            Ok(EncodedAccessUnit {
+                pts_ns: frame.pts_ns,
+                width: 1920,
+                height: 1080,
+                is_keyframe: force_idr,
+                avcc_record: Some(vec![1, 100, 0, 42]),
+                avcc_payload: vec![0, 0, 0, 4, 0x65, 1, 2, 3],
+            })
+        }
+        fn repeat_last_frame(
+            &mut self,
+            _pts_ns: u64,
+            _force_idr: bool,
+        ) -> Result<Option<EncodedAccessUnit>, CoreError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn test_engine_telemetry_abr_and_audio_only_snapshot() {
+        let telemetry = EngineTelemetry::new();
+        let state = AdaptiveBitrateState {
+            current_bitrate_bps: 6_400_000,
+            target_bitrate_bps: 5_200_000,
+            preset: StreamQualityPreset::Auto,
+            congestion_level: CongestionLevel::Moderate,
+            adjustments_count: 3,
+        };
+        telemetry.record_abr_state(&state);
+        telemetry.audio_only_mode.store(true, Ordering::Relaxed);
+
+        let snap = telemetry.snapshot();
+        assert_eq!(snap.current_bitrate_bps, 6_400_000);
+        assert_eq!(snap.target_bitrate_bps, 5_200_000);
+        assert_eq!(snap.abr_congestion_level, CongestionLevel::Moderate.as_u8());
+        assert_eq!(snap.congestion_level(), CongestionLevel::Moderate);
+        assert_eq!(snap.abr_adjustments_count, 3);
+        assert!(snap.audio_only_mode);
+
+        // Default snapshot initializes all new ABR & audio-only fields cleanly
+        let def_snap = EngineTelemetrySnapshot::default();
+        assert_eq!(def_snap.current_bitrate_bps, 0);
+        assert_eq!(def_snap.target_bitrate_bps, 0);
+        assert_eq!(def_snap.abr_congestion_level, 0);
+        assert_eq!(def_snap.congestion_level(), CongestionLevel::None);
+        assert_eq!(def_snap.abr_adjustments_count, 0);
+        assert!(!def_snap.audio_only_mode);
+    }
+
+    #[test]
+    fn test_encoder_worker_dynamic_bitrate_update_propagation() {
+        let (tx, rx) = mpsc::sync_channel::<CapturedVideoEnvelope>(2);
+        let ring = Arc::new(FramePoolRingBuffer::<16>::new(4096));
+        let notify = Arc::new(Notify::new());
+        let telemetry = EngineTelemetry::new();
+        telemetry
+            .current_bitrate_bps
+            .store(14_000_000, Ordering::Relaxed);
+        telemetry
+            .target_bitrate_bps
+            .store(14_000_000, Ordering::Relaxed);
+        let avcc = Arc::new(Mutex::new(None));
+        let avcc_gen = Arc::new(AtomicU64::new(0));
+        let kf = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let watch = VideoSourceWatchState::new(1);
+        let clock = Arc::new(MonotonicClockBase::now());
+        let desired_bitrate = Arc::new(AtomicU32::new(14_000_000));
+        let applied_updates = Arc::new(Mutex::new(Vec::new()));
+
+        let t_ring = Arc::clone(&ring);
+        let t_notify = Arc::clone(&notify);
+        let t_tel = Arc::clone(&telemetry);
+        let t_avcc = Arc::clone(&avcc);
+        let t_avcc_gen = Arc::clone(&avcc_gen);
+        let t_kf = Arc::clone(&kf);
+        let t_stop = Arc::clone(&stop);
+        let t_watch = Arc::clone(&watch);
+        let t_clock = Arc::clone(&clock);
+        let t_desired = Arc::clone(&desired_bitrate);
+        let t_updates = Arc::clone(&applied_updates);
+
+        let worker = thread::spawn(move || {
+            run_encoder_worker(
+                Box::new(MockBitrateTrackingEncoder {
+                    applied_updates: t_updates,
+                    reject_bps: Some(3_333_333),
+                }),
+                rx,
+                t_ring,
+                t_notify,
+                t_tel,
+                t_avcc,
+                t_avcc_gen,
+                t_kf,
+                t_stop,
+                t_watch,
+                t_clock,
+                Duration::from_millis(100),
+                t_desired,
+                14_000_000,
+            );
+        });
+
+        // 1. Update bitrate while idle (no video frame arriving) -> applied within <= 60 ms
+        desired_bitrate.store(9_000_000, Ordering::Release);
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(telemetry.snapshot().current_bitrate_bps, 9_000_000);
+
+        // 2. Update bitrate immediately before sending a live video frame -> applied before encode
+        desired_bitrate.store(5_500_000, Ordering::Release);
+        let sig = crate::pw_video::BlitCompletionSignal::new();
+        tx.send(CapturedVideoEnvelope {
+            frame: CapturedVideoFrame {
+                sequence: 0,
+                width: 1920,
+                height: 1080,
+                pts_ns: 16_666_667,
+                pixel_format: PixelFormat::Bgra8888,
+                buffer: VideoInputBuffer::SystemMemory {
+                    data: vec![0; 16],
+                    stride: 16,
+                },
+            },
+            source_generation: 1,
+            blit_done: Some(Arc::clone(&sig)),
+        })
+        .expect("send frame after bitrate update");
+        sig.wait_timeout(Duration::from_secs(1));
+        assert_eq!(telemetry.snapshot().current_bitrate_bps, 5_500_000);
+
+        // 3. Rejected bitrate preserves previously applied bitrate and does not spam retries
+        desired_bitrate.store(3_333_333, Ordering::Release);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(telemetry.snapshot().current_bitrate_bps, 5_500_000);
+
+        // 4. Subsequent valid update recovers cleanly
+        desired_bitrate.store(7_500_000, Ordering::Release);
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(telemetry.snapshot().current_bitrate_bps, 7_500_000);
+
+        stop.store(true, Ordering::Release);
+        drop(tx);
+        worker.join().expect("join encoder worker");
+
+        let recorded = applied_updates.lock().expect("lock recorded updates");
+        assert_eq!(*recorded, vec![9_000_000, 5_500_000, 7_500_000]);
+    }
+
+    #[test]
+    fn test_resolve_encoder_config_quality_presets_and_wifi_heuristics() {
+        let strong_wifi = WifiLinkMetrics {
+            has_wifi: true,
+            interface: "wlan0".to_string(),
+            link_quality: 64,
+            signal_dbm: -46,
+        };
+        let weak_wifi = WifiLinkMetrics {
+            has_wifi: true,
+            interface: "wlan0".to_string(),
+            link_quality: 28,
+            signal_dbm: -74,
+        };
+
+        let base_cfg = LinuxCastPipelineConfig::default();
+
+        // Auto on strong Wi-Fi -> 1080p60 @ 14 Mbps
+        let auto_strong =
+            resolve_encoder_config(&base_cfg, StreamQualityPreset::Auto, false, &strong_wifi);
+        assert_eq!(auto_strong.width, 1920);
+        assert_eq!(auto_strong.height, 1080);
+        assert_eq!(auto_strong.fps, 60);
+        assert_eq!(auto_strong.bitrate_bps, 14_000_000);
+        assert_eq!(auto_strong.gop_size, 120);
+
+        // Auto on weak Wi-Fi -> 720p60 @ 7.5 Mbps
+        let auto_weak =
+            resolve_encoder_config(&base_cfg, StreamQualityPreset::Auto, false, &weak_wifi);
+        assert_eq!(auto_weak.width, 1280);
+        assert_eq!(auto_weak.height, 720);
+        assert_eq!(auto_weak.fps, 60);
+        assert_eq!(auto_weak.bitrate_bps, 7_500_000);
+
+        // Explicit 1080p60 overrides weak Wi-Fi heuristic
+        let fhd60 =
+            resolve_encoder_config(&base_cfg, StreamQualityPreset::FullHd60, false, &weak_wifi);
+        assert_eq!(
+            fhd60,
+            EncoderConfig::from_quality_preset(StreamQualityPreset::FullHd60)
+        );
+
+        // Explicit 1080p30 sets 30 fps / 8 Mbps / GOP 60 unless explicit_fps overrides it
+        let fhd30 = resolve_encoder_config(
+            &base_cfg,
+            StreamQualityPreset::FullHd30,
+            false,
+            &strong_wifi,
+        );
+        assert_eq!(
+            fhd30,
+            EncoderConfig::from_quality_preset(StreamQualityPreset::FullHd30)
+        );
+        let mut custom_fps_cfg = base_cfg.clone();
+        custom_fps_cfg.fps = 24;
+        let fhd30_custom_fps = resolve_encoder_config(
+            &custom_fps_cfg,
+            StreamQualityPreset::FullHd30,
+            true,
+            &strong_wifi,
+        );
+        assert_eq!(fhd30_custom_fps.fps, 24);
+        assert_eq!(fhd30_custom_fps.gop_size, 48);
+        assert_eq!(fhd30_custom_fps.bitrate_bps, 8_000_000);
+
+        // Explicit 720p60 sets 1280x720 @ 60 fps / 7.5 Mbps even on strong Wi-Fi
+        let hd60 =
+            resolve_encoder_config(&base_cfg, StreamQualityPreset::Hd60, false, &strong_wifi);
+        assert_eq!(
+            hd60,
+            EncoderConfig::from_quality_preset(StreamQualityPreset::Hd60)
+        );
+
+        // VirtualExtendedDisplay overrides canvas dimensions cleanly
+        let mut virt_cfg = base_cfg;
+        virt_cfg.capture_mode = CaptureTargetMode::VirtualExtendedDisplay {
+            name: "ThrowBeam-Virtual-1".to_string(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+        };
+        let virt_enc =
+            resolve_encoder_config(&virt_cfg, StreamQualityPreset::Auto, false, &weak_wifi);
+        assert_eq!(virt_enc.width, 1920);
+        assert_eq!(virt_enc.height, 1080);
+        assert_eq!(virt_enc.bitrate_bps, 14_000_000);
+    }
+
+    #[tokio::test]
+    async fn test_audio_only_pipeline_config_invariants() {
+        // 1. Explicit standalone audio config preserves source, rate normalization, and silence pacing
+        let standalone = StandaloneAudioCaptureConfig::default_sink_monitor().with_alac_44k1();
+        let opts = LinuxCastPipelineOptions::audio_only(standalone.clone());
+        assert!(opts.audio_only);
+        assert_eq!(opts.config.audio_sample_rate, 44_100);
+        let resolved = resolve_standalone_audio_config(&opts).expect("resolve standalone cfg");
+        assert_eq!(resolved, standalone);
+        assert!(!resolved.uses_virtual_sink());
+        assert!(resolved.silence_pacing.enabled);
+
+        // 2. Derived from LinuxCastPipelineConfig when standalone_audio_config is None
+        let base = LinuxCastPipelineConfig {
+            audio_target: Some(AudioIsolationTarget::SystemMix {
+                mute_local_speakers: true,
+            }),
+            audio_sample_rate: 48_000,
+            virtual_sink_description: Some("ThrowBeam (HomePod)".to_string()),
+            ..LinuxCastPipelineConfig::default()
+        };
+        let derived_opts = LinuxCastPipelineOptions::from_config(base).set_audio_only(true);
+        let derived = resolve_standalone_audio_config(&derived_opts).expect("derive standalone");
+        assert!(derived.uses_virtual_sink());
+        assert_eq!(derived.sample_rate, 48_000);
+        assert!(derived.silence_pacing.enabled);
+        assert_eq!(
+            derived.source,
+            AudioCaptureSource::VirtualSink {
+                description: Some("ThrowBeam (HomePod)".to_string()),
+            }
+        );
+
+        // 3. Missing audio_target in audio-only mode fails fast BEFORE touching portal or PipeWire!
+        let muted_cfg = LinuxCastPipelineConfig {
+            audio_target: None,
+            ..LinuxCastPipelineConfig::default()
+        };
+        let bad_opts = LinuxCastPipelineOptions::from_config(muted_cfg).set_audio_only(true);
+        let clock = Arc::new(MonotonicClockBase::now());
+        let err = LinuxCastPipeline::start_with_options(bad_opts, None, clock)
+            .await
+            .err()
+            .expect("audio-only pipeline without audio target must fail");
+        assert!(matches!(err, CoreError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn test_pipeline_closed_loop_abr_and_audio_only_guards() {
+        let telemetry = EngineTelemetry::new();
+        telemetry
+            .current_bitrate_bps
+            .store(14_000_000, Ordering::Relaxed);
+        telemetry
+            .target_bitrate_bps
+            .store(14_000_000, Ordering::Relaxed);
+
+        let desired = Arc::new(AtomicU32::new(14_000_000));
+        let pipeline = LinuxCastPipeline {
+            backend: Some(LinuxCodecBackend::VaApiHardware),
+            encoder_label: "Mock VA-API".to_string(),
+            canvas_dims: (1920, 1080),
+            fps: 60,
+            audio_only: false,
+            quality_preset: AtomicU8::new(quality_preset_to_u8(StreamQualityPreset::Auto)),
+            desired_bitrate_bps: Arc::clone(&desired),
+            abr_controller: Mutex::new(AdaptiveBitrateController::new(StreamQualityPreset::Auto)),
+            prefer_dmabuf: true,
+            audio_target: None,
+            audio_sample_rate: 48_000,
+            virtual_sink_description: None,
+            standalone_audio_config: None,
+            clock_base: Arc::new(MonotonicClockBase::now()),
+            frame_tx: None,
+            video_ring: Arc::new(FramePoolRingBuffer::<16>::new(0)),
+            video_notify: Arc::new(Notify::new()),
+            source_ended_notify: Arc::new(Notify::new()),
+            source_watch: VideoSourceWatchState::new(1),
+            next_source_generation: 2,
+            audio_ring: Arc::new(ZeroCopyRingBuffer::<AudioFrame, 64>::new()),
+            audio_notify: Arc::new(Notify::new()),
+            telemetry: Arc::clone(&telemetry),
+            latest_avcc: Arc::new(Mutex::new(None)),
+            avcc_generation: Arc::new(AtomicU64::new(0)),
+            keyframe_requested: Arc::new(AtomicBool::new(false)),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            pw_video: None,
+            pw_audio: None,
+            encoder_thread: None,
+            portal: None,
+        };
+
+        // 1. Live preset switch Auto -> Hd60 lowers desired bitrate to 7.5 Mbps lock-free
+        assert_eq!(pipeline.quality_preset(), StreamQualityPreset::Auto);
+        let preset_bps = pipeline.set_quality_preset(StreamQualityPreset::Hd60);
+        assert_eq!(preset_bps, Some(7_500_000));
+        assert_eq!(pipeline.quality_preset(), StreamQualityPreset::Hd60);
+        assert_eq!(desired.load(Ordering::Acquire), 7_500_000);
+        assert_eq!(telemetry.snapshot().target_bitrate_bps, 7_500_000);
+
+        // 2. Severe congestion sample triggers ABR multiplicative step-down & updates telemetry
+        let severe_sample = AdaptiveBitrateSample {
+            transport: throwbeam_core::SinkTransportStats {
+                video_frames_sent: 120,
+                audio_packets_sent: 200,
+                audio_nacks_received: 20,
+                audio_retransmits_sent: 20,
+                avg_write_latency_us: 140_000,
+                ..Default::default()
+            },
+            rtt_us: Some(140_000),
+            wifi_signal_dbm: Some(-78),
+            wifi_link_quality: Some(20),
+            dropped_video_frames: 4,
+            send_queue_depth: 12,
+            send_queue_capacity: 15,
+        };
+        let reduced = pipeline.observe_transport_stats(3_000_000_000, &severe_sample);
+        let reduced_bps = reduced.expect("severe congestion triggers ABR step-down");
+        assert!(reduced_bps < 7_500_000);
+        assert!(reduced_bps >= StreamQualityPreset::Hd60.min_bitrate_bps());
+        assert_eq!(desired.load(Ordering::Acquire), reduced_bps);
+        let snap = telemetry.snapshot();
+        assert_eq!(snap.target_bitrate_bps, reduced_bps);
+        assert_eq!(snap.congestion_level(), CongestionLevel::Severe);
+        assert!(snap.abr_adjustments_count >= 2);
+        assert_eq!(
+            pipeline.active_backend(),
+            Some(LinuxCodecBackend::VaApiHardware)
+        );
+        assert!(!pipeline.is_audio_only());
+    }
+
+    #[tokio::test]
+    async fn test_audio_only_pipeline_guards_bypass_video_and_abr() {
+        let telemetry = EngineTelemetry::new();
+        telemetry.audio_only_mode.store(true, Ordering::Relaxed);
+        let desired = Arc::new(AtomicU32::new(0));
+        let mut pipeline = LinuxCastPipeline {
+            backend: None,
+            encoder_label: "Audio Only".to_string(),
+            canvas_dims: (0, 0),
+            fps: 0,
+            audio_only: true,
+            quality_preset: AtomicU8::new(quality_preset_to_u8(StreamQualityPreset::Auto)),
+            desired_bitrate_bps: Arc::clone(&desired),
+            abr_controller: Mutex::new(AdaptiveBitrateController::new(StreamQualityPreset::Auto)),
+            prefer_dmabuf: false,
+            audio_target: None,
+            audio_sample_rate: 48_000,
+            virtual_sink_description: None,
+            standalone_audio_config: None,
+            clock_base: Arc::new(MonotonicClockBase::now()),
+            frame_tx: None,
+            video_ring: Arc::new(FramePoolRingBuffer::<16>::new(0)),
+            video_notify: Arc::new(Notify::new()),
+            source_ended_notify: Arc::new(Notify::new()),
+            source_watch: VideoSourceWatchState::new(0),
+            next_source_generation: 1,
+            audio_ring: Arc::new(ZeroCopyRingBuffer::<AudioFrame, 64>::new()),
+            audio_notify: Arc::new(Notify::new()),
+            telemetry: Arc::clone(&telemetry),
+            latest_avcc: Arc::new(Mutex::new(None)),
+            avcc_generation: Arc::new(AtomicU64::new(0)),
+            keyframe_requested: Arc::new(AtomicBool::new(false)),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            pw_video: None,
+            pw_audio: None,
+            encoder_thread: None,
+            portal: None,
+        };
+
+        assert!(pipeline.is_audio_only());
+        assert_eq!(pipeline.active_backend(), None);
+        assert_eq!(pipeline.canvas_dimensions(), (0, 0));
+        assert_eq!(pipeline.fps(), 0);
+        assert!(!pipeline.is_video_source_ended());
+        assert_eq!(pipeline.video_ring().slot_capacity_bytes(), 0);
+        assert!(telemetry.snapshot().audio_only_mode);
+
+        // Video bitrate/ABR controls are safe no-ops in audio-only mode
+        pipeline.update_bitrate(6_000_000);
+        assert_eq!(desired.load(Ordering::Acquire), 0);
+        assert_eq!(pipeline.set_quality_preset(StreamQualityPreset::Hd60), None);
+        assert_eq!(
+            pipeline.observe_transport_stats(1_000_000_000, &AdaptiveBitrateSample::default()),
+            None
+        );
+
+        // Switching video capture mode in audio-only mode returns Unsupported
+        let err = pipeline
+            .set_capture_mode(CaptureTargetMode::PrimaryMonitor { connector: None }, true)
+            .await
+            .expect_err("set_capture_mode must reject audio-only pipeline");
+        assert!(matches!(err, CoreError::Unsupported(_)));
     }
 }

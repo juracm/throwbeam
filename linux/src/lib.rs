@@ -62,9 +62,14 @@ use throwbeam_core::{
 pub use avahi::discover_avahi_receivers;
 pub use clock::{raw_clock_monotonic_ns, MonotonicClockBase};
 pub use doctor::{
-    collect_doctor_report, is_status_notifier_watcher_available, scrub_sensitive_text,
-    scrub_sensitive_text_with_context, DoctorReport, EnvHealthDiagnostics, PipeWireDiagnostics,
-    StatePresenceDiagnostics, WifiDiagnostics,
+    classify_timing_diagnostics, collect_doctor_report, evaluate_adaptive_bitrate_readiness,
+    evaluate_audio_only_readiness, evaluate_speaker_discovery_readiness, is_avahi_dbus_available,
+    is_status_notifier_watcher_available, parse_pactl_monitor_sources_count,
+    probe_audio_only_diagnostics, probe_mdns_udp_5353_bindable, probe_timing_diagnostics,
+    scrub_sensitive_text, scrub_sensitive_text_with_context, AdaptiveBitrateDiagnostics,
+    AudioOnlyDiagnostics, DoctorReport, EncoderAbrReadiness, EnvHealthDiagnostics,
+    PipeWireDiagnostics, SpeakerDiscoveryDiagnostics, StatePresenceDiagnostics, TimingDiagnostics,
+    UdpPortProbeStatus, WifiDiagnostics, MDNS_UDP_PORT, PTP_EVENT_UDP_PORT, PTP_GENERAL_UDP_PORT,
 };
 pub use encoder::openh264::{probe_openh264_diagnostics, OpenH264Diagnostics};
 pub use encoder::vaapi::{probe_vaapi_diagnostics, VaApiDiagnostics};
@@ -74,7 +79,9 @@ pub use encoder::{
     H264VideoEncoder, LetterboxRect, NormalizedAvccAu, VideoInputBuffer, X264Diagnostics,
 };
 pub use pipeline::{
-    EngineTelemetry, EngineTelemetrySnapshot, LinuxCastPipeline, LinuxCastPipelineConfig,
+    resolve_encoder_config, resolve_standalone_audio_config, EngineTelemetry,
+    EngineTelemetrySnapshot, LinuxCastPipeline, LinuxCastPipelineConfig, LinuxCastPipelineOptions,
+    VIDEO_RING_SLOT_CAPACITY_BYTES,
 };
 pub use portal::{
     default_restore_token_path, open_screencast_session, PortalRestoreTokenStore,
@@ -82,9 +89,11 @@ pub use portal::{
 };
 pub use pw_audio::{
     capture_node_latency_for_rate, convert_f32le_to_s16le_into, deduplicate_audio_targets,
-    linear_f32_to_s16, list_audio_targets, resolve_isolation_target_serial, soft_clip_f32_to_s16,
-    AppAudioMatcher, AudioQuantumAccumulator, PipeWireAudioCapture, PipeWireAudioTarget,
-    THROWBEAM_CAPTURE_NODE_LATENCY, THROWBEAM_CAPTURE_NODE_LATENCY_44K1,
+    exact_samples_duration_ns, linear_f32_to_s16, list_audio_targets, normalize_audio_sample_rate,
+    parse_pipewire_default_sink_name, resolve_isolation_target_serial, soft_clip_f32_to_s16,
+    AppAudioMatcher, AudioCaptureSource, AudioQuantumAccumulator, AudioSilencePacer,
+    PipeWireAudioCapture, PipeWireAudioTarget, SilencePacingConfig, StandaloneAudioCaptureConfig,
+    AUDIO_PTS_GAP_REANCHOR_NS, THROWBEAM_CAPTURE_NODE_LATENCY, THROWBEAM_CAPTURE_NODE_LATENCY_44K1,
     THROWBEAM_CAPTURE_NODE_LATENCY_48K, THROWBEAM_RESAMPLE_QUALITY, THROWBEAM_VIRTUAL_SINK_NAME,
 };
 pub use pw_video::{

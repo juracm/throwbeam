@@ -34,19 +34,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use throwbeam_core::{
-    best_effort_teardown, build_synthetic_h264_test_frame, can_fallback_to_ptp,
-    discover_receivers_async, is_handshake_timeout_error, probe_direct_ip_async, AirPlay2Auth,
+    best_effort_teardown, build_synthetic_h264_test_frame, can_fallback_to_ntp,
+    can_fallback_to_ptp, discover_receivers_async, is_handshake_timeout_error,
+    probe_direct_ip_async, retain_supported_receivers, AdaptiveBitrateSample, AirPlay2Auth,
     AirPlay2Session, AirPlay2SessionConfig, AirPlayFeatures, AudioFormat, AudioFrame,
     AudioIsolationTarget, CaptureTargetMode, ClientStepWake, CoreError, CredentialVault,
     DemoLoopbackReceiver, DeviceCredential, DiscoveredDevice, HandshakeBudget, HandshakeTimeouts,
-    MirrorCipherMode, OsRng, SansIoProtocol, SessionEvent, StereoTestToneGenerator,
-    SyntheticPatternStyle, TimingProtocolPreference, TokioAirPlay2Client, ALAC_FRAME_SAMPLES,
+    MirrorCipherMode, OsRng, ReceiverKind, SansIoProtocol, SessionEvent, SessionStreamMode,
+    SinkTransportStats, StereoTestToneGenerator, StreamQualityPreset, SyntheticPatternStyle,
+    TimingFallbackReason, TimingMode, TimingProtocol, TimingProtocolPreference,
+    TokioAirPlay2Client, ALAC_FRAME_SAMPLES, DEFAULT_AIRPLAY_PORT,
     OUTER_CONNECTING_HANDSHAKE_TIMEOUT,
 };
 use throwbeam_linux::{
     collect_doctor_report, discover_avahi_receivers, list_audio_targets, probe_linux_h264_backends,
-    EncoderPreference, LinuxCastPipeline, LinuxCastPipelineConfig, MonotonicClockBase,
-    WifiLinkMetrics,
+    EncoderPreference, LinuxCastPipeline, LinuxCastPipelineConfig, LinuxCastPipelineOptions,
+    MonotonicClockBase, StandaloneAudioCaptureConfig, WifiLinkMetrics,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +86,8 @@ pub enum CliCommand {
         capture_mode: CaptureTargetMode,
         audio_app: Option<String>,
         fps: u32,
+        quality: StreamQualityPreset,
+        audio_only: bool,
         encoder: EncoderPreference,
         duration_secs: Option<u64>,
         pin: Option<String>,
@@ -337,6 +342,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             let mut capture_mode = CaptureTargetMode::PrimaryMonitor { connector: None };
             let mut audio_app = None;
             let mut fps = 60u32;
+            let mut fps_explicit = false;
+            let mut quality = StreamQualityPreset::Auto;
+            let mut audio_only = false;
             let mut encoder = EncoderPreference::Auto;
             let mut duration_secs = None;
             let mut pin = None;
@@ -389,6 +397,19 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                             .parse::<u32>()
                             .map_err(|e| format!("invalid --fps '{val}': {e}"))?
                             .clamp(1, 60);
+                        fps_explicit = true;
+                    }
+                    "--quality" | "-q" => {
+                        i += 1;
+                        let val = args.get(i).ok_or_else(|| {
+                            "--quality requires one of: auto, 1080p60, 1080p30, 720p60".to_string()
+                        })?;
+                        quality = val
+                            .parse::<StreamQualityPreset>()
+                            .map_err(|e| format!("invalid --quality '{val}': {e}"))?;
+                    }
+                    "--audio-only" => {
+                        audio_only = true;
                     }
                     "--encoder" => {
                         i += 1;
@@ -451,12 +472,21 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 i += 1;
             }
 
+            if !fps_explicit {
+                fps = quality.target_fps();
+            }
+            if audio_only && parse_audio_app_selector(audio_app.as_deref()).is_none() {
+                return Err("--audio-only cannot be combined with '--audio-app none'".to_string());
+            }
+
             Ok(CliCommand::Cast {
                 target,
                 demo_sink,
                 capture_mode,
                 audio_app,
                 fps,
+                quality,
+                audio_only,
                 encoder,
                 duration_secs,
                 pin,
@@ -493,26 +523,51 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     }
 }
 
+fn format_discovered_devices_json(devices: &[DiscoveredDevice]) -> serde_json::Result<String> {
+    let mut entries = Vec::with_capacity(devices.len());
+    for device in devices {
+        let mut val = serde_json::to_value(device)?;
+        if let serde_json::Value::Object(ref mut map) = val {
+            map.insert(
+                "receiver_kind".to_string(),
+                serde_json::to_value(device.receiver_kind())?,
+            );
+            map.insert(
+                "audio_only".to_string(),
+                serde_json::Value::Bool(device.is_audio_only()),
+            );
+        }
+        entries.push(val);
+    }
+    serde_json::to_string_pretty(&entries)
+}
+
 pub fn format_discovered_devices_table(devices: &[DiscoveredDevice]) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<19} {:<24} {:<14} {:<21} {:<18} {:<8} {:<8} {:<6} {:<10}\n",
+        "{:<19} {:<24} {:<14} {:<21} {:<18} {:<16} {:<8} {:<8} {:<6} {:<10}\n",
         "DEVICE ID",
         "NAME",
         "MODEL",
         "ENDPOINT",
         "FEATURES (64-BIT)",
+        "CAPABILITY",
         "MIRROR",
         "HAP-SRP",
         "PTP",
         "SOURCE"
     ));
-    out.push_str(&"-".repeat(136));
+    out.push_str(&"-".repeat(153));
     out.push('\n');
 
     for d in devices {
         let endpoint = format!("{}:{}", d.ip, d.port);
         let feat_hex = format!("0x{:016X}", d.features.bits());
+        let capability = match d.receiver_kind() {
+            ReceiverKind::DisplayAndAudio => "Display + Audio",
+            ReceiverKind::AudioOnly => "[Audio Only]",
+            ReceiverKind::Unsupported => "Unsupported",
+        };
         let mirror = if d.is_supported_screen_receiver() {
             "yes"
         } else {
@@ -533,8 +588,8 @@ pub fn format_discovered_devices_table(devices: &[DiscoveredDevice]) -> String {
             throwbeam_core::DiscoverySource::DirectIpGetInfo => "Direct-IP",
         };
         out.push_str(&format!(
-            "{:<19} {:<24} {:<14} {:<21} {:<18} {:<8} {:<8} {:<6} {:<10}\n",
-            d.id, d.name, d.model, endpoint, feat_hex, mirror, hap, ptp, src
+            "{:<19} {:<24} {:<14} {:<21} {:<18} {:<16} {:<8} {:<8} {:<6} {:<10}\n",
+            d.id, d.name, d.model, endpoint, feat_hex, capability, mirror, hap, ptp, src
         ));
     }
 
@@ -564,7 +619,7 @@ GLOBAL OPTIONS:
     -V, --version             Print version information and exit
 
 SUBCOMMANDS:
-    discover        Discover compatible wireless display receivers via mDNS
+    discover        Discover compatible wireless display and audio-only receivers via mDNS
                     or Direct-IP Travel Mode (unicast GET /info binary plist fallback)
     pair            Run HomeKit HAP Pair-Setup (M1-M6 with Tag 0x12 ScreenCapture ACL
                     or transient PIN 3939) and persist Ed25519 credentials
@@ -572,7 +627,8 @@ SUBCOMMANDS:
                     unprivileged NTP/PTP TimeAnnounce (0xD4/0xD7), and stream a synthetic H.264
                     streamType=110 test pattern with clean Dual TEARDOWN
     cast            Zero-copy Wayland/PipeWire screen & per-app audio casting via
-                    VA-API (renderD128) / OpenH264 / libx264 hardware/software pipeline
+                    VA-API (renderD128) / OpenH264 / libx264 hardware/software pipeline,
+                    or portal-free audio-only streaming to compatible wireless speakers
     audio-targets   List active PipeWire Stream/Output/Audio nodes for --audio-app isolation
     doctor          Collect a privacy-redacted Linux host diagnostic report (--bundle / --json)
 
@@ -588,8 +644,10 @@ CAST OPTIONS:
         --monitor                Capture full monitor via Wayland ScreenCast portal (default)
         --window                 Capture single application window via Wayland ScreenCast portal
         --virtual <WxH[@Hz]>     Create virtual extended display (e.g. 1920x1080@60)
+        --audio-only             Stream lossless audio only (no screen capture or video encoder)
         --audio-app <TARGET>     Per-app audio isolation: <name>, <pid>, or 'none' (default: system mix)
-        --fps <N>                Target frame rate 1..60 (default: 60)
+    -q, --quality <PRESET>       Quality preset: 'auto' (default), '1080p60', '1080p30', '720p60'
+        --fps <N>                Target frame rate 1..60 (default: 60, or preset FPS)
         --encoder <BACKEND>      Encoder preference: 'auto' (default), 'vaapi', 'openh264', 'x264', 'nvenc'
     -d, --duration-secs <N>      Optional stream duration in seconds (default: until Ctrl-C)
         --no-restore-token       Force interactive Wayland portal picker (ignore saved restore_token)
@@ -633,13 +691,40 @@ fn validate_cli_target_device(dev: DiscoveredDevice) -> Result<DiscoveredDevice,
 fn select_auto_discovered_target(
     devices: Vec<DiscoveredDevice>,
 ) -> Result<DiscoveredDevice, String> {
-    devices
-        .into_iter()
-        .find(DiscoveredDevice::is_supported_screen_receiver)
-        .ok_or_else(|| {
-            "no supported screen-mirroring receiver discovered via mDNS (macOS computers are excluded); pass --target <IP[:PORT]>"
-                .to_string()
-        })
+    select_auto_discovered_target_for_mode(devices, false)
+}
+
+fn select_auto_discovered_target_for_mode(
+    devices: Vec<DiscoveredDevice>,
+    audio_only: bool,
+) -> Result<DiscoveredDevice, String> {
+    if audio_only {
+        if let Some(speaker) = devices.iter().find(|d| d.is_audio_only()).cloned() {
+            return Ok(speaker);
+        }
+        return devices
+            .into_iter()
+            .find(DiscoveredDevice::is_supported_audio_receiver)
+            .ok_or_else(|| {
+                "no supported audio receiver discovered via mDNS (macOS computers are excluded); pass --target <IP[:PORT]>"
+                    .to_string()
+            });
+    }
+
+    if let Some(display) = devices
+        .iter()
+        .find(|d| d.is_supported_screen_receiver())
+        .cloned()
+    {
+        return Ok(display);
+    }
+    if let Some(speaker) = devices.into_iter().find(DiscoveredDevice::is_audio_only) {
+        return Ok(speaker);
+    }
+    Err(
+        "no supported screen-mirroring or audio receiver discovered via mDNS (macOS computers are excluded); pass --target <IP[:PORT]>"
+            .to_string(),
+    )
 }
 
 fn is_mac_id(id: &str) -> bool {
@@ -748,6 +833,7 @@ fn merge_richer_device(dst: &mut DiscoveredDevice, src: &DiscoveredDevice) {
     };
 
     let chosen_port = if (dst.port == 0 && src.port != 0)
+        || (dst.port == 5000 && src.port == DEFAULT_AIRPLAY_PORT)
         || (!dst.can_screen_mirror() && src.can_screen_mirror() && src.port != 0)
     {
         src.port
@@ -808,7 +894,7 @@ fn combine_cli_discovery_backends(
             return Err(format!("mDNS: {e_mdns}; Avahi: {e_avahi}"));
         }
     };
-    merged.retain(|d| !d.is_macos_receiver());
+    retain_supported_receivers(&mut merged);
     Ok(merged)
 }
 
@@ -837,16 +923,18 @@ async fn run_discover_async(
 }
 
 fn filter_cli_discovered_devices(
-    devices: Vec<DiscoveredDevice>,
+    mut devices: Vec<DiscoveredDevice>,
     direct_ip: Option<&str>,
 ) -> Vec<DiscoveredDevice> {
+    if direct_ip.is_none() {
+        retain_supported_receivers(&mut devices);
+        return devices;
+    }
     devices
         .into_iter()
         .filter(|d| {
-            if direct_ip.is_none()
-                || d.discovery_source == throwbeam_core::DiscoverySource::MdnsMulticast
-            {
-                !d.is_macos_receiver()
+            if d.discovery_source == throwbeam_core::DiscoverySource::MdnsMulticast {
+                d.is_supported_receiver()
             } else {
                 true
             }
@@ -977,7 +1065,7 @@ fn run() -> anyhow::Result<ExitCode> {
                     if json_output {
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&devices)
+                            format_discovered_devices_json(&devices)
                                 .context("failed to serialize devices JSON")?
                         );
                     } else {
@@ -1102,6 +1190,8 @@ fn run() -> anyhow::Result<ExitCode> {
             capture_mode,
             audio_app,
             fps,
+            quality,
+            audio_only,
             encoder,
             duration_secs,
             pin,
@@ -1120,6 +1210,8 @@ fn run() -> anyhow::Result<ExitCode> {
                 capture_mode,
                 audio_app,
                 fps,
+                quality,
+                audio_only,
                 encoder,
                 duration_secs,
                 pin,
@@ -1195,6 +1287,13 @@ fn parse_audio_app_selector(audio_app: Option<&str>) -> Option<AudioIsolationTar
 }
 
 async fn resolve_target_device_async(target: Option<&str>) -> Result<DiscoveredDevice, String> {
+    resolve_target_device_for_mode_async(target, false).await
+}
+
+async fn resolve_target_device_for_mode_async(
+    target: Option<&str>,
+    audio_only: bool,
+) -> Result<DiscoveredDevice, String> {
     if let Some(addr) = target {
         let dev = probe_direct_ip_async(addr, Duration::from_secs(3))
             .await
@@ -1205,7 +1304,11 @@ async fn resolve_target_device_async(target: Option<&str>) -> Result<DiscoveredD
     let devices = discover_receivers_combined_async(Duration::from_millis(2500))
         .await
         .map_err(|e| format!("discovery failed: {e}"))?;
-    let mut dev = select_auto_discovered_target(devices)?;
+    let mut dev = if audio_only {
+        select_auto_discovered_target_for_mode(devices, true)?
+    } else {
+        select_auto_discovered_target(devices)?
+    };
     if dev.realtime_audio_formats == 0 {
         let addr_str = format!("{}:{}", dev.ip, dev.port);
         if let Ok(probed) = probe_direct_ip_async(&addr_str, Duration::from_millis(600)).await {
@@ -1213,6 +1316,25 @@ async fn resolve_target_device_async(target: Option<&str>) -> Result<DiscoveredD
         }
     }
     Ok(dev)
+}
+
+fn format_cli_timing_status(session: &AirPlay2Session) -> String {
+    let proto = session
+        .active_timing_protocol()
+        .map_or("Syncing", TimingProtocol::label);
+    let mode_detail = match session.timing_mode() {
+        Some(TimingMode::PtpConfirmed) => "PTP (confirmed)",
+        Some(TimingMode::Ptp) => "PTP",
+        Some(TimingMode::NtpFallback) => "NTP fallback",
+        Some(TimingMode::Ntp) => "NTP",
+        None => proto,
+    };
+    match session.timing_fallback_reason() {
+        Some(reason) if !matches!(reason, TimingFallbackReason::PrimaryConfigured) => {
+            format!("{mode_detail} [{}]", reason.description())
+        }
+        _ => mode_detail.to_string(),
+    }
 }
 
 struct CliConnectedHandshake {
@@ -1224,12 +1346,15 @@ struct CliConnectedHandshake {
     video_data_port: u16,
     #[allow(dead_code)]
     fell_back_to_ptp: bool,
+    #[allow(dead_code)]
+    fell_back_to_ntp: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn connect_and_drive_cli_handshake<FPin, PinFut>(
     device: &DiscoveredDevice,
     initial_auth: AirPlay2Auth,
+    stream_mode: SessionStreamMode,
     initial_timing_pref: TimingProtocolPreference,
     source_width: u32,
     source_height: u32,
@@ -1247,6 +1372,7 @@ where
     let mut current_auth = initial_auth;
     let mut attempt_timing = initial_timing_pref;
     let mut fell_back_to_ptp = false;
+    let mut fell_back_to_ntp = false;
     let idle_notify = tokio::sync::Notify::new();
 
     'attempt: loop {
@@ -1256,8 +1382,9 @@ where
             return Err("Connection timed out waiting for receiver handshake".to_string());
         }
 
-        let mut session_cfg = AirPlay2SessionConfig::new(device.clone(), current_auth.clone());
-        session_cfg.timing_protocol = attempt_timing;
+        let mut session_cfg = AirPlay2SessionConfig::new(device.clone(), current_auth.clone())
+            .with_stream_mode(stream_mode)
+            .with_timing_protocol(attempt_timing);
         session_cfg.source_width = source_width;
         session_cfg.source_height = source_height;
         session_cfg.paired_at_unix = current_unix_secs();
@@ -1298,10 +1425,23 @@ where
                     && !budget.remaining_outer(now).is_zero()
                 {
                     println!(
-                            "[ThrowBeam] NTP handshake connect timed out ({e}); retrying once with PTP timing..."
-                        );
+                        "[ThrowBeam] NTP handshake connect timed out ({e}); retrying once with PTP timing..."
+                    );
                     fell_back_to_ptp = true;
                     attempt_timing = TimingProtocolPreference::PtpOnly;
+                    budget.reset_attempt(tokio::time::Instant::now());
+                    continue 'attempt;
+                }
+                if is_handshake_timeout_error(&e)
+                    && attempt_timing == TimingProtocolPreference::PtpWithNtpFallback
+                    && can_fallback_to_ntp(attempt_timing, fell_back_to_ntp)
+                    && !budget.remaining_outer(now).is_zero()
+                {
+                    println!(
+                        "[ThrowBeam] PTP handshake connect timed out ({e}); retrying once with NTP timing fallback..."
+                    );
+                    fell_back_to_ntp = true;
+                    attempt_timing = TimingProtocolPreference::NtpOnly;
                     budget.reset_attempt(tokio::time::Instant::now());
                     continue 'attempt;
                 }
@@ -1318,11 +1458,23 @@ where
                 ) && !budget.remaining_outer(now).is_zero()
                 {
                     println!(
-                            "[ThrowBeam] NTP handshake connect stalled after {:.1}s (0 NTP responses); retrying once with PTP timing...",
-                            timeouts.ntp_stall_fallback.as_secs_f32()
-                        );
+                        "[ThrowBeam] NTP handshake connect stalled after {:.1}s (0 NTP responses); retrying once with PTP timing...",
+                        timeouts.ntp_stall_fallback.as_secs_f32()
+                    );
                     fell_back_to_ptp = true;
                     attempt_timing = TimingProtocolPreference::PtpOnly;
+                    budget.reset_attempt(tokio::time::Instant::now());
+                    continue 'attempt;
+                }
+                if attempt_timing == TimingProtocolPreference::PtpWithNtpFallback
+                    && can_fallback_to_ntp(attempt_timing, fell_back_to_ntp)
+                    && !budget.remaining_outer(now).is_zero()
+                {
+                    println!(
+                        "[ThrowBeam] PTP handshake connect stalled; retrying once with NTP timing fallback..."
+                    );
+                    fell_back_to_ntp = true;
+                    attempt_timing = TimingProtocolPreference::NtpOnly;
                     budget.reset_attempt(tokio::time::Instant::now());
                     continue 'attempt;
                 }
@@ -1374,6 +1526,12 @@ where
                 video_data_port,
             )) = ready_info
             {
+                let protocol_fell_back_to_ntp = fell_back_to_ntp
+                    || client.protocol().timing_mode() == Some(TimingMode::NtpFallback)
+                    || client
+                        .protocol()
+                        .timing_fallback_reason()
+                        .is_some_and(|r| !matches!(r, TimingFallbackReason::PrimaryConfigured));
                 return Ok(CliConnectedHandshake {
                     client,
                     video_cipher,
@@ -1382,6 +1540,7 @@ where
                     audio_control_port,
                     video_data_port,
                     fell_back_to_ptp,
+                    fell_back_to_ntp: protocol_fell_back_to_ntp,
                 });
             }
 
@@ -1528,6 +1687,20 @@ where
                         budget.reset_attempt(tokio::time::Instant::now());
                         continue 'attempt;
                     }
+                    if is_handshake_timeout_error(&e)
+                        && attempt_timing == TimingProtocolPreference::PtpWithNtpFallback
+                        && can_fallback_to_ntp(attempt_timing, fell_back_to_ntp)
+                        && !budget.remaining_outer(now).is_zero()
+                    {
+                        println!(
+                            "[ThrowBeam] PTP timing handshake timed out ({e}); retrying once with NTP timing fallback..."
+                        );
+                        best_effort_teardown(&mut client, timeouts.fallback_teardown).await;
+                        fell_back_to_ntp = true;
+                        attempt_timing = TimingProtocolPreference::NtpOnly;
+                        budget.reset_attempt(tokio::time::Instant::now());
+                        continue 'attempt;
+                    }
                     return Err(format!("Session handshake failed: {e}"));
                 }
                 Err(_elapsed) => {
@@ -1555,6 +1728,19 @@ where
                         );
                         fell_back_to_ptp = true;
                         attempt_timing = TimingProtocolPreference::PtpOnly;
+                        budget.reset_attempt(tokio::time::Instant::now());
+                        continue 'attempt;
+                    }
+                    if attempt_timing == TimingProtocolPreference::PtpWithNtpFallback
+                        && can_fallback_to_ntp(attempt_timing, fell_back_to_ntp)
+                        && !budget.remaining_outer(now).is_zero()
+                    {
+                        println!(
+                            "[ThrowBeam] PTP timing handshake stalled; retrying once with NTP timing fallback..."
+                        );
+                        best_effort_teardown(&mut client, timeouts.fallback_teardown).await;
+                        fell_back_to_ntp = true;
+                        attempt_timing = TimingProtocolPreference::NtpOnly;
                         budget.reset_attempt(tokio::time::Instant::now());
                         continue 'attempt;
                     }
@@ -1875,6 +2061,7 @@ async fn run_test_pattern_async(
     let connected = match connect_and_drive_cli_handshake(
         &device,
         auth,
+        SessionStreamMode::VideoAndAudio,
         initial_timing_pref,
         first.width,
         first.height,
@@ -2158,6 +2345,8 @@ async fn run_cast_async(
     capture_mode: CaptureTargetMode,
     audio_app: Option<String>,
     fps: u32,
+    quality: StreamQualityPreset,
+    audio_only: bool,
     encoder: EncoderPreference,
     duration_secs: Option<u64>,
     pin: Option<String>,
@@ -2187,7 +2376,7 @@ async fn run_cast_async(
     let device = if let Some(ref demo) = demo_receiver {
         demo.discovered_device()
     } else {
-        match resolve_target_device_async(target.as_deref()).await {
+        match resolve_target_device_for_mode_async(target.as_deref(), audio_only).await {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("Error: {e}");
@@ -2196,16 +2385,41 @@ async fn run_cast_async(
         }
     };
 
+    let effective_audio_only = audio_only || device.is_audio_only();
+    let stream_mode = if effective_audio_only {
+        SessionStreamMode::AudioOnly
+    } else {
+        SessionStreamMode::VideoAndAudio
+    };
+
     println!(
-        "[ThrowBeam] Target: '{}' ({}) at {}:{} | id={} | statusFlags=0x{:X} | keepAliveStatsBody={}",
+        "[ThrowBeam] Target: '{}' ({}) at {}:{} | id={} | capability={} | statusFlags=0x{:X} | keepAliveStatsBody={}",
         device.name,
         device.model,
         device.ip,
         device.port,
         device.id,
+        device.receiver_kind().label(),
         device.status_flags.bits(),
         device.keep_alive_send_stats_as_body
     );
+    if !audio_only && device.is_audio_only() {
+        println!(
+            "[ThrowBeam] Target '{}' is an audio-only receiver; automatically selecting audio-only mode (no screen capture).",
+            device.name
+        );
+    }
+
+    let audio_target = parse_audio_app_selector(audio_app.as_deref());
+    if effective_audio_only && audio_target.is_none() {
+        eprintln!(
+            "Error: audio-only casting requires an audio source (cannot combine with '--audio-app none')"
+        );
+        if let Some(demo) = demo_receiver {
+            demo.shutdown().await;
+        }
+        return Ok(ExitCode::from(2));
+    }
 
     let vault_path = cred_file
         .map(PathBuf::from)
@@ -2244,53 +2458,97 @@ async fn run_cast_async(
     let client_epoch = tokio::time::Instant::now();
     let clock_base = Arc::new(MonotonicClockBase::now());
 
-    let audio_target = parse_audio_app_selector(audio_app.as_deref());
     let target_audio_sr = device.preferred_realtime_sample_rate();
     let virtual_sink_description = {
         let trimmed = device.name.trim();
         (!trimmed.is_empty()).then(|| format!("ThrowBeam ({trimmed})"))
     };
-    let pipeline_cfg = LinuxCastPipelineConfig {
-        capture_mode,
-        audio_target: audio_target.clone(),
-        audio_sample_rate: target_audio_sr,
-        encoder_preference: encoder,
-        fps,
-        static_keepalive_interval: Duration::from_millis(100),
-        override_canvas: None,
-        use_restore_token: !no_restore_token,
-        virtual_sink_description,
-    };
 
-    println!(
-        "[ThrowBeam] Starting Linux capture pipeline (encoder={encoder:?}, fps={fps}, audio={:?}, rate={target_audio_sr} Hz)...",
-        audio_target
-    );
-    let mut pipeline =
-        match LinuxCastPipeline::start(pipeline_cfg, None, Arc::clone(&clock_base)).await {
+    let mut pipeline = if effective_audio_only {
+        let standalone_cfg = match (audio_app.as_deref(), audio_target.clone()) {
+            (Some(_), Some(target)) => {
+                StandaloneAudioCaptureConfig::for_target(target, virtual_sink_description.clone())
+                    .with_sample_rate(target_audio_sr)
+            }
+            _ => StandaloneAudioCaptureConfig::default_sink_monitor()
+                .with_sample_rate(target_audio_sr),
+        };
+        println!(
+            "[ThrowBeam] Starting standalone PipeWire audio-only pipeline (rate={target_audio_sr} Hz, audio={:?}, portal=bypassed)...",
+            audio_target
+        );
+        match LinuxCastPipeline::start_audio_only(standalone_cfg, Arc::clone(&clock_base)).await {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[ThrowBeam] Failed to start audio-only capture pipeline: {e}");
+                if let Some(demo) = demo_receiver {
+                    demo.shutdown().await;
+                }
+                return Ok(ExitCode::from(1));
+            }
+        }
+    } else {
+        let pipeline_cfg = LinuxCastPipelineConfig {
+            capture_mode,
+            audio_target: audio_target.clone(),
+            audio_sample_rate: target_audio_sr,
+            encoder_preference: encoder,
+            fps,
+            static_keepalive_interval: Duration::from_millis(100),
+            override_canvas: None,
+            use_restore_token: !no_restore_token,
+            virtual_sink_description,
+        };
+        let pipeline_opts =
+            LinuxCastPipelineOptions::with_quality(pipeline_cfg, quality).with_explicit_fps(true);
+
+        println!(
+            "[ThrowBeam] Starting Linux capture pipeline (quality={}, encoder={encoder:?}, fps={fps}, audio={:?}, rate={target_audio_sr} Hz)...",
+            quality.as_str(),
+            audio_target
+        );
+        match LinuxCastPipeline::start_with_options(pipeline_opts, None, Arc::clone(&clock_base))
+            .await
+        {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("[ThrowBeam] Failed to start capture/encode pipeline: {e}");
+                if let Some(demo) = demo_receiver {
+                    demo.shutdown().await;
+                }
                 return Ok(ExitCode::from(1));
             }
-        };
+        }
+    };
 
     let (canvas_w, canvas_h) = pipeline.canvas_dimensions();
-    println!(
-        "[ThrowBeam] Capture pipeline ready: backend={:?} | canvas={}x{}",
-        pipeline.backend(),
-        canvas_w,
-        canvas_h
-    );
+    if effective_audio_only {
+        println!(
+            "[ThrowBeam] Audio-only pipeline ready: mode=AudioOnly | rate={} Hz | silence_pacing={}",
+            pipeline.audio_sample_rate(),
+            pipeline.uses_silence_pacing()
+        );
+    } else {
+        println!(
+            "[ThrowBeam] Capture pipeline ready: backend={:?} ({}) | canvas={}x{} @ {} fps | quality={} | initial_bitrate={:.2} Mbps",
+            pipeline.backend(),
+            pipeline.encoder_label(),
+            canvas_w,
+            canvas_h,
+            pipeline.fps(),
+            pipeline.quality_preset().as_str(),
+            pipeline.current_bitrate_bps() as f64 / 1_000_000.0
+        );
+    }
 
     let initial_timing_pref = TimingProtocolPreference::from_env();
 
     // Drive handshake to StreamingReady via pure sans-I/O TokioAirPlay2Client with automatic
-    // 3.5 s NTP -> PTP stall fallback (when supported & 0 NTP responses) and 15 s outer timeout
-    // (excluding interactive PIN entry).
+    // timing fallback (NTP <-> PTP) and 15 s outer timeout (excluding interactive PIN entry).
     let connected = match connect_and_drive_cli_handshake(
         &device,
         auth,
+        stream_mode,
         initial_timing_pref,
         canvas_w,
         canvas_h,
@@ -2329,17 +2587,30 @@ async fn run_cast_async(
     };
 
     let mut client = connected.client;
-    println!(
-        "[ThrowBeam] Session ACTIVE (sans-I/O Tokio)! cipher={} | audio={} | clockID=0x{:016X} | timing={:?} | eventPort={} | audioDataPort={} | audioCtrlPort={} | videoDataPort={}",
-        connected.video_cipher.as_str(),
-        client.protocol().negotiated_audio_codec().label(tv_boost),
-        client.protocol().clock_id(),
-        client.protocol().timing_mode(),
-        connected.event_port,
-        connected.audio_data_port,
-        connected.audio_control_port,
-        connected.video_data_port
-    );
+    let timing_summary = format_cli_timing_status(client.protocol());
+    if effective_audio_only {
+        println!(
+            "[ThrowBeam] Session ACTIVE (sans-I/O Tokio, Audio Only)! audio={} | clockID=0x{:016X} | timing={} | eventPort={} | audioDataPort={} | audioCtrlPort={}",
+            client.protocol().negotiated_audio_codec().label(tv_boost),
+            client.protocol().clock_id(),
+            timing_summary,
+            connected.event_port,
+            connected.audio_data_port,
+            connected.audio_control_port
+        );
+    } else {
+        println!(
+            "[ThrowBeam] Session ACTIVE (sans-I/O Tokio)! cipher={} | audio={} | clockID=0x{:016X} | timing={} | eventPort={} | audioDataPort={} | audioCtrlPort={} | videoDataPort={}",
+            connected.video_cipher.as_str(),
+            client.protocol().negotiated_audio_codec().label(tv_boost),
+            client.protocol().clock_id(),
+            timing_summary,
+            connected.event_port,
+            connected.audio_data_port,
+            connected.audio_control_port,
+            connected.video_data_port
+        );
+    }
 
     // Reconcile PipeWire audio capture rate if receiver fell back from 48 kHz -> 44.1 kHz
     let negotiated_sr = client.protocol().audio_sample_rate();
@@ -2354,23 +2625,40 @@ async fn run_cast_async(
     // Drain any stale pre-`StreamingReady` audio/video frames accumulated during RTSP + cipher
     // probing and force an immediate IDR keyframe (pairing `CodecData` with that IDR's `pts_ns`).
     pipeline.reset_for_streaming_start();
-    let mut awaiting_idr = true;
+    let mut cached_wifi = WifiLinkMetrics::read_from_proc();
+    pipeline.telemetry().record_wifi(&cached_wifi);
+    if !effective_audio_only {
+        let initial_sample = AdaptiveBitrateSample {
+            transport: SinkTransportStats::default(),
+            rtt_us: None,
+            wifi_signal_dbm: cached_wifi.has_wifi.then_some(cached_wifi.signal_dbm),
+            wifi_link_quality: cached_wifi.has_wifi.then_some(cached_wifi.link_quality),
+            dropped_video_frames: 0,
+            send_queue_depth: 0,
+            send_queue_capacity: 15,
+        };
+        pipeline.sync_abr_baseline(client.now_ns(), &initial_sample);
+    }
+    let mut awaiting_idr = !effective_audio_only;
     let mut last_sent_avcc: Option<Vec<u8>> = None;
     let mut seen_avcc_gen = 0u64;
 
     // Cooperative Ctrl-C handler that never cancels an in-flight TCP write inside flush_outputs()
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_sig = Arc::clone(&shutdown);
-    let wake_on_ctrl_c = Arc::clone(pipeline.video_notify());
+    let wake_video_on_ctrl_c = Arc::clone(pipeline.video_notify());
+    let wake_audio_on_ctrl_c = Arc::clone(pipeline.audio_notify());
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             shutdown_sig.store(true, Ordering::Release);
-            wake_on_ctrl_c.notify_one();
+            wake_audio_on_ctrl_c.notify_one();
+            wake_video_on_ctrl_c.notify_one();
         }
     });
 
     let start_instant = tokio::time::Instant::now();
     let end_deadline = duration_secs.map(|s| start_instant + Duration::from_secs(s));
+    let mut next_abr_at = start_instant + Duration::from_millis(500);
     let mut next_log_at = start_instant + Duration::from_secs(2);
     let telemetry = Arc::clone(pipeline.telemetry());
     let mut local_rng = OsRng;
@@ -2380,8 +2668,10 @@ async fn run_cast_async(
         for ev in events {
             match ev {
                 SessionEvent::TimingNegotiated { mode, clock_id } => {
+                    let proto = TimingProtocol::from_timing_mode(mode);
                     println!(
-                        "[ThrowBeam] Timing mode updated: {mode:?} (clockID=0x{clock_id:016X})"
+                        "[ThrowBeam] Timing protocol updated: {} ({mode:?}, clockID=0x{clock_id:016X})",
+                        proto.label()
                     );
                 }
                 SessionEvent::Torndown => {
@@ -2393,7 +2683,11 @@ async fn run_cast_async(
         }
     };
 
-    println!("[ThrowBeam] Streaming live capture... Press Ctrl-C to stop.");
+    if effective_audio_only {
+        println!("[ThrowBeam] Streaming live lossless audio... Press Ctrl-C to stop.");
+    } else {
+        println!("[ThrowBeam] Streaming live capture... Press Ctrl-C to stop.");
+    }
 
     while !shutdown.load(Ordering::Acquire) {
         if let Some(end) = end_deadline {
@@ -2461,151 +2755,195 @@ async fn run_cast_async(
         }
 
         // 2. Drain encoded AVCC video frames zero-copy in strict encode order via non-blocking
-        //    `flush_outputs_realtime()` so `VideoTcp` backpressure NEVER head-of-line blocks `AudioDataUdp`.
-        if !client.has_pending_video_tx() {
-            throwbeam_core::consume_notify_permit(pipeline.video_notify());
-        }
-        let (_trimmed, needs_kf) = pipeline.video_ring().trim_for_low_latency(4, 12);
-        if needs_kf {
-            pipeline.request_keyframe();
-            awaiting_idr = true;
-        }
-        let mut video_enqueued = 0usize;
-        while video_enqueued < 4 && !client.has_pending_video_tx() {
-            let now = client.now_ns();
-            let popped_res = pipeline.video_ring().pop_with_slice(|desc, avcc_slice| {
-                if awaiting_idr && !desc.is_keyframe {
-                    return Ok(false);
-                }
-                awaiting_idr = false;
-                if desc.width > 0 && desc.height > 0 {
-                    client
-                        .protocol_mut()
-                        .set_source_dimensions(desc.width, desc.height);
-                }
-                if desc.is_keyframe {
-                    if let Some(avcc) = pipeline.latest_avcc_if_changed(&mut seen_avcc_gen) {
-                        last_sent_avcc = Some(avcc);
-                    } else if last_sent_avcc.is_none() {
-                        last_sent_avcc = pipeline.latest_avcc_record();
+        //    `flush_outputs_realtime()` (bypassed entirely in audio-only mode).
+        if !effective_audio_only {
+            if !client.has_pending_video_tx() {
+                throwbeam_core::consume_notify_permit(pipeline.video_notify());
+            }
+            let (_trimmed, needs_kf) = pipeline.video_ring().trim_for_low_latency(4, 12);
+            if needs_kf {
+                pipeline.request_keyframe();
+                awaiting_idr = true;
+            }
+            let mut video_enqueued = 0usize;
+            while video_enqueued < 4 && !client.has_pending_video_tx() {
+                let now = client.now_ns();
+                let popped_res = pipeline.video_ring().pop_with_slice(|desc, avcc_slice| {
+                    if awaiting_idr && !desc.is_keyframe {
+                        return Ok(false);
                     }
-                    if let Some(avcc) = last_sent_avcc.as_deref() {
+                    awaiting_idr = false;
+                    if desc.width > 0 && desc.height > 0 {
                         client
                             .protocol_mut()
-                            .send_codec_data_for_pts(now, desc.pts_ns, avcc)?;
+                            .set_source_dimensions(desc.width, desc.height);
                     }
-                }
-                client
-                    .protocol_mut()
-                    .handle_input(
-                        now,
-                        throwbeam_core::ProtocolInput::EnqueueVideoFrame {
-                            payload: avcc_slice,
-                            is_keyframe: desc.is_keyframe,
-                            pts_ns: desc.pts_ns,
-                            width: desc.width,
-                            height: desc.height,
-                        },
-                        &mut local_rng,
-                    )
-                    .map(|()| true)
-            });
-            match popped_res {
-                Some(Ok(true)) => {
-                    video_enqueued += 1;
-                    match client.flush_outputs_realtime().await {
-                        Ok(events) => {
-                            if !events.is_empty() {
-                                handle_cli_events(events, &shutdown);
-                                if shutdown.load(Ordering::Acquire) {
-                                    break;
+                    if desc.is_keyframe {
+                        if let Some(avcc) = pipeline.latest_avcc_if_changed(&mut seen_avcc_gen) {
+                            last_sent_avcc = Some(avcc);
+                        } else if last_sent_avcc.is_none() {
+                            last_sent_avcc = pipeline.latest_avcc_record();
+                        }
+                        if let Some(avcc) = last_sent_avcc.as_deref() {
+                            client.protocol_mut().send_codec_data_for_pts(
+                                now,
+                                desc.pts_ns,
+                                avcc,
+                            )?;
+                        }
+                    }
+                    client
+                        .protocol_mut()
+                        .handle_input(
+                            now,
+                            throwbeam_core::ProtocolInput::EnqueueVideoFrame {
+                                payload: avcc_slice,
+                                is_keyframe: desc.is_keyframe,
+                                pts_ns: desc.pts_ns,
+                                width: desc.width,
+                                height: desc.height,
+                            },
+                            &mut local_rng,
+                        )
+                        .map(|()| true)
+                });
+                match popped_res {
+                    Some(Ok(true)) => {
+                        video_enqueued += 1;
+                        match client.flush_outputs_realtime().await {
+                            Ok(events) => {
+                                if !events.is_empty() {
+                                    handle_cli_events(events, &shutdown);
+                                    if shutdown.load(Ordering::Acquire) {
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        Err(e) => {
-                            eprintln!("[ThrowBeam] Video send error: {e}");
-                            shutdown.store(true, Ordering::Release);
-                            break;
-                        }
-                    }
-                    if !pipeline.audio_ring().is_empty() && !shutdown.load(Ordering::Acquire) {
-                        if pipeline.audio_ring().len() > 24 {
-                            let dropped = pipeline.audio_ring().trim_oldest_keeping(8);
-                            if dropped > 0 {
-                                client.protocol_mut().notify_audio_frames_dropped(dropped);
-                            }
-                        }
-                        audio_batch.clear();
-                        while audio_batch.len() < 32 {
-                            let Some(af) = pipeline.audio_ring().try_pop() else {
-                                break;
-                            };
-                            audio_batch.push(af);
-                        }
-                        let inter_a = audio_batch.len();
-                        let inter_frame_ns = client.protocol().audio_frame_duration_ns();
-                        let now_a = client.now_ns();
-                        for (idx, af) in audio_batch.drain(..).enumerate() {
-                            let rem_after = (inter_a - 1 - idx) as u64;
-                            let frame_now_ns =
-                                now_a.saturating_sub(rem_after.saturating_mul(inter_frame_ns));
-                            if let Err(e) = client.protocol_mut().handle_input(
-                                frame_now_ns,
-                                throwbeam_core::ProtocolInput::EnqueueAudioFrame {
-                                    payload: &af.payload,
-                                    is_pcm_s16le: af.format == AudioFormat::PcmS16Le,
-                                },
-                                &mut local_rng,
-                            ) {
-                                eprintln!("[ThrowBeam] Audio framing error: {e}");
+                            Err(e) => {
+                                eprintln!("[ThrowBeam] Video send error: {e}");
                                 shutdown.store(true, Ordering::Release);
                                 break;
                             }
                         }
-                        if inter_a > 0 && !shutdown.load(Ordering::Acquire) {
-                            match client.flush_outputs_realtime().await {
-                                Ok(evs) => {
-                                    if !evs.is_empty() {
-                                        handle_cli_events(evs, &shutdown);
-                                    }
+                        if !pipeline.audio_ring().is_empty() && !shutdown.load(Ordering::Acquire) {
+                            if pipeline.audio_ring().len() > 24 {
+                                let dropped = pipeline.audio_ring().trim_oldest_keeping(8);
+                                if dropped > 0 {
+                                    client.protocol_mut().notify_audio_frames_dropped(dropped);
                                 }
-                                Err(e) => {
-                                    eprintln!("[ThrowBeam] Audio send error: {e}");
+                            }
+                            audio_batch.clear();
+                            while audio_batch.len() < 32 {
+                                let Some(af) = pipeline.audio_ring().try_pop() else {
+                                    break;
+                                };
+                                audio_batch.push(af);
+                            }
+                            let inter_a = audio_batch.len();
+                            let inter_frame_ns = client.protocol().audio_frame_duration_ns();
+                            let now_a = client.now_ns();
+                            for (idx, af) in audio_batch.drain(..).enumerate() {
+                                let rem_after = (inter_a - 1 - idx) as u64;
+                                let frame_now_ns =
+                                    now_a.saturating_sub(rem_after.saturating_mul(inter_frame_ns));
+                                if let Err(e) = client.protocol_mut().handle_input(
+                                    frame_now_ns,
+                                    throwbeam_core::ProtocolInput::EnqueueAudioFrame {
+                                        payload: &af.payload,
+                                        is_pcm_s16le: af.format == AudioFormat::PcmS16Le,
+                                    },
+                                    &mut local_rng,
+                                ) {
+                                    eprintln!("[ThrowBeam] Audio framing error: {e}");
                                     shutdown.store(true, Ordering::Release);
                                     break;
                                 }
                             }
+                            if inter_a > 0 && !shutdown.load(Ordering::Acquire) {
+                                match client.flush_outputs_realtime().await {
+                                    Ok(evs) => {
+                                        if !evs.is_empty() {
+                                            handle_cli_events(evs, &shutdown);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[ThrowBeam] Audio send error: {e}");
+                                        shutdown.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
+                    Some(Ok(false)) => {
+                        pipeline.request_keyframe();
+                    }
+                    Some(Err(e)) => {
+                        eprintln!("[ThrowBeam] Video frame framing error: {e}");
+                        shutdown.store(true, Ordering::Release);
+                        break;
+                    }
+                    None => break,
                 }
-                Some(Ok(false)) => {
-                    pipeline.request_keyframe();
-                }
-                Some(Err(e)) => {
-                    eprintln!("[ThrowBeam] Video frame framing error: {e}");
-                    shutdown.store(true, Ordering::Release);
-                    break;
-                }
-                None => break,
             }
-        }
-        if !pipeline.video_ring().is_empty()
-            && !client.has_pending_video_tx()
-            && !shutdown.load(Ordering::Acquire)
-        {
-            pipeline.video_notify().notify_one();
+            if !pipeline.video_ring().is_empty()
+                && !client.has_pending_video_tx()
+                && !shutdown.load(Ordering::Acquire)
+            {
+                pipeline.video_notify().notify_one();
+            }
         }
 
         if shutdown.load(Ordering::Acquire) {
             break;
         }
 
-        // 3. Periodic 2-second telemetry log & EngineTelemetry sync
+        // 3. Closed-loop Adaptive Bitrate (ABR) tick at 2 Hz (`500 ms`) in video mode
         let now_inst = tokio::time::Instant::now();
-        if now_inst >= next_log_at {
+        if !effective_audio_only && now_inst >= next_abr_at {
             let v_stats = client.protocol().video_stats();
             let a_stats = client.protocol().audio_stats();
             let fb_count = client.protocol().rtsp().map_or(0, |r| r.feedback_count());
+            let sample = AdaptiveBitrateSample {
+                transport: SinkTransportStats {
+                    video_frames_sent: v_stats.frames_sent,
+                    video_keyframes_sent: v_stats.keyframes_sent,
+                    video_bytes_sent: v_stats.bytes_sent,
+                    audio_packets_sent: a_stats.packets_sent,
+                    audio_nacks_received: a_stats.nacks_received,
+                    audio_retransmits_sent: a_stats.retransmits_sent,
+                    avg_write_latency_us: v_stats.avg_write_latency_us,
+                    heartbeats_sent: fb_count,
+                },
+                rtt_us: None,
+                wifi_signal_dbm: cached_wifi.has_wifi.then_some(cached_wifi.signal_dbm),
+                wifi_link_quality: cached_wifi.has_wifi.then_some(cached_wifi.link_quality),
+                dropped_video_frames: telemetry.ring_overruns.load(Ordering::Relaxed),
+                send_queue_depth: pipeline.video_ring().len() as u32,
+                send_queue_capacity: 15,
+            };
+            if let Some(new_bps) = pipeline.observe_transport_stats(client.now_ns(), &sample) {
+                let abr_state = pipeline.abr_state();
+                println!(
+                    "[ThrowBeam] ABR adjusted bitrate -> {:.2} Mbps (preset={}, congestion={}, adjustments={})",
+                    new_bps as f64 / 1_000_000.0,
+                    abr_state.preset.as_str(),
+                    abr_state.congestion_level.as_str(),
+                    abr_state.adjustments_count
+                );
+            }
+            next_abr_at = now_inst + Duration::from_millis(500);
+        }
+
+        // 4. Periodic 2-second telemetry log & EngineTelemetry sync
+        if now_inst >= next_log_at {
+            cached_wifi = WifiLinkMetrics::read_from_proc();
+            telemetry.record_wifi(&cached_wifi);
+
+            let v_stats = client.protocol().video_stats();
+            let a_stats = client.protocol().audio_stats();
+            let fb_count = client.protocol().rtsp().map_or(0, |r| r.feedback_count());
+            let (audio_links, audio_peak) = pipeline.audio_links_and_peak();
             telemetry
                 .video_frames_sent
                 .store(v_stats.frames_sent, Ordering::Relaxed);
@@ -2624,29 +2962,59 @@ async fn run_cast_async(
             telemetry
                 .feedback_heartbeats_sent
                 .store(fb_count, Ordering::Relaxed);
+            telemetry
+                .audio_active_links
+                .store(audio_links, Ordering::Relaxed);
+            telemetry
+                .audio_peak_level_permille
+                .store(audio_peak, Ordering::Relaxed);
 
             let snap = telemetry.snapshot();
-            println!(
-                "[ThrowBeam] Live | {}x{} ({:?}) | v_frames={} (static_rep={}) enc_avg={}us | a_pkts={} nacks={} retx={} | feedback={} timing={:?} | overruns={}",
-                snap.canvas_width,
-                snap.canvas_height,
-                pipeline.backend(),
-                snap.video_frames_sent,
-                snap.static_keepalive_frames,
-                snap.avg_encode_latency_us,
-                snap.audio_packets_sent,
-                snap.audio_nacks_received,
-                snap.audio_retransmits_sent,
-                snap.feedback_heartbeats_sent,
-                client.protocol().timing_mode(),
-                snap.ring_overruns
-            );
+            let timing_str = format_cli_timing_status(client.protocol());
+            if effective_audio_only {
+                println!(
+                    "[ThrowBeam] Live [Audio Only] | audio={} ({} Hz) | a_pkts={} nacks={} retx={} silence_pad={} | feedback={} | timing={}",
+                    client.protocol().negotiated_audio_codec().label(tv_boost),
+                    pipeline.audio_sample_rate(),
+                    snap.audio_packets_sent,
+                    snap.audio_nacks_received,
+                    snap.audio_retransmits_sent,
+                    pipeline.audio_silence_frames_emitted(),
+                    snap.feedback_heartbeats_sent,
+                    timing_str
+                );
+            } else {
+                println!(
+                    "[ThrowBeam] Live | {}x{} ({:?}) | bitrate={:.2}/{:.2} Mbps (preset={}, abr={}, adj={}) | v_frames={} (static_rep={}) enc_avg={}us | a_pkts={} nacks={} retx={} | feedback={} | timing={} | overruns={}",
+                    snap.canvas_width,
+                    snap.canvas_height,
+                    pipeline.backend(),
+                    snap.current_bitrate_bps as f64 / 1_000_000.0,
+                    snap.target_bitrate_bps as f64 / 1_000_000.0,
+                    pipeline.quality_preset().as_str(),
+                    snap.congestion_level().as_str(),
+                    snap.abr_adjustments_count,
+                    snap.video_frames_sent,
+                    snap.static_keepalive_frames,
+                    snap.avg_encode_latency_us,
+                    snap.audio_packets_sent,
+                    snap.audio_nacks_received,
+                    snap.audio_retransmits_sent,
+                    snap.feedback_heartbeats_sent,
+                    timing_str,
+                    snap.ring_overruns
+                );
+            }
             next_log_at = now_inst + Duration::from_secs(2);
         }
 
+        let mut next_periodic = next_log_at;
+        if !effective_audio_only {
+            next_periodic = next_periodic.min(next_abr_at);
+        }
         let ext_deadline = match end_deadline {
-            Some(end) => Some(end.min(next_log_at)),
-            None => Some(next_log_at),
+            Some(end) => Some(end.min(next_periodic)),
+            None => Some(next_periodic),
         };
 
         match client
@@ -2658,20 +3026,7 @@ async fn run_cast_async(
             .await
         {
             Ok(ClientStepWake::Events(events)) => {
-                for ev in events {
-                    match ev {
-                        SessionEvent::TimingNegotiated { mode, clock_id } => {
-                            println!(
-                                "[ThrowBeam] Timing mode updated: {mode:?} (clockID=0x{clock_id:016X})"
-                            );
-                        }
-                        SessionEvent::Torndown => {
-                            println!("[ThrowBeam] Receiver ended session cleanly.");
-                            shutdown.store(true, Ordering::Release);
-                        }
-                        _ => {}
-                    }
-                }
+                handle_cli_events(events, &shutdown);
             }
             Ok(
                 ClientStepWake::AudioNotified
@@ -2685,12 +3040,14 @@ async fn run_cast_async(
         }
     }
 
-    println!("[ThrowBeam] Shutting down: sending Dual TEARDOWN...");
+    println!("[ThrowBeam] Shutting down: sending TEARDOWN...");
     best_effort_teardown(&mut client, Duration::from_secs(2)).await;
 
     let v_stats = client.protocol().video_stats();
     let a_stats = client.protocol().audio_stats();
+    let final_timing = format_cli_timing_status(client.protocol());
     let snap = telemetry.snapshot();
+    let silence_padded = pipeline.audio_silence_frames_emitted();
     pipeline.stop().await;
 
     if let Some(demo) = demo_receiver {
@@ -2707,17 +3064,31 @@ async fn run_cast_async(
         demo.shutdown().await;
     }
 
-    println!(
-        "[ThrowBeam] Cast shutdown complete! Summary: v_frames={}, v_bytes={}, static_repeats={}, enc_avg_us={}, a_pkts={}, nacks={}, retx={}, overruns={}",
-        v_stats.frames_sent,
-        v_stats.bytes_sent,
-        snap.static_keepalive_frames,
-        snap.avg_encode_latency_us,
-        a_stats.packets_sent,
-        a_stats.nacks_received,
-        a_stats.retransmits_sent,
-        snap.ring_overruns
-    );
+    if effective_audio_only {
+        println!(
+            "[ThrowBeam] Cast shutdown complete! Summary: mode=AudioOnly, a_pkts={}, nacks={}, retx={}, silence_pad={}, timing={}",
+            a_stats.packets_sent,
+            a_stats.nacks_received,
+            a_stats.retransmits_sent,
+            silence_padded,
+            final_timing
+        );
+    } else {
+        println!(
+            "[ThrowBeam] Cast shutdown complete! Summary: v_frames={}, v_bytes={}, static_repeats={}, enc_avg_us={}, bitrate_mbps={:.2}, abr_adj={}, a_pkts={}, nacks={}, retx={}, timing={}, overruns={}",
+            v_stats.frames_sent,
+            v_stats.bytes_sent,
+            snap.static_keepalive_frames,
+            snap.avg_encode_latency_us,
+            snap.current_bitrate_bps as f64 / 1_000_000.0,
+            snap.abr_adjustments_count,
+            a_stats.packets_sent,
+            a_stats.nacks_received,
+            a_stats.retransmits_sent,
+            final_timing,
+            snap.ring_overruns
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -2890,6 +3261,8 @@ mod tests {
                 },
                 audio_app: Some("firefox".to_string()),
                 fps: 60,
+                quality: StreamQualityPreset::Auto,
+                audio_only: false,
                 encoder: EncoderPreference::VaApi,
                 duration_secs: Some(15),
                 pin: None,
@@ -2913,6 +3286,8 @@ mod tests {
                 capture_mode: CaptureTargetMode::PrimaryMonitor { connector: None },
                 audio_app: None,
                 fps: 60,
+                quality: StreamQualityPreset::Auto,
+                audio_only: false,
                 encoder: EncoderPreference::Auto,
                 duration_secs: None,
                 pin: None,
@@ -2922,6 +3297,71 @@ mod tests {
                 tv_boost: false,
             }
         );
+
+        // --quality 1080p30 sets fps=30 unless --fps is explicitly supplied
+        let q30_args = vec![
+            "cast".to_string(),
+            "--quality".to_string(),
+            "1080p30".to_string(),
+        ];
+        assert!(matches!(
+            parse_cli_args(&q30_args).expect("parse --quality 1080p30"),
+            CliCommand::Cast {
+                quality: StreamQualityPreset::FullHd30,
+                fps: 30,
+                audio_only: false,
+                ..
+            }
+        ));
+
+        let q30_explicit_fps = vec![
+            "cast".to_string(),
+            "-q".to_string(),
+            "1080p30".to_string(),
+            "--fps".to_string(),
+            "24".to_string(),
+        ];
+        assert!(matches!(
+            parse_cli_args(&q30_explicit_fps).expect("parse -q 1080p30 --fps 24"),
+            CliCommand::Cast {
+                quality: StreamQualityPreset::FullHd30,
+                fps: 24,
+                ..
+            }
+        ));
+
+        let q720_args = vec![
+            "cast".to_string(),
+            "--quality".to_string(),
+            "720p60".to_string(),
+            "--audio-only".to_string(),
+        ];
+        assert!(matches!(
+            parse_cli_args(&q720_args).expect("parse --quality 720p60 --audio-only"),
+            CliCommand::Cast {
+                quality: StreamQualityPreset::Hd60,
+                fps: 60,
+                audio_only: true,
+                ..
+            }
+        ));
+
+        let bad_q = parse_cli_args(&[
+            "cast".to_string(),
+            "--quality".to_string(),
+            "4k120".to_string(),
+        ])
+        .expect_err("reject invalid --quality");
+        assert!(bad_q.contains("invalid --quality"));
+
+        let conflict_audio = parse_cli_args(&[
+            "cast".to_string(),
+            "--audio-only".to_string(),
+            "--audio-app".to_string(),
+            "none".to_string(),
+        ])
+        .expect_err("reject --audio-only + --audio-app none");
+        assert!(conflict_audio.contains("--audio-only"));
 
         let nvenc_args = vec![
             "cast".to_string(),
@@ -3267,6 +3707,7 @@ mod tests {
             let connected = connect_and_drive_cli_handshake(
                 &dev,
                 AirPlay2Auth::PairedCredential(demo.paired_credential()),
+                SessionStreamMode::VideoAndAudio,
                 TimingProtocolPreference::NtpWithPtpFallback,
                 1920,
                 1080,
@@ -3339,6 +3780,7 @@ mod tests {
             let err = connect_and_drive_cli_handshake(
                 &pin_dev,
                 AirPlay2Auth::InteractiveOnScreenPin,
+                SessionStreamMode::VideoAndAudio,
                 TimingProtocolPreference::NtpWithPtpFallback,
                 1920,
                 1080,
@@ -3494,5 +3936,173 @@ mod tests {
             format!("ThrowBeam CLI v{}", env!("CARGO_PKG_VERSION"))
         );
         assert!(!line.to_ascii_lowercase().contains("airplay"));
+    }
+
+    #[test]
+    fn test_cli_discover_and_target_selection_with_audio_only_speakers() {
+        let speaker = DiscoveredDevice::from_txt(
+            "Kitchen Speaker",
+            Some("Kitchen-Speaker.local."),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 70)),
+            7000,
+            &[
+                "deviceid=CC:DD:EE:FF:00:11".to_string(),
+                // Audio + ALAC + CoreUtils + PTP, NO SCREEN_MIRRORING bit 7
+                "features=0x40200,0x240".to_string(),
+                "model=AudioAccessory5,1".to_string(),
+            ],
+        );
+        let tv = DiscoveredDevice::from_txt(
+            "Living Room",
+            Some("Living-Room.local."),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55)),
+            7000,
+            &[
+                "deviceid=AA:BB:CC:DD:EE:01".to_string(),
+                "features=0x4A7FDFD5,0x3C177FDE".to_string(),
+                "model=AppleTV11,1".to_string(),
+            ],
+        );
+        let macbook = DiscoveredDevice::from_txt(
+            "Office Mac",
+            Some("Office-Mac.local."),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 62)),
+            7000,
+            &[
+                "deviceid=00:11:22:33:44:55".to_string(),
+                "features=0x4A7FDFD5,0x38176FDE".to_string(),
+                "model=Mac14,2".to_string(),
+            ],
+        );
+
+        assert!(speaker.is_audio_only());
+        assert_eq!(speaker.receiver_kind(), ReceiverKind::AudioOnly);
+
+        // Discovery retains both Display+Audio TV and AudioOnly speaker while excluding macOS
+        let retained =
+            filter_cli_discovered_devices(vec![macbook.clone(), speaker.clone(), tv.clone()], None);
+        assert_eq!(retained.len(), 2);
+
+        // Text table labels audio-only speaker clearly without trademarked branding
+        let table = format_discovered_devices_table(&retained);
+        assert!(table.contains("[Audio Only]"));
+        assert!(table.contains("Display + Audio"));
+        assert!(!table.to_ascii_lowercase().contains("airplay"));
+
+        // JSON preserves existing fields and adds receiver_kind + audio_only
+        let json_str = format_discovered_devices_json(&retained).expect("format discover json");
+        assert!(!json_str.to_ascii_lowercase().contains("airplay"));
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("parse json");
+        let arr = parsed.as_array().expect("json array");
+        let spk_json = arr
+            .iter()
+            .find(|v| v["id"] == "CC:DD:EE:FF:00:11")
+            .expect("speaker in json");
+        assert_eq!(spk_json["receiver_kind"], "AudioOnly");
+        assert_eq!(spk_json["audio_only"], true);
+        let tv_json = arr
+            .iter()
+            .find(|v| v["id"] == "AA:BB:CC:DD:EE:01")
+            .expect("tv in json");
+        assert_eq!(tv_json["receiver_kind"], "DisplayAndAudio");
+        assert_eq!(tv_json["audio_only"], false);
+
+        // Target selection prefers speaker when audio_only=true, TV when audio_only=false,
+        // and falls back to speaker when only a speaker is present on the LAN
+        let picked_audio = select_auto_discovered_target_for_mode(
+            vec![tv.clone(), speaker.clone(), macbook.clone()],
+            true,
+        )
+        .expect("audio_only selects speaker");
+        assert_eq!(picked_audio.id, "CC:DD:EE:FF:00:11");
+
+        let picked_video = select_auto_discovered_target_for_mode(
+            vec![speaker.clone(), tv.clone(), macbook.clone()],
+            false,
+        )
+        .expect("video mode prefers display");
+        assert_eq!(picked_video.id, "AA:BB:CC:DD:EE:01");
+
+        let picked_speaker_only =
+            select_auto_discovered_target_for_mode(vec![macbook, speaker], false)
+                .expect("speaker-only LAN still resolves cleanly");
+        assert_eq!(picked_speaker_only.id, "CC:DD:EE:FF:00:11");
+    }
+
+    #[test]
+    fn test_cli_handshake_audio_only_omits_video_channel_and_reports_timing() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+
+        rt.block_on(async {
+            let demo = DemoLoopbackReceiver::start()
+                .await
+                .expect("start demo receiver");
+            let dev = demo.discovered_device();
+
+            let mut connected = connect_and_drive_cli_handshake(
+                &dev,
+                AirPlay2Auth::PairedCredential(demo.paired_credential()),
+                SessionStreamMode::AudioOnly,
+                TimingProtocolPreference::NtpWithPtpFallback,
+                0,
+                0,
+                false,
+                tokio::time::Instant::now(),
+                HandshakeTimeouts::DEFAULT,
+                || async { Ok("0000".to_string()) },
+                |_| {},
+            )
+            .await
+            .expect("AudioOnly handshake succeeds against demo sink");
+
+            assert!(connected.client.protocol().is_audio_only());
+            assert_eq!(connected.video_data_port, 0);
+            assert_ne!(connected.audio_data_port, 0);
+            let timing_str = format_cli_timing_status(connected.client.protocol());
+            assert!(
+                timing_str.contains("NTP") || timing_str.contains("PTP"),
+                "expected NTP/PTP timing label, got '{timing_str}'"
+            );
+            assert!(!timing_str.to_ascii_lowercase().contains("airplay"));
+
+            best_effort_teardown(&mut connected.client, Duration::from_secs(1)).await;
+            demo.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn test_engine_telemetry_snapshot_v01_json_backwards_compat() {
+        let legacy_json = r#"{
+            "capture_frames_received": 10,
+            "encoded_frames": 9,
+            "static_keepalive_frames": 1,
+            "ring_overruns": 0,
+            "last_encode_latency_us": 1200,
+            "avg_encode_latency_us": 1150,
+            "video_frames_sent": 9,
+            "video_bytes_sent": 450000,
+            "audio_packets_sent": 100,
+            "audio_nacks_received": 0,
+            "audio_retransmits_sent": 0,
+            "feedback_heartbeats_sent": 2,
+            "canvas_width": 1920,
+            "canvas_height": 1080,
+            "wifi_signal_dbm": -50,
+            "wifi_link_quality": 60,
+            "capture_is_dmabuf": true,
+            "audio_active_links": 2,
+            "audio_peak_level_permille": 420
+        }"#;
+        let decoded: throwbeam_linux::EngineTelemetrySnapshot =
+            serde_json::from_str(legacy_json).expect("deserialize v0.1.x telemetry JSON");
+        assert_eq!(decoded.canvas_width, 1920);
+        assert_eq!(decoded.current_bitrate_bps, 0);
+        assert_eq!(decoded.target_bitrate_bps, 0);
+        assert_eq!(decoded.abr_congestion_level, 0);
+        assert_eq!(decoded.abr_adjustments_count, 0);
+        assert!(!decoded.audio_only_mode);
     }
 }
