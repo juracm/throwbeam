@@ -34,8 +34,10 @@ use std::time::{Duration, Instant};
 use iced::futures::StreamExt;
 use iced::window;
 use iced::{Element, Size, Subscription, Task, Theme};
+use throwbeam_core::discovery::retain_supported_receivers;
 use throwbeam_core::{
     discover_receivers_async, probe_direct_ip_async, CoreError, DiscoveredDevice, DiscoverySource,
+    StreamQualityPreset,
 };
 use throwbeam_linux::{
     collect_doctor_report, discover_avahi_receivers, is_status_notifier_watcher_available,
@@ -431,6 +433,7 @@ enum Message {
     InspectorTick,
     WindowClosed(window::Id),
     SelectCaptureMode(CaptureModeChoice),
+    SelectQualityPreset(StreamQualityPreset),
     ToggleDiagnostics,
     VolumeChanged(f32),
     ToggleVolumeMute,
@@ -723,6 +726,7 @@ fn merge_richer_device(dst: &mut DiscoveredDevice, src: &DiscoveredDevice) {
 
     let chosen_port = if (dst.port == 0 && src.port != 0)
         || (!dst.can_screen_mirror() && src.can_screen_mirror() && src.port != 0)
+        || (dst.port == 5000 && src.port == 7000)
     {
         src.port
     } else {
@@ -783,12 +787,13 @@ fn combine_discovery_backends(
             return Err(format!("mDNS: {e_mdns}; Avahi: {e_avahi}"));
         }
     };
-    merged.retain(DiscoveredDevice::is_supported_screen_receiver);
+    retain_supported_receivers(&mut merged);
     Ok(merged)
 }
 
 /// Merges a freshly discovered receiver list with existing devices while:
 /// - immediately excluding and evicting unsupported macOS receivers,
+/// - retaining both screen-mirroring TVs and audio-only speakers,
 /// - always retaining Direct-IP and currently active casting receivers, and
 /// - requiring [`MAX_MISSED_DISCOVERY_SWEEPS`] consecutive missed sweeps before evicting an idle
 ///   mDNS/Avahi receiver (protecting against RFC 6762 §6.2 1–2 s multicast rate-limiting).
@@ -802,7 +807,7 @@ fn merge_discovered_devices_with_misses(
     for dev in fresh_devices {
         merge_into_device_list(&mut merged, dev);
     }
-    merged.retain(DiscoveredDevice::is_supported_screen_receiver);
+    retain_supported_receivers(&mut merged);
 
     let active_norm = active_device_id.map(normalize_device_id);
 
@@ -810,7 +815,7 @@ fn merge_discovered_devices_with_misses(
         missed_sweeps.remove(&normalize_device_id(&fresh.id));
         if let Some(prev) = existing
             .iter()
-            .find(|p| !p.is_macos_receiver() && p.can_screen_mirror() && devices_match(p, fresh))
+            .find(|p| p.is_supported_receiver() && devices_match(p, fresh))
         {
             missed_sweeps.remove(&normalize_device_id(&prev.id));
             merge_richer_device(fresh, prev);
@@ -819,7 +824,7 @@ fn merge_discovered_devices_with_misses(
 
     for prev in existing {
         let prev_key = normalize_device_id(&prev.id);
-        if prev.is_macos_receiver() || !prev.can_screen_mirror() {
+        if !prev.is_supported_receiver() {
             missed_sweeps.remove(&prev_key);
             continue;
         }
@@ -897,6 +902,7 @@ struct ThrowBeamApp {
     missed_discovery_sweeps: BTreeMap<String, u8>,
     snapshot: InspectorSnapshot,
     preferred_mode: CaptureModeChoice,
+    quality_preset: StreamQualityPreset,
     diagnostics_expanded: bool,
     volume_level: f32,
     last_audible_volume: f32,
@@ -948,6 +954,7 @@ impl ThrowBeamApp {
             missed_discovery_sweeps: BTreeMap::new(),
             snapshot: InspectorSnapshot::default(),
             preferred_mode: CaptureModeChoice::PrimaryMonitor,
+            quality_preset: StreamQualityPreset::Auto,
             diagnostics_expanded: false,
             volume_level: 0.75,
             last_audible_volume: 0.75,
@@ -1228,20 +1235,31 @@ impl ThrowBeamApp {
     }
 
     /// Starts casting to `device` in `mode`, or hot-swaps capture mode seamlessly in-place if
-    /// already streaming to that exact `device`.
+    /// already streaming video to that exact `device`. Transitions between video and `AudioOnly`
+    /// restart the RTSP session so `streamType = 110` setup matches the requested mode.
     fn cast_or_switch_mode(
         &mut self,
         device: DiscoveredDevice,
         mode: CaptureModeChoice,
     ) -> Task<Message> {
-        self.preferred_mode = mode;
+        let effective_mode = if device.is_audio_only() {
+            CaptureModeChoice::AudioOnly
+        } else {
+            mode
+        };
+        self.preferred_mode = effective_mode;
         self.engine.refresh_snapshot(&mut self.snapshot);
         let already_on_this_device = matches!(self.snapshot.phase, SessionPhase::Streaming)
             && self.snapshot.active_device_id.as_deref() == Some(device.id.as_str());
 
-        if already_on_this_device {
-            let use_restore_token = mode != CaptureModeChoice::SingleWindow;
-            self.engine.set_capture_mode(mode, use_restore_token);
+        if already_on_this_device
+            && self.snapshot.active_mode.is_audio_only() == effective_mode.is_audio_only()
+        {
+            if !effective_mode.is_audio_only() {
+                let use_restore_token = effective_mode != CaptureModeChoice::SingleWindow;
+                self.engine
+                    .set_capture_mode(effective_mode, use_restore_token);
+            }
             return self.sync_tray_task();
         }
 
@@ -1249,7 +1267,8 @@ impl ThrowBeamApp {
         let engine = Arc::clone(&self.engine);
         let req = StartCastRequest {
             device,
-            capture_mode: mode,
+            capture_mode: effective_mode,
+            quality_preset: self.quality_preset,
         };
         let start = Task::perform(
             async move {
@@ -1364,12 +1383,40 @@ impl ThrowBeamApp {
                 TrayCommand::Quit => self.begin_graceful_quit(),
             },
             Message::SelectCaptureMode(mode) => {
-                self.preferred_mode = mode;
                 self.engine.refresh_snapshot(&mut self.snapshot);
                 if matches!(self.snapshot.phase, SessionPhase::Streaming) {
-                    let use_restore_token = mode != CaptureModeChoice::SingleWindow;
-                    self.engine.set_capture_mode(mode, use_restore_token);
+                    let active_dev = self.snapshot.active_device_id.as_deref().and_then(|id| {
+                        self.discovered_devices.iter().find(|d| d.id == id).cloned()
+                    });
+                    if active_dev
+                        .as_ref()
+                        .is_some_and(DiscoveredDevice::is_audio_only)
+                        && !mode.is_audio_only()
+                    {
+                        return Task::none();
+                    }
+                    if self.snapshot.audio_only != mode.is_audio_only() {
+                        if let Some(dev) = active_dev {
+                            return self.cast_or_switch_mode(dev, mode);
+                        }
+                    }
+                    self.preferred_mode = mode;
+                    if !mode.is_audio_only() {
+                        let use_restore_token = mode != CaptureModeChoice::SingleWindow;
+                        self.engine.set_capture_mode(mode, use_restore_token);
+                    }
                     return self.sync_tray_task();
+                }
+                self.preferred_mode = mode;
+                Task::none()
+            }
+            Message::SelectQualityPreset(preset) => {
+                self.quality_preset = preset;
+                self.engine.refresh_snapshot(&mut self.snapshot);
+                if matches!(self.snapshot.phase, SessionPhase::Streaming)
+                    && !self.snapshot.audio_only
+                {
+                    self.engine.set_quality_preset(preset);
                 }
                 Task::none()
             }
@@ -1384,6 +1431,12 @@ impl ThrowBeamApp {
                 if clamped > 0.02 {
                     self.last_audible_volume = clamped;
                 }
+                if matches!(self.snapshot.phase, SessionPhase::Streaming)
+                    && self.snapshot.audio_only
+                {
+                    self.engine.set_volume_linear(clamped);
+                    return Task::none();
+                }
                 self.enqueue_volume_action(PendingVolumeAction::SetScalar { level: clamped })
             }
             Message::ToggleVolumeMute => {
@@ -1397,6 +1450,12 @@ impl ThrowBeamApp {
                     self.volume_muted = false;
                     self.volume_level = restore;
                     self.last_audible_volume = restore;
+                    if matches!(self.snapshot.phase, SessionPhase::Streaming)
+                        && self.snapshot.audio_only
+                    {
+                        self.engine.set_volume_linear(restore);
+                        return Task::none();
+                    }
                     self.enqueue_volume_action(PendingVolumeAction::SetMute {
                         muted: false,
                         restore_level: Some(restore),
@@ -1406,6 +1465,12 @@ impl ThrowBeamApp {
                         self.last_audible_volume = self.volume_level;
                     }
                     self.volume_muted = true;
+                    if matches!(self.snapshot.phase, SessionPhase::Streaming)
+                        && self.snapshot.audio_only
+                    {
+                        self.engine.set_volume_linear(0.0);
+                        return Task::none();
+                    }
                     self.enqueue_volume_action(PendingVolumeAction::SetMute {
                         muted: true,
                         restore_level: None,
@@ -1416,6 +1481,12 @@ impl ThrowBeamApp {
                 self.volume_level = 1.0;
                 self.last_audible_volume = 1.0;
                 self.volume_muted = false;
+                if matches!(self.snapshot.phase, SessionPhase::Streaming)
+                    && self.snapshot.audio_only
+                {
+                    self.engine.set_volume_linear(1.0);
+                    return Task::none();
+                }
                 self.enqueue_volume_action(PendingVolumeAction::SetScalar { level: 1.0 })
             }
             Message::VolumePolled(polled_target, res) => {
@@ -1616,13 +1687,14 @@ impl ThrowBeamApp {
                             );
                             return Task::none();
                         }
-                        if !dev.can_screen_mirror() {
+                        if !dev.is_supported_receiver() {
                             self.direct_ip_error = Some(
                                 self.locale
-                                    .direct_ip_error_no_mirror(&friendly_device_name(&dev)),
+                                    .direct_ip_error_unsupported(&friendly_device_name(&dev)),
                             );
                             return Task::none();
                         }
+                        self.direct_ip_error = None;
                         self.missed_discovery_sweeps
                             .remove(&normalize_device_id(&dev.id));
                         upsert_device(&mut self.discovered_devices, dev.clone());
@@ -1631,7 +1703,11 @@ impl ThrowBeamApp {
                         }
                         let close =
                             self.close_windows_matching(|k| matches!(k, WindowKind::DirectIpModal));
-                        let mode = self.preferred_mode;
+                        let mode = if dev.is_audio_only() {
+                            CaptureModeChoice::AudioOnly
+                        } else {
+                            self.preferred_mode
+                        };
                         let cast = self.cast_or_switch_mode(dev, mode);
                         let sync = self.sync_tray_task();
                         Task::batch([close, cast, sync])
@@ -1715,11 +1791,13 @@ impl ThrowBeamApp {
                         tray_available: self.tray_available,
                         discovered_devices: &self.discovered_devices,
                         preferred_mode: self.preferred_mode,
+                        quality_preset: self.quality_preset,
                         volume_level: self.volume_level,
                         volume_muted: self.volume_muted,
                         diagnostics_expanded: self.diagnostics_expanded,
                         doctor_copy_status,
                         on_select_mode: Message::SelectCaptureMode,
+                        on_select_quality: Message::SelectQualityPreset,
                         on_cast_mode: |device, mode| {
                             Message::Tray(TrayCommand::CastWithMode {
                                 device: Box::new(device),
@@ -1971,6 +2049,7 @@ mod tests {
             missed_discovery_sweeps: BTreeMap::new(),
             snapshot: InspectorSnapshot::default(),
             preferred_mode: CaptureModeChoice::PrimaryMonitor,
+            quality_preset: StreamQualityPreset::Auto,
             diagnostics_expanded: false,
             volume_level: 0.75,
             last_audible_volume: 0.75,
@@ -3021,5 +3100,119 @@ mod tests {
         assert_eq!(app.locale, Locale::Ja);
         assert_eq!(app.title(pin_id), "ThrowBeam — Living Room とペアリング");
         assert_eq!(app.title(ip_id), "ThrowBeam — ディスプレイに接続");
+    }
+
+    #[test]
+    fn test_discovery_retains_audio_only_speakers_while_excluding_macos_and_unsupported() {
+        let tv = sample_device(
+            "AA:BB:CC:DD:EE:01",
+            "Living Room",
+            55,
+            DiscoverySource::MdnsMulticast,
+        );
+        let mut speaker = sample_device(
+            "AA:BB:CC:DD:EE:40",
+            "Kitchen Speaker",
+            60,
+            DiscoverySource::MdnsMulticast,
+        );
+        speaker.model = "AudioAccessory5,1".to_string();
+        speaker.features = AirPlayFeatures(
+            AirPlayFeatures::AUDIO
+                | AirPlayFeatures::AUDIO_ALAC
+                | AirPlayFeatures::SUPPORTS_COREUTILS_PAIRING,
+        );
+        assert!(speaker.is_audio_only());
+        assert!(speaker.is_supported_receiver());
+
+        let mut laptop = sample_device(
+            "AA:BB:CC:DD:EE:09",
+            "Studio-Laptop",
+            62,
+            DiscoverySource::MdnsMulticast,
+        );
+        laptop.model = "Mac14,2".to_string();
+
+        let mut unsupported = sample_device(
+            "AA:BB:CC:DD:EE:99",
+            "Printer",
+            63,
+            DiscoverySource::MdnsMulticast,
+        );
+        unsupported.model = "Unknown".to_string();
+        unsupported.features = AirPlayFeatures(0);
+
+        let combined = combine_discovery_backends(
+            Ok(vec![tv.clone(), speaker.clone(), laptop, unsupported]),
+            Ok(Vec::new()),
+        )
+        .expect("combined discovery");
+        assert_eq!(combined.len(), 2);
+        assert!(combined.iter().any(|d| d.id == tv.id));
+        assert!(combined
+            .iter()
+            .any(|d| d.id == speaker.id && d.is_audio_only()));
+
+        // Existing audio-only speaker survives subsequent sweep merges cleanly
+        let merged = merge_discovered_devices(&combined, vec![speaker.clone()], None);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|d| d.id == speaker.id));
+    }
+
+    #[test]
+    fn test_direct_ip_probe_accepts_audio_only_speaker_and_rejects_unsupported() {
+        let mut app = sample_test_app();
+        let modal_id = window::Id::unique();
+        app.windows.insert(modal_id, WindowKind::DirectIpModal);
+
+        // 1. Device advertising neither screen mirroring nor audio is rejected with localized copy
+        let mut unsupported = sample_device(
+            "AA:BB:CC:DD:EE:70",
+            "Mystery Box",
+            70,
+            DiscoverySource::DirectIpGetInfo,
+        );
+        unsupported.features = AirPlayFeatures(0);
+        let _ = app.update(Message::DirectIpProbeResult(Ok(unsupported)));
+        assert_eq!(
+            app.direct_ip_error.as_deref(),
+            Some("Mystery Box does not advertise screen mirroring or audio streaming.")
+        );
+        assert!(app.discovered_devices.is_empty());
+        assert!(app.windows.contains_key(&modal_id));
+
+        // 2. Audio-only speaker is accepted, added to list, closes modal, and promotes mode to AudioOnly
+        let mut speaker = sample_device(
+            "AA:BB:CC:DD:EE:71",
+            "Kitchen Speaker",
+            71,
+            DiscoverySource::DirectIpGetInfo,
+        );
+        speaker.model = "AudioAccessory5,1".to_string();
+        speaker.features = AirPlayFeatures(AirPlayFeatures::AUDIO | AirPlayFeatures::AUDIO_ALAC);
+        let _ = app.update(Message::DirectIpProbeResult(Ok(speaker.clone())));
+        assert!(app.direct_ip_error.is_none());
+        assert_eq!(app.discovered_devices.len(), 1);
+        assert_eq!(app.discovered_devices[0].id, speaker.id);
+        assert_eq!(app.preferred_mode, CaptureModeChoice::AudioOnly);
+        assert!(!app.windows.contains_key(&modal_id));
+    }
+
+    #[test]
+    fn test_quality_preset_and_audio_only_volume_routing() {
+        let mut app = sample_test_app();
+        assert_eq!(app.quality_preset, StreamQualityPreset::Auto);
+        let _ = app.update(Message::SelectQualityPreset(StreamQualityPreset::Hd60));
+        assert_eq!(app.quality_preset, StreamQualityPreset::Hd60);
+
+        // In active Audio-Only mode, volume changes route to remote AirPlay SET_PARAMETER without
+        // mutating host @DEFAULT_AUDIO_SINK@ (`volume_apply_in_flight` stays None).
+        app.snapshot.phase = SessionPhase::Streaming;
+        app.snapshot.audio_only = true;
+        app.snapshot.active_mode = CaptureModeChoice::AudioOnly;
+        let _ = app.update(Message::VolumeChanged(0.55));
+        assert!((app.volume_level - 0.55).abs() < 1e-5);
+        assert!(app.volume_apply_in_flight.is_none());
+        assert!(app.pending_volume_action.is_none());
     }
 }

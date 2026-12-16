@@ -10,6 +10,8 @@
 
 use std::borrow::Cow;
 
+use throwbeam_core::{CongestionLevel, StreamQualityPreset};
+
 use crate::tray::CaptureModeChoice;
 
 /// Supported desktop UI languages for `throwbeam-gui`.
@@ -204,10 +206,11 @@ impl Locale {
                 Self::Zh => "共享单个窗口…",
                 Self::Ja => "単一ウィンドウを共有…",
             },
+            CaptureModeChoice::AudioOnly => self.mode_tray_audio_only(),
         }
     }
 
-    /// Compact capture-mode label sized for the 3-way segmented control in the Control Sheet.
+    /// Compact capture-mode label sized for the 4-way segmented control in the Control Sheet.
     pub const fn mode_segment_label(
         self,
         mode: CaptureModeChoice,
@@ -215,50 +218,51 @@ impl Locale {
     ) -> &'static str {
         match mode {
             CaptureModeChoice::PrimaryMonitor => match self {
-                Self::En => "Mirror Display",
+                Self::En => "Mirror",
                 Self::Es => "Duplicar",
                 Self::Fr => "Recopier",
                 Self::De => "Spiegeln",
                 Self::Pt => "Espelhar",
                 Self::It => "Duplica",
-                Self::Zh => "镜像屏幕",
-                Self::Ja => "画面をミラー",
+                Self::Zh => "镜像",
+                Self::Ja => "ミラー",
             },
             CaptureModeChoice::Virtual1080p60 => match self {
-                Self::En => "Extend Display",
+                Self::En => "Extend",
                 Self::Es => "Extender",
                 Self::Fr => "Étendre",
                 Self::De => "Erweitern",
                 Self::Pt => "Estender",
                 Self::It => "Estendi",
-                Self::Zh => "扩展屏幕",
-                Self::Ja => "画面を拡張",
+                Self::Zh => "扩展",
+                Self::Ja => "拡張",
             },
             CaptureModeChoice::SingleWindow => {
                 if is_switching_window {
                     match self {
-                        Self::En => "Switch Window…",
-                        Self::Es => "Otra ventana…",
-                        Self::Fr => "Autre fenêtre…",
+                        Self::En => "Switch…",
+                        Self::Es => "Cambiar…",
+                        Self::Fr => "Changer…",
                         Self::De => "Wechseln…",
-                        Self::Pt => "Trocar janela…",
+                        Self::Pt => "Trocar…",
                         Self::It => "Cambia…",
-                        Self::Zh => "切换窗口…",
-                        Self::Ja => "ウィンドウ切替…",
+                        Self::Zh => "切换…",
+                        Self::Ja => "切替…",
                     }
                 } else {
                     match self {
-                        Self::En => "Share Window…",
-                        Self::Es => "Una ventana…",
+                        Self::En => "Window…",
+                        Self::Es => "Ventana…",
                         Self::Fr => "Fenêtre…",
                         Self::De => "Fenster…",
                         Self::Pt => "Janela…",
                         Self::It => "Finestra…",
-                        Self::Zh => "共享窗口…",
-                        Self::Ja => "ウィンドウ…",
+                        Self::Zh => "窗口…",
+                        Self::Ja => "ウィンドウ",
                     }
                 }
             }
+            CaptureModeChoice::AudioOnly => self.mode_segment_audio(),
         }
     }
 
@@ -295,6 +299,7 @@ impl Locale {
                 Self::Zh => "窗口",
                 Self::Ja => "ウィンドウ",
             },
+            CaptureModeChoice::AudioOnly => self.mode_active_badge_audio_only(),
         }
     }
 
@@ -331,6 +336,7 @@ impl Locale {
                 Self::Zh => "停止共享窗口",
                 Self::Ja => "ウィンドウ共有を停止",
             },
+            CaptureModeChoice::AudioOnly => self.mode_stop_verb_audio_only(),
         }
     }
 
@@ -1528,6 +1534,7 @@ impl Locale {
         }
     }
 
+    #[allow(dead_code)]
     pub fn direct_ip_error_no_mirror(self, device_name: &str) -> String {
         match self {
             Self::En => format!("{device_name} does not advertise screen mirroring."),
@@ -1546,7 +1553,6 @@ impl Locale {
     // ========================================================================
 
     /// Section or submenu label for stream quality preset selection.
-    #[allow(dead_code)]
     pub const fn quality_section_label(self) -> &'static str {
         match self {
             Self::En => "Quality",
@@ -1560,8 +1566,17 @@ impl Locale {
         }
     }
 
+    /// Compact selector label for any [`StreamQualityPreset`].
+    pub const fn quality_preset_label(self, preset: StreamQualityPreset) -> &'static str {
+        match preset {
+            StreamQualityPreset::Auto => self.quality_preset_auto(),
+            StreamQualityPreset::FullHd60 => self.quality_preset_1080p60(),
+            StreamQualityPreset::FullHd30 => self.quality_preset_1080p30(),
+            StreamQualityPreset::Hd60 => self.quality_preset_720p60(),
+        }
+    }
+
     /// Compact selector label for the adaptive `Auto` quality preset.
-    #[allow(dead_code)]
     pub const fn quality_preset_auto(self) -> &'static str {
         match self {
             Self::En => "Auto",
@@ -1576,7 +1591,6 @@ impl Locale {
     }
 
     /// Compact selector label for the `1080p60` quality preset.
-    #[allow(dead_code)]
     pub const fn quality_preset_1080p60(self) -> &'static str {
         match self {
             Self::En
@@ -1591,7 +1605,6 @@ impl Locale {
     }
 
     /// Compact selector label for the `1080p30` quality preset.
-    #[allow(dead_code)]
     pub const fn quality_preset_1080p30(self) -> &'static str {
         match self {
             Self::En
@@ -1606,7 +1619,6 @@ impl Locale {
     }
 
     /// Compact selector label for the `720p60` quality preset.
-    #[allow(dead_code)]
     pub const fn quality_preset_720p60(self) -> &'static str {
         match self {
             Self::En
@@ -1685,7 +1697,6 @@ impl Locale {
     // ========================================================================
 
     /// Compact mode segment label for Audio-Only mode (sized for a 4-way segmented control).
-    #[allow(dead_code)]
     pub const fn mode_segment_audio(self) -> &'static str {
         match self {
             Self::En => "Audio",
@@ -1715,7 +1726,6 @@ impl Locale {
     }
 
     /// Receiver submenu action label for starting an Audio-Only stream.
-    #[allow(dead_code)]
     pub const fn mode_tray_audio_only(self) -> &'static str {
         match self {
             Self::En => "Stream Audio Only",
@@ -1745,7 +1755,6 @@ impl Locale {
     }
 
     /// Concise active-session status badge for Audio-Only casting.
-    #[allow(dead_code)]
     pub const fn mode_active_badge_audio_only(self) -> &'static str {
         match self {
             Self::En => "Audio Only",
@@ -1760,7 +1769,6 @@ impl Locale {
     }
 
     /// Top-level tray action verb for stopping an active Audio-Only stream.
-    #[allow(dead_code)]
     pub const fn mode_stop_verb_audio_only(self) -> &'static str {
         match self {
             Self::En => "Stop Audio Streaming",
@@ -1805,7 +1813,6 @@ impl Locale {
     }
 
     /// Receiver pill capability subtitle for audio-only targets ("Audio only").
-    #[allow(dead_code)]
     pub const fn pill_audio_only(self) -> &'static str {
         match self {
             Self::En => "Audio only",
@@ -1820,7 +1827,6 @@ impl Locale {
     }
 
     /// Receiver pill subtitle for a direct-IP audio-only speaker.
-    #[allow(dead_code)]
     pub const fn pill_audio_only_direct_ip(self) -> &'static str {
         match self {
             Self::En => "Audio only · Direct IP",
@@ -1865,7 +1871,6 @@ impl Locale {
     }
 
     /// Floating Audio Card secondary line while streaming audio without video encode latency.
-    #[allow(dead_code)]
     pub fn floating_audio_only_active(self, timing_short: &str) -> String {
         match self {
             Self::En => format!("{timing_short}  ·  Streaming audio"),
@@ -1880,7 +1885,6 @@ impl Locale {
     }
 
     /// Stream Diagnostics value for the pipeline row while in Audio-Only mode.
-    #[allow(dead_code)]
     pub const fn diag_pipeline_audio_only(self) -> &'static str {
         match self {
             Self::En => "PipeWire → Lossless Audio",
@@ -1895,7 +1899,6 @@ impl Locale {
     }
 
     /// Stream Diagnostics value for the video row while in Audio-Only mode.
-    #[allow(dead_code)]
     pub const fn diag_video_disabled_audio_only(self) -> &'static str {
         match self {
             Self::En => "Off (Audio-only mode)",
@@ -1910,7 +1913,6 @@ impl Locale {
     }
 
     /// Direct-IP probe error when a receiver advertises neither screen mirroring nor audio streaming.
-    #[allow(dead_code)]
     pub fn direct_ip_error_unsupported(self, device_name: &str) -> String {
         match self {
             Self::En => {
@@ -1943,7 +1945,6 @@ impl Locale {
     // ========================================================================
 
     /// Compact Stream Diagnostics row label for live bitrate ("Bitrate").
-    #[allow(dead_code)]
     pub const fn diag_bitrate(self) -> &'static str {
         match self {
             Self::En => "Bitrate",
@@ -1973,7 +1974,6 @@ impl Locale {
     }
 
     /// Standby value for the bitrate row when no video stream is active.
-    #[allow(dead_code)]
     pub const fn diag_bitrate_standby(self) -> &'static str {
         match self {
             Self::En => "Standby",
@@ -2002,8 +2002,21 @@ impl Locale {
         }
     }
 
+    /// Localized ABR congestion/recovery pill label for Stream Diagnostics.
+    pub const fn abr_congestion_label(
+        self,
+        level: CongestionLevel,
+        recovering: bool,
+    ) -> &'static str {
+        match level {
+            CongestionLevel::None if recovering => self.abr_state_recovering(),
+            CongestionLevel::None => self.abr_state_steady(),
+            CongestionLevel::Mild | CongestionLevel::Moderate => self.abr_state_adapting(),
+            CongestionLevel::Severe => self.abr_state_congested(),
+        }
+    }
+
     /// Adaptive bitrate state: stable target rate with healthy transport.
-    #[allow(dead_code)]
     pub const fn abr_state_steady(self) -> &'static str {
         match self {
             Self::En => "Steady",
@@ -2018,7 +2031,6 @@ impl Locale {
     }
 
     /// Adaptive bitrate state: actively adjusting bitrate to match link conditions.
-    #[allow(dead_code)]
     pub const fn abr_state_adapting(self) -> &'static str {
         match self {
             Self::En => "Adapting",
@@ -2033,7 +2045,6 @@ impl Locale {
     }
 
     /// Adaptive bitrate state: stepping down bitrate due to network congestion.
-    #[allow(dead_code)]
     pub const fn abr_state_congested(self) -> &'static str {
         match self {
             Self::En => "Congested",
@@ -2048,7 +2059,6 @@ impl Locale {
     }
 
     /// Adaptive bitrate state: probing upward after congestion subsides.
-    #[allow(dead_code)]
     pub const fn abr_state_recovering(self) -> &'static str {
         match self {
             Self::En => "Recovering",
@@ -2063,7 +2073,6 @@ impl Locale {
     }
 
     /// Compact clock-sync timing protocol value for PTP ("PTP").
-    #[allow(dead_code)]
     pub const fn timing_protocol_ptp(self) -> &'static str {
         match self {
             Self::En
@@ -2078,7 +2087,6 @@ impl Locale {
     }
 
     /// Compact clock-sync timing protocol value for direct NTP ("NTP").
-    #[allow(dead_code)]
     pub const fn timing_protocol_ntp(self) -> &'static str {
         match self {
             Self::En
@@ -2093,7 +2101,6 @@ impl Locale {
     }
 
     /// Compact clock-sync timing protocol value when automatic NTP fallback is active.
-    #[allow(dead_code)]
     pub const fn timing_protocol_ntp_fallback(self) -> &'static str {
         match self {
             Self::En => "NTP fallback",
@@ -2108,7 +2115,6 @@ impl Locale {
     }
 
     /// Short Floating Audio Card timing badge when automatic NTP fallback is active.
-    #[allow(dead_code)]
     pub const fn timing_short_ntp_fallback(self) -> &'static str {
         match self {
             Self::En => "NTP Fallback",
@@ -2684,6 +2690,24 @@ mod tests {
                 strings.push(("mode_active_badge", loc.mode_active_badge(mode).to_string()));
                 strings.push(("mode_stop_verb", loc.mode_stop_verb(mode).to_string()));
             }
+            for preset in StreamQualityPreset::ALL {
+                strings.push((
+                    "quality_preset_label",
+                    loc.quality_preset_label(preset).to_string(),
+                ));
+            }
+            for (level, recovering) in [
+                (CongestionLevel::None, false),
+                (CongestionLevel::None, true),
+                (CongestionLevel::Mild, false),
+                (CongestionLevel::Moderate, false),
+                (CongestionLevel::Severe, false),
+            ] {
+                strings.push((
+                    "abr_congestion_label",
+                    loc.abr_congestion_label(level, recovering).to_string(),
+                ));
+            }
 
             for (key, value) in strings {
                 assert!(
@@ -2706,7 +2730,17 @@ mod tests {
     #[test]
     fn test_v02_quality_audio_only_abr_and_timing_translations() {
         for &loc in Locale::all() {
-            // Compact segment labels stay concise for the 440 px Control Sheet 4-way capsule.
+            // Compact segment labels stay concise for the 408 px Control Sheet 4-way capsules.
+            for mode in CaptureModeChoice::ALL {
+                for is_switching in [false, true] {
+                    let seg = loc.mode_segment_label(mode, is_switching);
+                    assert!(
+                        seg.chars().count() <= 10,
+                        "4-way mode segment {loc:?}::{mode:?} (switching={is_switching}) too wide ({} chars): {seg}",
+                        seg.chars().count()
+                    );
+                }
+            }
             for (name, label) in [
                 ("quality_preset_auto", loc.quality_preset_auto()),
                 ("quality_preset_1080p60", loc.quality_preset_1080p60()),
