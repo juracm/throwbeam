@@ -89,7 +89,6 @@ impl HttpByteDecoder {
             || start_line.contains('\r')
             || start_line.contains('\n')
             || start_line.starts_with(' ')
-            || start_line.ends_with(' ')
             || start_line.contains('\t')
         {
             return Err(CoreError::ProtocolParse(
@@ -101,14 +100,11 @@ impl HttpByteDecoder {
         let first_tok = parts.next().unwrap_or("");
         let second_tok = parts.next();
         let third_tok = parts.next();
-        if first_tok.is_empty() || second_tok.unwrap_or("").is_empty() || third_tok.is_none() {
-            return Err(CoreError::ProtocolParse(format!(
-                "malformed HTTP/RTSP start line '{start_line}'"
-            )));
-        }
 
         let (status_code, method, uri) =
             if first_tok.starts_with("HTTP/") || first_tok.starts_with("RTSP/") {
+                // RFC 9112 §4 / RFC 2326 §7.1.1: allow an empty reason phrase (e.g. "RTSP/1.0 200 "
+                // or "RTSP/1.0 200") emitted by some third-party smart-TV HTTP/RTSP stacks.
                 let code_str = second_tok.ok_or_else(|| {
                     CoreError::ProtocolParse(format!("malformed status line '{start_line}'"))
                 })?;
@@ -122,7 +118,13 @@ impl HttpByteDecoder {
                 })?;
                 (Some(code), None, None)
             } else {
-                if !first_tok.bytes().all(is_tchar) || parts.next().is_some() {
+                if start_line.ends_with(' ')
+                    || first_tok.is_empty()
+                    || second_tok.unwrap_or("").is_empty()
+                    || third_tok.is_none()
+                    || !first_tok.bytes().all(is_tchar)
+                    || parts.next().is_some()
+                {
                     return Err(CoreError::ProtocolParse(format!(
                         "malformed request line '{start_line}'"
                     )));
