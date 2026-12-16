@@ -20,7 +20,7 @@ pub mod x264;
 use std::os::fd::OwnedFd;
 
 use serde::{Deserialize, Serialize};
-use throwbeam_core::{build_avcc_record, CoreError, PixelFormat};
+use throwbeam_core::{build_avcc_record, CoreError, PixelFormat, StreamQualityPreset};
 
 use crate::LinuxCodecBackend;
 
@@ -66,8 +66,25 @@ pub fn probe_x264_diagnostics() -> X264Diagnostics {
     }
 }
 
+/// Shared minimum target bitrate (bps) accepted by Linux H.264 encoder backends.
+pub(crate) const MIN_ENCODER_BITRATE_BPS: u32 = 500_000;
+/// Shared maximum target bitrate (bps) accepted by Linux H.264 encoder backends.
+pub(crate) const MAX_ENCODER_BITRATE_BPS: u32 = 25_000_000;
+
+/// Clamps an encoder target bitrate into [`MIN_ENCODER_BITRATE_BPS`]..=[`MAX_ENCODER_BITRATE_BPS`].
+#[inline]
+pub(crate) const fn clamp_encoder_bitrate_bps(bitrate_bps: u32) -> u32 {
+    if bitrate_bps < MIN_ENCODER_BITRATE_BPS {
+        MIN_ENCODER_BITRATE_BPS
+    } else if bitrate_bps > MAX_ENCODER_BITRATE_BPS {
+        MAX_ENCODER_BITRATE_BPS
+    } else {
+        bitrate_bps
+    }
+}
+
 /// Configuration for creating a ThrowBeam H.264 hardware/software video encoder.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncoderConfig {
     /// Output canvas width (rounded down to an even number, e.g. `1920` or `1280`).
     pub width: u32,
@@ -82,24 +99,24 @@ pub struct EncoderConfig {
 }
 
 impl EncoderConfig {
-    pub fn new_1080p60() -> Self {
+    /// Builds an [`EncoderConfig`] from a [`StreamQualityPreset`].
+    pub fn from_quality_preset(preset: StreamQualityPreset) -> Self {
+        let (width, height) = preset.canvas_dimensions();
         Self {
-            width: 1920,
-            height: 1080,
-            fps: 60,
-            bitrate_bps: 14_000_000,
-            gop_size: 120,
+            width,
+            height,
+            fps: preset.target_fps(),
+            bitrate_bps: preset.initial_bitrate_bps(),
+            gop_size: preset.gop_size(),
         }
     }
 
+    pub fn new_1080p60() -> Self {
+        Self::from_quality_preset(StreamQualityPreset::FullHd60)
+    }
+
     pub fn new_720p60() -> Self {
-        Self {
-            width: 1280,
-            height: 720,
-            fps: 60,
-            bitrate_bps: 7_500_000,
-            gop_size: 120,
-        }
+        Self::from_quality_preset(StreamQualityPreset::Hd60)
     }
 
     /// Returns even-aligned output dimensions `(width & !1, height & !1)` (minimum `16x16`).
@@ -676,6 +693,41 @@ pub fn create_h264_encoder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_encoder_config_from_quality_preset() {
+        let auto = EncoderConfig::from_quality_preset(StreamQualityPreset::Auto);
+        assert_eq!(auto.width, 1920);
+        assert_eq!(auto.height, 1080);
+        assert_eq!(auto.fps, 60);
+        assert_eq!(auto.bitrate_bps, 14_000_000);
+        assert_eq!(auto.gop_size, 120);
+
+        let fhd60 = EncoderConfig::from_quality_preset(StreamQualityPreset::FullHd60);
+        assert_eq!(fhd60, EncoderConfig::new_1080p60());
+
+        let fhd30 = EncoderConfig::from_quality_preset(StreamQualityPreset::FullHd30);
+        assert_eq!(fhd30.width, 1920);
+        assert_eq!(fhd30.height, 1080);
+        assert_eq!(fhd30.fps, 30);
+        assert_eq!(fhd30.bitrate_bps, 8_000_000);
+        assert_eq!(fhd30.gop_size, 60);
+
+        let hd60 = EncoderConfig::from_quality_preset(StreamQualityPreset::Hd60);
+        assert_eq!(hd60, EncoderConfig::new_720p60());
+        assert_eq!(hd60.width, 1280);
+        assert_eq!(hd60.height, 720);
+        assert_eq!(hd60.fps, 60);
+        assert_eq!(hd60.bitrate_bps, 7_500_000);
+        assert_eq!(hd60.gop_size, 120);
+
+        assert_eq!(clamp_encoder_bitrate_bps(0), MIN_ENCODER_BITRATE_BPS);
+        assert_eq!(
+            clamp_encoder_bitrate_bps(100_000_000),
+            MAX_ENCODER_BITRATE_BPS
+        );
+        assert_eq!(clamp_encoder_bitrate_bps(8_000_000), 8_000_000);
+    }
 
     #[test]
     fn test_compute_letterbox_rect_odd_and_extreme_dimensions() {

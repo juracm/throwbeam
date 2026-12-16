@@ -68,6 +68,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 #![deny(clippy::missing_safety_doc)]
 
+pub mod adaptive_bitrate;
 pub mod airplay2;
 pub mod bplist;
 #[cfg(feature = "runtime-tokio")]
@@ -81,6 +82,10 @@ pub mod runtime_tokio;
 pub mod sans_io;
 pub mod traits;
 
+pub use adaptive_bitrate::{
+    AdaptiveBitrateConfig, AdaptiveBitrateController, AdaptiveBitrateSample, AdaptiveBitrateState,
+    CongestionLevel, ParseStreamQualityPresetError, StreamQualityPreset,
+};
 #[allow(deprecated)]
 pub use airplay2::rtsp::RtspSessionManager;
 #[allow(deprecated)]

@@ -20,8 +20,9 @@ use throwbeam_core::{build_avcc_record, CoreError, PixelFormat};
 use crate::LinuxCodecBackend;
 
 use super::{
-    letterbox_into_i420, normalize_annex_b_to_avcc_borrowed, CapturedVideoFrame, EncodedAccessUnit,
-    EncoderConfig, H264VideoEncoder, I420Canvas, VideoInputBuffer,
+    clamp_encoder_bitrate_bps, letterbox_into_i420, normalize_annex_b_to_avcc_borrowed,
+    CapturedVideoFrame, EncodedAccessUnit, EncoderConfig, H264VideoEncoder, I420Canvas,
+    VideoInputBuffer,
 };
 
 // ============================================================================
@@ -34,7 +35,19 @@ const VIDEO_FORMAT_I420: c_int = 23;
 
 // ENCODER_OPTION values (codec_app_def.h, OpenH264 2.x)
 const ENCODER_OPTION_IDR_INTERVAL: c_int = 1;
+const ENCODER_OPTION_BITRATE: c_int = 5;
+const ENCODER_OPTION_MAX_BITRATE: c_int = 6;
 const ENCODER_OPTION_RC_FRAME_SKIP: c_int = 9;
+
+// LAYER_NUM::SPATIAL_LAYER_ALL (codec_app_def.h, OpenH264 2.x)
+const SPATIAL_LAYER_ALL: c_int = 4;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SBitrateInfo {
+    iLayer: c_int,
+    iBitrate: c_int,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -163,6 +176,7 @@ pub struct OpenH264Encoder {
     encoder: *mut ISVCEncoder,
     width: u32,
     height: u32,
+    bitrate_bps: u32,
     gop_size: u32,
     frame_counter: u64,
     y_plane: Vec<u8>,
@@ -277,11 +291,12 @@ impl OpenH264Encoder {
 
         let (width, height) = cfg.even_dimensions();
         let fps = cfg.fps.clamp(1, 60);
+        let bitrate_bps = clamp_encoder_bitrate_bps(cfg.bitrate_bps);
         let params = SEncParamBase {
             iUsageType: CAMERA_VIDEO_REAL_TIME,
             iPicWidth: width as c_int,
             iPicHeight: height as c_int,
-            iTargetBitrate: cfg.bitrate_bps.clamp(500_000, 25_000_000) as c_int,
+            iTargetBitrate: bitrate_bps as c_int,
             iRCMode: RC_BITRATE_MODE,
             fMaxFrameRate: fps as f32,
         };
@@ -334,6 +349,7 @@ impl OpenH264Encoder {
             encoder,
             width,
             height,
+            bitrate_bps,
             gop_size: cfg.gop_size.max(1),
             frame_counter: 0,
             y_plane: vec![16u8; y_len],
@@ -345,6 +361,46 @@ impl OpenH264Encoder {
             has_last_frame: false,
             avcc_record: None,
         })
+    }
+
+    /// Returns the currently configured target bitrate in bits per second.
+    pub fn current_bitrate_bps(&self) -> u32 {
+        self.bitrate_bps
+    }
+
+    /// Dynamically updates the target bitrate via OpenH264 `SetOption(ENCODER_OPTION_BITRATE, ...)`.
+    ///
+    /// Clamps `bitrate_bps` into `[500_000, 25_000_000]` (matching `X264Encoder::update_bitrate`)
+    /// and returns immediately without calling into `libopenh264` when the clamped value is unchanged.
+    pub fn update_bitrate(&mut self, bitrate_bps: u32) -> Result<(), CoreError> {
+        let clamped_bps = clamp_encoder_bitrate_bps(bitrate_bps);
+        if clamped_bps == self.bitrate_bps {
+            return Ok(());
+        }
+
+        let mut info = SBitrateInfo {
+            iLayer: SPATIAL_LAYER_ALL,
+            iBitrate: clamped_bps as c_int,
+        };
+        // SAFETY: `self.encoder` is an initialized, non-null `ISVCEncoder` exclusively owned via
+        // `&mut self`; vtable slot 7 is `SetOption(ENCODER_OPTION, void*)`, and
+        // `ENCODER_OPTION_BITRATE` expects `*mut SBitrateInfo` per OpenH264 2.x `codec_app_def.h`.
+        let rc = unsafe {
+            let vtbl = &*(*self.encoder).vptr;
+            (vtbl.set_option)(
+                self.encoder,
+                ENCODER_OPTION_BITRATE,
+                (&mut info as *mut SBitrateInfo).cast::<c_void>(),
+            )
+        };
+        if rc != 0 {
+            return Err(CoreError::Encode(format!(
+                "OpenH264 SetOption(ENCODER_OPTION_BITRATE, {clamped_bps}) failed with code {rc}"
+            )));
+        }
+
+        self.bitrate_bps = clamped_bps;
+        Ok(())
     }
 
     fn fill_i420_letterbox(
@@ -491,6 +547,10 @@ impl H264VideoEncoder for OpenH264Encoder {
         self.avcc_record.as_deref()
     }
 
+    fn update_bitrate(&mut self, bitrate_bps: u32) -> Result<(), CoreError> {
+        OpenH264Encoder::update_bitrate(self, bitrate_bps)
+    }
+
     fn encode_frame(
         &mut self,
         frame: &CapturedVideoFrame,
@@ -587,6 +647,139 @@ mod tests {
         assert_eq!(std::mem::size_of::<SLayerBSInfo>(), 56);
         assert_eq!(std::mem::size_of::<SLayerBSInfo>(), 0x38);
         assert_eq!(std::mem::size_of::<OpenH264Version>(), 16);
+        assert_eq!(std::mem::size_of::<SBitrateInfo>(), 8);
+        assert_eq!(std::mem::offset_of!(SBitrateInfo, iLayer), 0);
+        assert_eq!(std::mem::offset_of!(SBitrateInfo, iBitrate), 4);
+        assert_eq!(ENCODER_OPTION_BITRATE, 5);
+        assert_eq!(SPATIAL_LAYER_ALL, 4);
+    }
+
+    #[test]
+    fn test_openh264_bitrate_clamp_bounds() {
+        use super::super::{MAX_ENCODER_BITRATE_BPS, MIN_ENCODER_BITRATE_BPS};
+
+        assert_eq!(clamp_encoder_bitrate_bps(0), MIN_ENCODER_BITRATE_BPS);
+        assert_eq!(clamp_encoder_bitrate_bps(100_000), MIN_ENCODER_BITRATE_BPS);
+        assert_eq!(clamp_encoder_bitrate_bps(2_500_000), 2_500_000);
+        assert_eq!(
+            clamp_encoder_bitrate_bps(100_000_000),
+            MAX_ENCODER_BITRATE_BPS
+        );
+    }
+
+    #[test]
+    fn test_openh264_dynamic_update_bitrate_and_encode() {
+        use super::super::{MAX_ENCODER_BITRATE_BPS, MIN_ENCODER_BITRATE_BPS};
+
+        let cfg = EncoderConfig {
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate_bps: 2_000_000,
+            gop_size: 60,
+        };
+        let mut enc = match OpenH264Encoder::open(cfg) {
+            Ok(enc) => enc,
+            Err(e) => {
+                eprintln!(
+                    "[skip] OpenH264 dynamic bitrate test skipped (libopenh264 unavailable): {e}"
+                );
+                return;
+            }
+        };
+
+        let query_bitrate = |encoder: &OpenH264Encoder| -> i32 {
+            let mut info = SBitrateInfo {
+                iLayer: SPATIAL_LAYER_ALL,
+                iBitrate: 0,
+            };
+            // SAFETY: `encoder.encoder` is a valid initialized `ISVCEncoder` and
+            // `ENCODER_OPTION_BITRATE` expects `*mut SBitrateInfo`.
+            let rc = unsafe {
+                let vtbl = &*(*encoder.encoder).vptr;
+                (vtbl.get_option)(
+                    encoder.encoder,
+                    ENCODER_OPTION_BITRATE,
+                    (&mut info as *mut SBitrateInfo).cast::<c_void>(),
+                )
+            };
+            assert_eq!(rc, 0, "GetOption(ENCODER_OPTION_BITRATE) failed: {rc}");
+            info.iBitrate
+        };
+
+        assert_eq!(enc.current_bitrate_bps(), 2_000_000);
+        assert_eq!(query_bitrate(&enc), 2_000_000);
+
+        let w = 640u32;
+        let h = 360u32;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = ((i * 5) & 0xFF) as u8;
+            px[1] = ((i / 640) & 0xFF) as u8;
+            px[2] = 0xB0;
+            px[3] = 0xFF;
+        }
+        let make_frame = |seq: u64, buf: &[u8]| CapturedVideoFrame {
+            sequence: seq,
+            width: w,
+            height: h,
+            pts_ns: seq * 33_333_333,
+            pixel_format: PixelFormat::Bgra8888,
+            buffer: VideoInputBuffer::SystemMemory {
+                data: buf.to_vec(),
+                stride: w * 4,
+            },
+        };
+
+        let idr = enc
+            .encode_frame(&make_frame(0, &bgra), true)
+            .expect("initial IDR");
+        assert!(idr.is_keyframe);
+        assert!(idr.avcc_record.is_some());
+
+        // Step down via trait method
+        {
+            let dyn_enc: &mut dyn H264VideoEncoder = &mut enc;
+            dyn_enc
+                .update_bitrate(1_000_000)
+                .expect("step down to 1 Mbps");
+            // Unchanged bitrate is a no-op
+            dyn_enc.update_bitrate(1_000_000).expect("no-op at 1 Mbps");
+        }
+        assert_eq!(enc.current_bitrate_bps(), 1_000_000);
+        assert_eq!(query_bitrate(&enc), 1_000_000);
+
+        let p1 = enc
+            .encode_frame(&make_frame(1, &bgra), false)
+            .expect("P-frame after step-down");
+        assert!(!p1.is_keyframe);
+        assert!(!p1.avcc_payload.is_empty());
+
+        // Step up above initial bitrate
+        enc.update_bitrate(6_000_000).expect("step up to 6 Mbps");
+        assert_eq!(enc.current_bitrate_bps(), 6_000_000);
+        assert_eq!(query_bitrate(&enc), 6_000_000);
+
+        let p2 = enc
+            .encode_frame(&make_frame(2, &bgra), false)
+            .expect("P-frame after step-up");
+        assert!(!p2.is_keyframe);
+        assert!(!p2.avcc_payload.is_empty());
+
+        // Clamp below minimum and above maximum
+        enc.update_bitrate(50_000).expect("clamp to min");
+        assert_eq!(enc.current_bitrate_bps(), MIN_ENCODER_BITRATE_BPS);
+        assert_eq!(query_bitrate(&enc), MIN_ENCODER_BITRATE_BPS as i32);
+
+        enc.update_bitrate(99_000_000).expect("clamp to max");
+        assert_eq!(enc.current_bitrate_bps(), MAX_ENCODER_BITRATE_BPS);
+        assert_eq!(query_bitrate(&enc), MAX_ENCODER_BITRATE_BPS as i32);
+
+        let idr2 = enc
+            .encode_frame(&make_frame(3, &bgra), true)
+            .expect("post-reconfig forced IDR");
+        assert!(idr2.is_keyframe);
+        assert!(!idr2.avcc_payload.is_empty());
     }
 
     #[test]

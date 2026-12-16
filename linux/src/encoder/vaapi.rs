@@ -23,8 +23,8 @@ use throwbeam_core::{build_avcc_record, CoreError, PixelFormat};
 use crate::LinuxCodecBackend;
 
 use super::{
-    compute_letterbox_rect, normalize_annex_b_to_avcc_borrowed, CapturedVideoFrame,
-    EncodedAccessUnit, EncoderConfig, H264VideoEncoder, VideoInputBuffer,
+    clamp_encoder_bitrate_bps, compute_letterbox_rect, normalize_annex_b_to_avcc_borrowed,
+    CapturedVideoFrame, EncodedAccessUnit, EncoderConfig, H264VideoEncoder, VideoInputBuffer,
 };
 
 // ============================================================================
@@ -67,6 +67,11 @@ const VA_RT_FORMAT_RGB32: u32 = 0x0002_0000;
 const VA_RC_CBR: u32 = 0x0000_0002;
 const VA_RC_VBR: u32 = 0x0000_0004;
 const VA_RC_CQP: u32 = 0x0000_0010;
+
+/// `VAEncMiscParameterRateControl.rc_flags.bits.reset` (bit 0).
+const VA_RC_FLAG_RESET: u32 = 1 << 0;
+/// `VAEncMiscParameterRateControl.rc_flags.bits.disable_bit_stuffing` (bit 2).
+const VA_RC_FLAG_DISABLE_BIT_STUFFING: u32 = 1 << 2;
 
 const VA_ENC_PACKED_HEADER_SEQUENCE: u32 = 0x0000_0001;
 const VA_ENC_PACKED_HEADER_PICTURE: u32 = 0x0000_0002;
@@ -418,6 +423,76 @@ struct VAEncMiscParameterHRD {
 struct VAEncMiscParameterBufferMaxFrameSize {
     max_frame_size: u32,
     va_reserved: [u32; 4],
+}
+
+/// Computed VA-API BRC misc-parameter buffers for a given target bitrate and frame rate.
+#[derive(Clone, Copy)]
+struct VaApiRateControlParams {
+    rate_control: VAEncMiscParameterRateControl,
+    frame_rate: VAEncMiscParameterFrameRate,
+    hrd: VAEncMiscParameterHRD,
+    max_frame_size: VAEncMiscParameterBufferMaxFrameSize,
+}
+
+/// Builds low-latency VA-API CBR/VBR rate-control, frame-rate, HRD, and max-frame-size misc
+/// parameter payloads for `bitrate_bps` at `fps`.
+///
+/// - `min_qp = 20` prevents idle HRD underflow from slamming QP=16 on sudden dense-text scroll bursts.
+/// - `disable_bit_stuffing = 1` prevents CBR filler padding from bloating static keepalive frames.
+/// - `window_size = 250 ms` and `HRD = bitrate / 4` keep burst convergence tight across dynamic
+///   ABR changes.
+/// - When `reset_brc` is `true` (mid-stream dynamic bitrate change), sets `rc_flags.bits.reset`
+///   so Intel `iHD` / Mesa drivers apply the updated rate-control & HRD targets cleanly on the
+///   very next frame without tearing down `VAContext`.
+fn build_rate_control_params(
+    rate_control_mode: u32,
+    bitrate_bps: u32,
+    fps: u32,
+    reset_brc: bool,
+) -> VaApiRateControlParams {
+    let clamped_bps = clamp_encoder_bitrate_bps(bitrate_bps);
+    let fps = fps.clamp(1, 60);
+    let mut rc_flags = VA_RC_FLAG_DISABLE_BIT_STUFFING;
+    if reset_brc {
+        rc_flags |= VA_RC_FLAG_RESET;
+    }
+
+    let rate_control = VAEncMiscParameterRateControl {
+        bits_per_second: clamped_bps,
+        target_percentage: if rate_control_mode == VA_RC_CBR {
+            100
+        } else {
+            85
+        },
+        window_size: 250,
+        initial_qp: 26,
+        min_qp: 20,
+        rc_flags,
+        max_qp: 40,
+        ..Default::default()
+    };
+    let frame_rate = VAEncMiscParameterFrameRate {
+        framerate: fps,
+        ..Default::default()
+    };
+    let hrd_buffer_size = (clamped_bps / 4).max(125_000);
+    let hrd = VAEncMiscParameterHRD {
+        buffer_size: hrd_buffer_size,
+        initial_buffer_fullness: hrd_buffer_size / 2,
+        ..Default::default()
+    };
+    let max_frame_bits = (clamped_bps / 5).max(400_000);
+    let max_frame_size = VAEncMiscParameterBufferMaxFrameSize {
+        max_frame_size: max_frame_bits,
+        ..Default::default()
+    };
+
+    VaApiRateControlParams {
+        rate_control,
+        frame_rate,
+        hrd,
+        max_frame_size,
+    }
 }
 
 #[repr(C)]
@@ -1081,6 +1156,7 @@ pub struct VaApiEncoder {
     crop_bottom: u32,
     fps: u32,
     bitrate_bps: u32,
+    bitrate_update_pending: bool,
     gop_size: u32,
     frame_counter: u64,
     frames_since_idr: u32,
@@ -1502,7 +1578,8 @@ impl VaApiEncoder {
             crop_right,
             crop_bottom,
             fps,
-            bitrate_bps: cfg.bitrate_bps.max(1_000_000),
+            bitrate_bps: clamp_encoder_bitrate_bps(cfg.bitrate_bps),
+            bitrate_update_pending: false,
             gop_size: cfg.gop_size.max(1),
             frame_counter: 0,
             frames_since_idr: 0,
@@ -2008,6 +2085,57 @@ impl VaApiEncoder {
         Ok([param_id, data_id])
     }
 
+    /// Returns the currently configured target bitrate in bits per second.
+    pub fn current_bitrate_bps(&self) -> u32 {
+        self.bitrate_bps
+    }
+
+    /// Dynamically updates the VA-API rate-control target bitrate for subsequent frames without
+    /// tearing down the `VAContext` or disturbing IDR/SPS/DPB state.
+    ///
+    /// Clamps `bitrate_bps` into `[500_000, 25_000_000]` and acts as a no-op when unchanged.
+    /// In `VA_RC_CBR` / `VA_RC_VBR` modes, schedules updated `VAEncMiscParameterRateControl`,
+    /// `VAEncMiscParameterFrameRate`, `VAEncMiscParameterHRD`, and optional
+    /// `VAEncMiscParameterBufferMaxFrameSize` buffers on the next encoded frame.
+    pub fn update_bitrate(&mut self, bitrate_bps: u32) -> Result<(), CoreError> {
+        let clamped_bps = clamp_encoder_bitrate_bps(bitrate_bps);
+        if clamped_bps == self.bitrate_bps {
+            return Ok(());
+        }
+        self.bitrate_bps = clamped_bps;
+        if self.rate_control == VA_RC_CBR || self.rate_control == VA_RC_VBR {
+            self.bitrate_update_pending = true;
+        }
+        Ok(())
+    }
+
+    fn push_rate_control_buffers(
+        &self,
+        reset_brc: bool,
+        buffers_to_render: &mut [VABufferID; 16],
+        num_buffers: &mut usize,
+    ) -> Result<(), CoreError> {
+        let params =
+            build_rate_control_params(self.rate_control, self.bitrate_bps, self.fps, reset_brc);
+        buffers_to_render[*num_buffers] =
+            self.create_misc_buffer(VA_ENC_MISC_PARAM_TYPE_RATE_CONTROL, &params.rate_control)?;
+        *num_buffers += 1;
+        buffers_to_render[*num_buffers] =
+            self.create_misc_buffer(VA_ENC_MISC_PARAM_TYPE_FRAME_RATE, &params.frame_rate)?;
+        *num_buffers += 1;
+        buffers_to_render[*num_buffers] =
+            self.create_misc_buffer(VA_ENC_MISC_PARAM_TYPE_HRD, &params.hrd)?;
+        *num_buffers += 1;
+        if self.supports_max_frame_size {
+            buffers_to_render[*num_buffers] = self.create_misc_buffer(
+                VA_ENC_MISC_PARAM_TYPE_MAX_FRAME_SIZE,
+                &params.max_frame_size,
+            )?;
+            *num_buffers += 1;
+        }
+        Ok(())
+    }
+
     fn encode_current_vpp_surface(
         &mut self,
         pts_ns: u64,
@@ -2096,63 +2224,11 @@ impl VaApiEncoder {
                 push_buf(seq_buf, &mut buffers_to_render, &mut num_buffers);
 
                 if self.rate_control == VA_RC_CBR || self.rate_control == VA_RC_VBR {
-                    // Tight low-latency BRC bounds for Wayland damage-driven VFR (idle reading ->
-                    // sudden 60 fps dense-text browser scrolling):
-                    // - `min_qp = 20` prevents idle HRD underflow from slamming QP=16 and blasting
-                    //   500+ KiB frames into Apple TV's ~176 KiB TCP receive window.
-                    // - `rc_flags = 1 << 2` (`disable_bit_stuffing = 1`) prevents CBR filler padding
-                    //   from inflating compact static repeat frames to ~29 KiB.
-                    // - `window_size = 250 ms` and `HRD = bitrate / 4` keep burst convergence crisp.
-                    let rc = VAEncMiscParameterRateControl {
-                        bits_per_second: self.bitrate_bps,
-                        target_percentage: if self.rate_control == VA_RC_CBR {
-                            100
-                        } else {
-                            85
-                        },
-                        window_size: 250,
-                        initial_qp: 26,
-                        min_qp: 20,
-                        rc_flags: 1 << 2,
-                        max_qp: 40,
-                        ..Default::default()
-                    };
-                    let fr = VAEncMiscParameterFrameRate {
-                        framerate: self.fps,
-                        ..Default::default()
-                    };
-                    let hrd = VAEncMiscParameterHRD {
-                        buffer_size: self.bitrate_bps / 4,
-                        initial_buffer_fullness: self.bitrate_bps / 8,
-                        ..Default::default()
-                    };
-                    push_buf(
-                        self.create_misc_buffer(VA_ENC_MISC_PARAM_TYPE_RATE_CONTROL, &rc)?,
+                    self.push_rate_control_buffers(
+                        self.bitrate_update_pending,
                         &mut buffers_to_render,
                         &mut num_buffers,
-                    );
-                    push_buf(
-                        self.create_misc_buffer(VA_ENC_MISC_PARAM_TYPE_FRAME_RATE, &fr)?,
-                        &mut buffers_to_render,
-                        &mut num_buffers,
-                    );
-                    push_buf(
-                        self.create_misc_buffer(VA_ENC_MISC_PARAM_TYPE_HRD, &hrd)?,
-                        &mut buffers_to_render,
-                        &mut num_buffers,
-                    );
-                    if self.supports_max_frame_size {
-                        let max_frame_bits = (self.bitrate_bps / 5).max(1_600_000);
-                        let mfs = VAEncMiscParameterBufferMaxFrameSize {
-                            max_frame_size: max_frame_bits,
-                            ..Default::default()
-                        };
-                        push_buf(
-                            self.create_misc_buffer(VA_ENC_MISC_PARAM_TYPE_MAX_FRAME_SIZE, &mfs)?,
-                            &mut buffers_to_render,
-                            &mut num_buffers,
-                        );
-                    }
+                    )?;
                 }
 
                 if (self.packed_headers_caps & VA_ENC_PACKED_HEADER_SEQUENCE) != 0 {
@@ -2173,6 +2249,12 @@ impl VaApiEncoder {
                     push_buf(pair[0], &mut buffers_to_render, &mut num_buffers);
                     push_buf(pair[1], &mut buffers_to_render, &mut num_buffers);
                 }
+            } else if self.bitrate_update_pending
+                && (self.rate_control == VA_RC_CBR || self.rate_control == VA_RC_VBR)
+            {
+                // Mid-GOP dynamic bitrate update: submit fresh rate-control/HRD misc buffers
+                // without re-sending sequence headers or disturbing DPB/SPS state.
+                self.push_rate_control_buffers(true, &mut buffers_to_render, &mut num_buffers)?;
             }
 
             // 2. Picture Parameter Buffer
@@ -2367,6 +2449,7 @@ impl VaApiEncoder {
         }
 
         exec_res?;
+        self.bitrate_update_pending = false;
         let norm = normalize_annex_b_to_avcc_borrowed(&self.bitstream_scratch)?;
         let mut avcc_changed = false;
         if let (Some(sps), Some(pps)) = (norm.sps, norm.pps) {
@@ -2427,6 +2510,10 @@ impl H264VideoEncoder for VaApiEncoder {
 
     fn avcc_record(&self) -> Option<&[u8]> {
         Some(&self.avcc_record)
+    }
+
+    fn update_bitrate(&mut self, bitrate_bps: u32) -> Result<(), CoreError> {
+        VaApiEncoder::update_bitrate(self, bitrate_bps)
     }
 
     fn encode_frame(
@@ -3167,5 +3254,240 @@ mod tests {
             max_steady_bytes < 2048,
             "static repeat P-frame bloated to {max_steady_bytes} bytes (expected < 2048 bytes without bit stuffing)"
         );
+    }
+
+    #[test]
+    fn test_vaapi_rate_control_params_clamping_and_flags() {
+        use super::super::{MAX_ENCODER_BITRATE_BPS, MIN_ENCODER_BITRATE_BPS};
+
+        let cbr_init = build_rate_control_params(VA_RC_CBR, 14_000_000, 60, false);
+        assert_eq!(cbr_init.rate_control.bits_per_second, 14_000_000);
+        assert_eq!(cbr_init.rate_control.target_percentage, 100);
+        assert_eq!(cbr_init.rate_control.window_size, 250);
+        assert_eq!(
+            cbr_init.rate_control.rc_flags,
+            VA_RC_FLAG_DISABLE_BIT_STUFFING
+        );
+        assert_eq!(cbr_init.frame_rate.framerate, 60);
+        assert_eq!(cbr_init.hrd.buffer_size, 3_500_000);
+        assert_eq!(cbr_init.hrd.initial_buffer_fullness, 1_750_000);
+        assert_eq!(cbr_init.max_frame_size.max_frame_size, 2_800_000);
+
+        let vbr_update = build_rate_control_params(VA_RC_VBR, 4_000_000, 30, true);
+        assert_eq!(vbr_update.rate_control.bits_per_second, 4_000_000);
+        assert_eq!(vbr_update.rate_control.target_percentage, 85);
+        assert_eq!(
+            vbr_update.rate_control.rc_flags,
+            VA_RC_FLAG_DISABLE_BIT_STUFFING | VA_RC_FLAG_RESET
+        );
+        assert_eq!(vbr_update.frame_rate.framerate, 30);
+        assert_eq!(vbr_update.hrd.buffer_size, 1_000_000);
+        assert_eq!(vbr_update.hrd.initial_buffer_fullness, 500_000);
+        assert_eq!(vbr_update.max_frame_size.max_frame_size, 800_000);
+
+        let low_clamped = build_rate_control_params(VA_RC_CBR, 10_000, 0, true);
+        assert_eq!(
+            low_clamped.rate_control.bits_per_second,
+            MIN_ENCODER_BITRATE_BPS
+        );
+        assert_eq!(low_clamped.frame_rate.framerate, 1);
+        assert_eq!(low_clamped.hrd.buffer_size, 125_000);
+        assert_eq!(low_clamped.max_frame_size.max_frame_size, 400_000);
+
+        let high_clamped = build_rate_control_params(VA_RC_CBR, 90_000_000, 120, false);
+        assert_eq!(
+            high_clamped.rate_control.bits_per_second,
+            MAX_ENCODER_BITRATE_BPS
+        );
+        assert_eq!(high_clamped.frame_rate.framerate, 60);
+        assert_eq!(high_clamped.hrd.buffer_size, MAX_ENCODER_BITRATE_BPS / 4);
+    }
+
+    #[test]
+    fn test_vaapi_dynamic_update_bitrate_mid_gop_when_render_node_accessible() {
+        use super::super::{MAX_ENCODER_BITRATE_BPS, MIN_ENCODER_BITRATE_BPS};
+
+        let cfg = EncoderConfig::new_1080p60();
+        let mut enc = match VaApiEncoder::open(cfg) {
+            Ok(enc) => enc,
+            Err(e) => {
+                eprintln!(
+                    "[skip] VA-API dynamic bitrate test skipped (render node unavailable): {e}"
+                );
+                return;
+            }
+        };
+
+        assert_eq!(enc.current_bitrate_bps(), 14_000_000);
+        assert!(!enc.bitrate_update_pending);
+        let initial_avcc = enc
+            .avcc_record()
+            .expect("VA-API avcC ready on open")
+            .to_vec();
+
+        // No-op when bitrate is unchanged
+        enc.update_bitrate(14_000_000).expect("no-op same bitrate");
+        assert!(!enc.bitrate_update_pending);
+
+        let w = 1280u32;
+        let h = 720u32;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let fill_motion = |buf: &mut [u8], step: u32| {
+            for y in 0..h {
+                let row = (y * w * 4) as usize;
+                let vy = y.wrapping_add(step * 19);
+                for x in 0..w {
+                    let vx = x.wrapping_add(step * 13);
+                    let p = row + (x * 4) as usize;
+                    buf[p] = ((vx.wrapping_mul(7) ^ vy.wrapping_mul(11)) & 0xFF) as u8;
+                    buf[p + 1] = ((vx.wrapping_add(vy * 3)) & 0xFF) as u8;
+                    buf[p + 2] = ((vy.wrapping_mul(5)) & 0xFF) as u8;
+                    buf[p + 3] = 0xFF;
+                }
+            }
+        };
+
+        let mut annex_b = Vec::new();
+        let push_avcc_to_annex_b = |out: &mut Vec<u8>, au: &EncodedAccessUnit| {
+            if let Some(avcc) = au.avcc_record.as_deref() {
+                let sps_len = u16::from_be_bytes([avcc[6], avcc[7]]) as usize;
+                let sps_end = 8 + sps_len;
+                let pps_len = u16::from_be_bytes([avcc[sps_end + 1], avcc[sps_end + 2]]) as usize;
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(&avcc[8..sps_end]);
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(&avcc[sps_end + 3..sps_end + 3 + pps_len]);
+            }
+            let mut pos = 0usize;
+            while pos < au.avcc_payload.len() {
+                let nlen = u32::from_be_bytes([
+                    au.avcc_payload[pos],
+                    au.avcc_payload[pos + 1],
+                    au.avcc_payload[pos + 2],
+                    au.avcc_payload[pos + 3],
+                ]) as usize;
+                pos += 4;
+                assert!(nlen > 0 && pos + nlen <= au.avcc_payload.len());
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(&au.avcc_payload[pos..pos + nlen]);
+                pos += nlen;
+            }
+        };
+
+        let mut frame_seq = 0u64;
+        let encode_step = |enc: &mut VaApiEncoder,
+                           buf: &mut Vec<u8>,
+                           seq: &mut u64,
+                           force_idr: bool|
+         -> EncodedAccessUnit {
+            fill_motion(buf, *seq as u32);
+            let frame = CapturedVideoFrame {
+                sequence: *seq,
+                width: w,
+                height: h,
+                pts_ns: *seq * 16_666_667,
+                pixel_format: PixelFormat::Bgra8888,
+                buffer: VideoInputBuffer::SystemMemory {
+                    data: buf.clone(),
+                    stride: w * 4,
+                },
+            };
+            *seq += 1;
+            enc.encode_frame(&frame, force_idr)
+                .expect("VA-API encode step")
+        };
+
+        // 1. Encode initial IDR + 3 P-frames at 14 Mbps
+        let au0 = encode_step(&mut enc, &mut bgra, &mut frame_seq, true);
+        assert!(au0.is_keyframe);
+        push_avcc_to_annex_b(&mut annex_b, &au0);
+        for _ in 0..3 {
+            let au = encode_step(&mut enc, &mut bgra, &mut frame_seq, false);
+            assert!(!au.is_keyframe);
+            push_avcc_to_annex_b(&mut annex_b, &au);
+        }
+
+        // 2. Dynamically drop bitrate mid-GOP via trait method (no forced IDR, no context teardown)
+        let prev_context = enc.enc_context;
+        {
+            let dyn_enc: &mut dyn H264VideoEncoder = &mut enc;
+            dyn_enc
+                .update_bitrate(2_000_000)
+                .expect("mid-GOP drop to 2 Mbps");
+        }
+        assert_eq!(enc.current_bitrate_bps(), 2_000_000);
+        assert_eq!(
+            enc.enc_context, prev_context,
+            "VAContext must not be recreated"
+        );
+        if enc.rate_control == VA_RC_CBR || enc.rate_control == VA_RC_VBR {
+            assert!(enc.bitrate_update_pending);
+        }
+
+        let p_after_drop = encode_step(&mut enc, &mut bgra, &mut frame_seq, false);
+        assert!(!p_after_drop.is_keyframe);
+        assert!(
+            !enc.bitrate_update_pending,
+            "pending flag must clear after encode"
+        );
+        assert_eq!(
+            enc.avcc_record().expect("avcC intact"),
+            initial_avcc.as_slice(),
+            "SPS/PPS/avcC must remain uncorrupted across bitrate updates"
+        );
+        push_avcc_to_annex_b(&mut annex_b, &p_after_drop);
+
+        for _ in 0..3 {
+            let au = encode_step(&mut enc, &mut bgra, &mut frame_seq, false);
+            assert!(!au.is_keyframe);
+            push_avcc_to_annex_b(&mut annex_b, &au);
+        }
+
+        // 3. Step back up to 10 Mbps mid-GOP, encode P-frames + forced IDR + clamping bounds
+        enc.update_bitrate(10_000_000).expect("step up to 10 Mbps");
+        assert_eq!(enc.current_bitrate_bps(), 10_000_000);
+        let p_after_up = encode_step(&mut enc, &mut bgra, &mut frame_seq, false);
+        assert!(!p_after_up.is_keyframe);
+        assert!(!enc.bitrate_update_pending);
+        push_avcc_to_annex_b(&mut annex_b, &p_after_up);
+
+        enc.update_bitrate(100_000).expect("clamp below min");
+        assert_eq!(enc.current_bitrate_bps(), MIN_ENCODER_BITRATE_BPS);
+        let idr_low = encode_step(&mut enc, &mut bgra, &mut frame_seq, true);
+        assert!(idr_low.is_keyframe);
+        push_avcc_to_annex_b(&mut annex_b, &idr_low);
+
+        enc.update_bitrate(99_000_000).expect("clamp above max");
+        assert_eq!(enc.current_bitrate_bps(), MAX_ENCODER_BITRATE_BPS);
+        let p_high = encode_step(&mut enc, &mut bgra, &mut frame_seq, false);
+        assert!(!p_high.is_keyframe);
+        push_avcc_to_annex_b(&mut annex_b, &p_high);
+
+        // 4. Verify the entire multi-bitrate bitstream decodes cleanly with `ffmpeg` when installed
+        if let Ok(mut child) = std::process::Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-f", "h264", "-i", "pipe:0", "-f", "null", "-",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                stdin.write_all(&annex_b).expect("write VA-API h264 stream");
+            }
+            let out = child.wait_with_output().expect("wait ffmpeg");
+            assert!(
+                out.status.success(),
+                "ffmpeg decode failed across VA-API bitrate updates: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.stderr.is_empty(),
+                "ffmpeg reported decode errors across VA-API bitrate updates: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
