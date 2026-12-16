@@ -23,8 +23,9 @@ use crate::airplay2::http::{parse_http_headers_and_content_length, HttpByteDecod
 use crate::airplay2::tlv8::{
     decode_tlv8, describe_tlv_error, encode_tlv8, screen_capture_acl_opack, TlvItem,
     METHOD_PAIR_SETUP, PAIRING_FLAG_TRANSIENT, TLV_ACL, TLV_ENCRYPTED_DATA, TLV_ERROR,
-    TLV_ERR_BACKOFF, TLV_FLAGS, TLV_IDENTIFIER, TLV_METHOD, TLV_PROOF, TLV_PUBLIC_KEY, TLV_SALT,
-    TLV_SIGNATURE, TLV_STATE,
+    TLV_ERR_AUTHENTICATION, TLV_ERR_BACKOFF, TLV_ERR_BUSY, TLV_ERR_MAX_PEERS, TLV_ERR_MAX_TRIES,
+    TLV_ERR_UNAVAILABLE, TLV_FLAGS, TLV_IDENTIFIER, TLV_METHOD, TLV_PROOF, TLV_PUBLIC_KEY,
+    TLV_RETRY_DELAY, TLV_SALT, TLV_SIGNATURE, TLV_STATE,
 };
 use crate::error::CoreError;
 use crate::hex::{decode_hex_exact, encode_hex};
@@ -783,7 +784,9 @@ impl PairSetupClient {
                 ))
             })?;
 
-        let accessory_id = String::from_utf8_lossy(accessory_id_bytes).into_owned();
+        let accessory_id = String::from_utf8_lossy(accessory_id_bytes)
+            .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+            .to_string();
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -801,17 +804,89 @@ impl PairSetupClient {
     }
 }
 
-/// Checks a decoded TLV8 map for `TLV_ERROR` (`0x07`) and returns a descriptive error if present.
+/// Checks a decoded TLV8 map for `TLV_ERROR` (`0x07`) and returns an actionable error if present.
 pub fn check_tlv_error(stage: &str, tlv: &BTreeMap<u8, Vec<u8>>) -> Result<(), CoreError> {
     if let Some(err_bytes) = tlv.get(&TLV_ERROR) {
         if let Some(&code) = err_bytes.first() {
+            let hint = match code {
+                TLV_ERR_AUTHENTICATION => {
+                    if stage.contains("Pair-Verify") {
+                        " (stored pairing credentials were rejected by receiver; re-pair with an on-screen PIN)"
+                    } else if stage.contains("transient") {
+                        " (receiver requires an on-screen PIN instead of transient PIN 3939)"
+                    } else {
+                        " (verify the 4-digit PIN displayed on the receiver)"
+                    }
+                }
+                TLV_ERR_BACKOFF => {
+                    " (receiver requested pairing cooldown; wait a moment and retry)"
+                }
+                TLV_ERR_MAX_PEERS => {
+                    " (receiver pairing table is full; clear paired devices in TV AirPlay settings)"
+                }
+                TLV_ERR_MAX_TRIES => {
+                    " (too many incorrect PIN attempts; restart pairing on the receiver)"
+                }
+                TLV_ERR_UNAVAILABLE => {
+                    " (pairing mode unavailable on receiver; check TV AirPlay access settings)"
+                }
+                TLV_ERR_BUSY => {
+                    " (receiver is busy with another pairing or AirPlay session; retry shortly)"
+                }
+                _ => "",
+            };
             return Err(CoreError::PairingFailed(format!(
-                "{stage} rejected with TLV error {}: 0x{code:02x}",
+                "{stage} rejected with TLV error {}: 0x{code:02x}{hint}",
                 describe_tlv_error(code)
             )));
         }
     }
     Ok(())
+}
+
+/// Parses optional HAP `TLV_RETRY_DELAY` (`0x08`, 1- or 2-byte LE seconds) into nanoseconds,
+/// falling back to [`PAIR_SETUP_BACKOFF_NS`] (`1.5 s`) when absent or zero, and clamping to
+/// `[500 ms, 10 s]` so a quirky TV cannot stall pairing indefinitely.
+fn parse_tlv_retry_delay_ns(tlv: &BTreeMap<u8, Vec<u8>>) -> TimestampNs {
+    let secs = match tlv.get(&TLV_RETRY_DELAY).map(Vec::as_slice) {
+        Some([b0]) => u64::from(*b0),
+        Some([b0, b1, ..]) => u64::from(u16::from_le_bytes([*b0, *b1])),
+        _ => return PAIR_SETUP_BACKOFF_NS,
+    };
+    if secs == 0 {
+        return PAIR_SETUP_BACKOFF_NS;
+    }
+    secs.saturating_mul(1_000_000_000)
+        .clamp(500_000_000, 10_000_000_000)
+}
+
+/// Returns `true` when `err` indicates that transient PIN 3939 pairing was rejected because the
+/// receiver requires interactive PIN pairing or stricter AirPlay access control.
+pub fn is_transient_pairing_rejected_error(err: &CoreError) -> bool {
+    let CoreError::PairingFailed(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("transient")
+        || lower.contains("0x02")
+        || lower.contains("0x06")
+        || lower.contains("status 403")
+        || lower.contains("status 470")
+}
+
+/// Returns `true` when `err` indicates stored Pair-Verify credentials were rejected by the
+/// receiver and the user should re-pair.
+pub fn is_credential_rejected_error(err: &CoreError) -> bool {
+    let CoreError::PairingFailed(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("pair-verify")
+        && (lower.contains("0x02")
+            || lower.contains("authentication")
+            || lower.contains("signature")
+            || lower.contains("status 403")
+            || lower.contains("status 470"))
 }
 
 /// Generates an RFC 4122 version-4 UUID string using `OsRng`.
@@ -1190,8 +1265,17 @@ impl PairSetupMachine {
         match self.state.clone() {
             PairSetupMachineState::WaitingPinStartHttp => {
                 if status != 200 {
+                    let hint = match status {
+                        401 | 403 | 470 => {
+                            " (check receiver AirPlay pairing policy — 'Require Code' or 'Everyone')"
+                        }
+                        404 | 405 | 501 => {
+                            " (receiver does not use /pair-pin-start; try transient PIN 3939 or explicit PIN)"
+                        }
+                        _ => "",
+                    };
                     return Err(CoreError::PairingFailed(format!(
-                        "POST /pair-pin-start returned HTTP status {status}"
+                        "POST /pair-pin-start returned HTTP status {status}{hint}"
                     )));
                 }
                 self.state = PairSetupMachineState::WaitingPinInput;
@@ -1199,22 +1283,36 @@ impl PairSetupMachine {
                 Ok(false)
             }
             PairSetupMachineState::WaitingM2 { attempt } => {
+                let is_transient = matches!(self.mode, PairSetupMode::TransientPin3939);
+                let stage = if is_transient {
+                    "Pair-Setup M2 (transient)"
+                } else {
+                    "Pair-Setup M2"
+                };
                 if status != 200 {
+                    let hint = match status {
+                        401 | 403 | 470 if is_transient => {
+                            " (receiver requires on-screen PIN pairing instead of transient PIN 3939)"
+                        }
+                        401 | 403 | 470 => " (receiver denied pairing; check AirPlay access settings)",
+                        _ => "",
+                    };
                     return Err(CoreError::PairingFailed(format!(
-                        "POST /pair-setup M2 returned HTTP status {status}"
+                        "POST /pair-setup M2 returned HTTP status {status}{hint}"
                     )));
                 }
                 let m2_tlv = decode_tlv8(&msg.body)?;
                 if let Some(err_bytes) = m2_tlv.get(&TLV_ERROR) {
                     if err_bytes.first().copied() == Some(TLV_ERR_BACKOFF) && attempt < 2 {
+                        let backoff_ns = parse_tlv_retry_delay_ns(&m2_tlv);
                         self.state = PairSetupMachineState::BackoffUntil {
-                            deadline_ns: now_ns.saturating_add(PAIR_SETUP_BACKOFF_NS),
+                            deadline_ns: now_ns.saturating_add(backoff_ns),
                             attempt: attempt + 1,
                         };
                         return Ok(true);
                     }
                 }
-                check_tlv_error("Pair-Setup M2", &m2_tlv)?;
+                check_tlv_error(stage, &m2_tlv)?;
 
                 let salt = m2_tlv.get(&TLV_SALT).ok_or_else(|| {
                     CoreError::PairingFailed("Pair-Setup M2 missing salt (0x02)".to_string())
@@ -1243,13 +1341,19 @@ impl PairSetupMachine {
                 Ok(false)
             }
             PairSetupMachineState::WaitingM4 => {
+                let is_transient = matches!(self.mode, PairSetupMode::TransientPin3939);
+                let stage = if is_transient {
+                    "Pair-Setup M4 (transient)"
+                } else {
+                    "Pair-Setup M4"
+                };
                 if status != 200 {
                     return Err(CoreError::PairingFailed(format!(
                         "POST /pair-setup M4 returned HTTP status {status}"
                     )));
                 }
                 let m4_tlv = decode_tlv8(&msg.body)?;
-                check_tlv_error("Pair-Setup M4", &m4_tlv)?;
+                check_tlv_error(stage, &m4_tlv)?;
 
                 let server_m2 = m4_tlv.get(&TLV_PROOF).ok_or_else(|| {
                     CoreError::PairingFailed(
@@ -1450,7 +1554,9 @@ impl PairSetupMachine {
                 let pending = self.pending_identity.take().ok_or_else(|| {
                     CoreError::PairingFailed("internal client identity missing in M6".to_string())
                 })?;
-                let accessory_id = String::from_utf8_lossy(accessory_id_bytes).into_owned();
+                let accessory_id = String::from_utf8_lossy(accessory_id_bytes)
+                    .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+                    .to_string();
 
                 let cred = DeviceCredential {
                     device_id: accessory_id.clone(),

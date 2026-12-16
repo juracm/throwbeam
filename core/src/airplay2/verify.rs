@@ -161,8 +161,14 @@ impl PairVerifyMachine {
         match self.state {
             PairVerifyState::WaitingV2 => {
                 if status != 200 {
+                    let hint = match status {
+                        401 | 403 | 470 => {
+                            " (stored pairing credentials were rejected; re-pair with an on-screen PIN)"
+                        }
+                        _ => "",
+                    };
                     return Err(CoreError::PairingFailed(format!(
-                        "POST /pair-verify V2 returned HTTP status {status}"
+                        "POST /pair-verify V2 returned HTTP status {status}{hint}"
                     )));
                 }
                 let v2_tlv = decode_tlv8(&msg.body)?;
@@ -190,8 +196,14 @@ impl PairVerifyMachine {
             }
             PairVerifyState::WaitingV4 => {
                 if status != 200 {
+                    let hint = match status {
+                        401 | 403 | 470 => {
+                            " (stored pairing credentials were rejected; re-pair with an on-screen PIN)"
+                        }
+                        _ => "",
+                    };
                     return Err(CoreError::PairingFailed(format!(
-                        "POST /pair-verify V4 returned HTTP status {status}"
+                        "POST /pair-verify V4 returned HTTP status {status}{hint}"
                     )));
                 }
                 let v4_tlv = decode_tlv8(&msg.body)?;

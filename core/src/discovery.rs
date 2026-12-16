@@ -53,10 +53,16 @@ impl AirPlayFeatures {
     pub const AUDIO_AAC_ELD: u64 = 1 << 19;
     /// Mandatory HomeKit HAP CoreUtils SRP-6a + X25519 Pairing.
     pub const SUPPORTS_COREUTILS_PAIRING: u64 = 1 << 38;
+    /// AirPlay 2 buffered audio (`streamType = 103`, common on HomePod and AirPlay 2 speakers).
+    pub const SUPPORTS_BUFFERED_AUDIO: u64 = 1 << 40;
     /// IEEE 1588 / AirPlay 2 PTP nanosecond timeline synchronization.
     pub const SUPPORTS_PTP: u64 = 1 << 41;
     /// Multi-screen / HEVC screen stream extensions.
     pub const SUPPORTS_SCREEN_MULTI_HEVC: u64 = 1 << 42;
+    /// HomeKit pairing and access control extensions.
+    pub const SUPPORTS_HK_PAIRING: u64 = 1 << 46;
+    /// HomeKit HAP transient pairing (`PIN = "3939"`, `TLVFlags = 0x10`).
+    pub const SUPPORTS_TRANSIENT_PAIRING: u64 = 1 << 48;
 
     /// Parses an AirPlay `features` string into a 64-bit bitmask.
     ///
@@ -98,25 +104,36 @@ impl AirPlayFeatures {
                     "invalid split features string '{s}': more than 2 words"
                 )));
             }
-            let low_clean = strip_hex_prefix(low_raw.trim());
-            let high_clean = strip_hex_prefix(high_raw.trim());
+            let low_trimmed = low_raw.trim();
+            let high_trimmed = high_raw.trim();
+            if low_trimmed.is_empty() && high_trimmed.is_empty() {
+                return Err(CoreError::ProtocolParse(format!(
+                    "invalid empty split features string '{s}'"
+                )));
+            }
 
-            let low = u32::from_str_radix(low_clean, 16).map_err(|e| {
-                CoreError::ProtocolParse(format!(
-                    "failed to parse low feature word '{low_raw}': {e}"
-                ))
-            })? as u64;
-            let high = u32::from_str_radix(high_clean, 16).map_err(|e| {
-                CoreError::ProtocolParse(format!(
-                    "failed to parse high feature word '{high_raw}': {e}"
-                ))
-            })? as u64;
+            let low = if low_trimmed.is_empty() {
+                0u64
+            } else {
+                parse_feature_half_word(low_trimmed, "low")?
+            };
+            let high = if high_trimmed.is_empty() {
+                0u64
+            } else {
+                parse_feature_half_word(high_trimmed, "high")?
+            };
 
             return Ok(Self((high << 32) | (low & 0xFFFF_FFFF)));
         }
 
         if let Some(hex_body) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-            let val = u64::from_str_radix(hex_body, 16).map_err(|e| {
+            let clean = hex_body.trim();
+            if clean.is_empty() {
+                return Err(CoreError::ProtocolParse(format!(
+                    "failed to parse empty hex features '{s}'"
+                )));
+            }
+            let val = u64::from_str_radix(clean, 16).map_err(|e| {
                 CoreError::ProtocolParse(format!("failed to parse hex features '{s}': {e}"))
             })?;
             return Ok(Self(val));
@@ -173,6 +190,11 @@ impl AirPlayFeatures {
     }
 
     #[inline]
+    pub const fn supports_buffered_audio(self) -> bool {
+        self.has(Self::SUPPORTS_BUFFERED_AUDIO)
+    }
+
+    #[inline]
     pub const fn supports_ptp(self) -> bool {
         self.has(Self::SUPPORTS_PTP)
     }
@@ -180,6 +202,82 @@ impl AirPlayFeatures {
     #[inline]
     pub const fn supports_screen_multi_hevc(self) -> bool {
         self.has(Self::SUPPORTS_SCREEN_MULTI_HEVC)
+    }
+
+    #[inline]
+    pub const fn supports_hk_pairing(self) -> bool {
+        self.has(Self::SUPPORTS_HK_PAIRING)
+    }
+
+    #[inline]
+    pub const fn supports_transient_pairing(self) -> bool {
+        self.has(Self::SUPPORTS_TRANSIENT_PAIRING)
+    }
+
+    /// Returns `true` when any AirPlay audio streaming capability bit is advertised
+    /// (`AUDIO`, `AUDIO_ALAC`, `AUDIO_AAC_ELD`, or `SUPPORTS_BUFFERED_AUDIO`).
+    #[inline]
+    pub const fn supports_any_audio(self) -> bool {
+        self.supports_audio()
+            || self.supports_alac()
+            || self.supports_aac_eld()
+            || self.supports_buffered_audio()
+    }
+
+    /// Returns `true` when audio capability is advertised without `SCREEN_MIRRORING` (bit 7).
+    #[inline]
+    pub const fn is_audio_only(self) -> bool {
+        !self.supports_screen_mirroring() && self.supports_any_audio()
+    }
+}
+
+/// High-level AirPlay 2 receiver capability classification derived from feature flags,
+/// audio capabilities, and device model metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ReceiverKind {
+    /// Receiver supports both screen mirroring (`SCREEN_MIRRORING` bit 7) and audio streaming.
+    DisplayAndAudio,
+    /// Audio-only AirPlay 2 speaker / AVR (e.g., HomePod, Sonos, Denon) advertising audio
+    /// streaming without `SCREEN_MIRRORING`.
+    AudioOnly,
+    /// Unsupported receiver (e.g., macOS AirPlay Receiver or incomplete stub with neither
+    /// mirroring nor audio capability).
+    Unsupported,
+}
+
+impl ReceiverKind {
+    /// Returns `true` if this receiver supports screen mirroring video (`streamType = 110`).
+    #[inline]
+    pub const fn supports_video(self) -> bool {
+        matches!(self, Self::DisplayAndAudio)
+    }
+
+    /// Returns `true` if this receiver supports realtime audio streaming (`streamType = 96`).
+    #[inline]
+    pub const fn supports_audio(self) -> bool {
+        matches!(self, Self::DisplayAndAudio | Self::AudioOnly)
+    }
+
+    /// Returns `true` if this receiver is strictly an audio-only endpoint (no video mirroring).
+    #[inline]
+    pub const fn is_audio_only(self) -> bool {
+        matches!(self, Self::AudioOnly)
+    }
+
+    /// Returns `true` if ThrowBeam can cast to this receiver (either `DisplayAndAudio` or `AudioOnly`).
+    #[inline]
+    pub const fn is_supported(self) -> bool {
+        matches!(self, Self::DisplayAndAudio | Self::AudioOnly)
+    }
+
+    /// Human-readable capability label without trademarked terms.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DisplayAndAudio => "Display + Audio",
+            Self::AudioOnly => "Audio Only",
+            Self::Unsupported => "Unsupported",
+        }
     }
 }
 
@@ -201,20 +299,20 @@ impl AirPlayStatusFlags {
         }
 
         if let Some(hex_body) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-            let val = u32::from_str_radix(hex_body, 16).map_err(|e| {
+            let val = u64::from_str_radix(hex_body.trim(), 16).map_err(|e| {
                 CoreError::ProtocolParse(format!("failed to parse hex statusFlags '{s}': {e}"))
             })?;
-            return Ok(Self(val));
+            return Ok(Self(val as u32));
         }
 
-        if let Ok(val) = s.parse::<u32>() {
-            return Ok(Self(val));
+        if let Ok(val) = s.parse::<u64>() {
+            return Ok(Self(val as u32));
         }
 
-        let val_hex = u32::from_str_radix(s, 16).map_err(|e| {
+        let val_hex = u64::from_str_radix(s, 16).map_err(|e| {
             CoreError::ProtocolParse(format!("failed to parse statusFlags '{s}': {e}"))
         })?;
-        Ok(Self(val_hex))
+        Ok(Self(val_hex as u32))
     }
 
     #[inline]
@@ -333,7 +431,8 @@ impl DiscoveredDevice {
 
         let mut device_id = txt_map
             .get("deviceid")
-            .map(|s| s.trim().to_ascii_uppercase())
+            .or_else(|| txt_map.get("id"))
+            .map(|s| normalize_device_id_str(s))
             .filter(|s| !s.is_empty())
             .unwrap_or_default();
         let clean_name = instance_name
@@ -347,15 +446,7 @@ impl DiscoveredDevice {
             let raw_mac = raw_mac_part.trim_end_matches('\\');
             friendly_name = after_at.to_string();
             if device_id.is_empty() {
-                if raw_mac.len() == 12 && raw_mac.chars().all(|c| c.is_ascii_hexdigit()) {
-                    let mut pairs = Vec::with_capacity(6);
-                    for i in (0..12).step_by(2) {
-                        pairs.push(raw_mac[i..i + 2].to_ascii_uppercase());
-                    }
-                    device_id = pairs.join(":");
-                } else {
-                    device_id = raw_mac.to_ascii_uppercase();
-                }
+                device_id = normalize_device_id_str(raw_mac);
             }
         }
 
@@ -367,6 +458,7 @@ impl DiscoveredDevice {
             .get("model")
             .filter(|s| !is_unknown_model(s))
             .or_else(|| txt_map.get("am").filter(|s| !is_unknown_model(s)))
+            .or_else(|| txt_map.get("manufacturer").filter(|s| !is_unknown_model(s)))
             .cloned()
             .or_else(|| {
                 txt_map
@@ -378,26 +470,33 @@ impl DiscoveredDevice {
 
         let feat_str = txt_map
             .get("features")
-            .or_else(|| txt_map.get("ft"))
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| txt_map.get("ft").filter(|s| !s.trim().is_empty()))
             .map(String::as_str)
             .unwrap_or("");
-        let features = AirPlayFeatures::parse(feat_str).unwrap_or_default();
+        let mut features = AirPlayFeatures::parse(feat_str).unwrap_or_default();
+        if features.bits() == 0 {
+            features = infer_raop_txt_audio_features(&txt_map);
+        }
 
         let flags_str = txt_map
             .get("flags")
-            .or_else(|| txt_map.get("sf"))
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| txt_map.get("sf").filter(|s| !s.trim().is_empty()))
+            .or_else(|| txt_map.get("statusflags").filter(|s| !s.trim().is_empty()))
             .map(String::as_str)
             .unwrap_or("");
         let status_flags = AirPlayStatusFlags::parse(flags_str).unwrap_or_default();
 
-        let public_key_hex = txt_map.get("pk").and_then(|pk_hex| {
-            decode_hex_vec(pk_hex)
-                .ok()
-                .filter(|b| b.len() == 32)
-                .map(|b| encode_hex(&b))
-        });
+        let public_key_hex = txt_map
+            .get("pk")
+            .and_then(|pk_hex| decode_public_key_hex(pk_hex));
 
-        let pairing_id = txt_map.get("pi").filter(|s| !s.is_empty()).cloned();
+        let pairing_id = txt_map
+            .get("pi")
+            .or_else(|| txt_map.get("psi"))
+            .filter(|s| !s.is_empty())
+            .cloned();
         let source_version = txt_map
             .get("srcvers")
             .or_else(|| txt_map.get("vs"))
@@ -462,7 +561,9 @@ impl DiscoveredDevice {
                 && other.discovery_source == DiscoverySource::MdnsMulticast
                 && self.port == DEFAULT_AIRPLAY_PORT
                 && other.port == 5000
-                && self.can_screen_mirror();
+                && (self.can_screen_mirror()
+                    || self.supports_coreutils_pairing()
+                    || self.supports_audio_streaming());
             if !avoid_raop_downgrade && (self.port == 0 || other_auth || !self_auth) {
                 self.port = other.port;
             }
@@ -551,6 +652,14 @@ impl DiscoveredDevice {
         self.features.supports_screen_mirroring()
     }
 
+    /// Returns `true` if this receiver advertises realtime or buffered AirPlay audio streaming
+    /// capabilities (`AUDIO`, `AUDIO_ALAC`, `AUDIO_AAC_ELD`, `SUPPORTS_BUFFERED_AUDIO`, or
+    /// `GET /info` `realtime_audio_formats`).
+    #[inline]
+    pub const fn supports_audio_streaming(&self) -> bool {
+        self.features.supports_any_audio() || self.realtime_audio_formats != 0
+    }
+
     /// Returns `true` if this receiver is a macOS laptop, desktop, or virtual machine running
     /// macOS AirPlay Receiver (which advertises `SCREEN_MIRRORING` bit 7 on Monterey+, but rejects
     /// third-party non-iCloud/Sidecar display mirroring and extending).
@@ -565,11 +674,54 @@ impl DiscoveredDevice {
         false
     }
 
+    /// Classifies this receiver into [`ReceiverKind::DisplayAndAudio`], [`ReceiverKind::AudioOnly`],
+    /// or [`ReceiverKind::Unsupported`].
+    pub fn receiver_kind(&self) -> ReceiverKind {
+        if self.is_macos_receiver() {
+            return ReceiverKind::Unsupported;
+        }
+        if self.can_screen_mirror() {
+            ReceiverKind::DisplayAndAudio
+        } else if self.supports_audio_streaming() {
+            ReceiverKind::AudioOnly
+        } else {
+            ReceiverKind::Unsupported
+        }
+    }
+
     /// Returns `true` if this receiver supports AirPlay screen mirroring and is a supported
     /// display target (excluding macOS computers).
     #[inline]
     pub fn is_supported_screen_receiver(&self) -> bool {
-        self.can_screen_mirror() && !self.is_macos_receiver()
+        self.receiver_kind() == ReceiverKind::DisplayAndAudio
+    }
+
+    /// Returns `true` if this receiver is a supported video mirroring display target (alias for
+    /// [`Self::is_supported_screen_receiver`]).
+    #[inline]
+    pub fn supports_video_mirroring(&self) -> bool {
+        self.is_supported_screen_receiver()
+    }
+
+    /// Returns `true` if this receiver is an audio-only AirPlay 2 speaker/AVR (e.g., HomePod)
+    /// advertising audio without `SCREEN_MIRRORING` (and not a macOS computer).
+    #[inline]
+    pub fn is_audio_only(&self) -> bool {
+        self.receiver_kind() == ReceiverKind::AudioOnly
+    }
+
+    /// Returns `true` if this receiver supports ThrowBeam audio casting (both `DisplayAndAudio`
+    /// TVs and `AudioOnly` speakers, excluding macOS computers).
+    #[inline]
+    pub fn is_supported_audio_receiver(&self) -> bool {
+        self.receiver_kind().supports_audio()
+    }
+
+    /// Returns `true` if this receiver is supported by ThrowBeam for either display+audio
+    /// mirroring or audio-only casting (excluding macOS computers and incomplete stubs).
+    #[inline]
+    pub fn is_supported_receiver(&self) -> bool {
+        self.receiver_kind().is_supported()
     }
 
     #[inline]
@@ -581,6 +733,12 @@ impl DiscoveredDevice {
     pub const fn requires_pairing(&self) -> bool {
         self.status_flags.requires_pairing()
     }
+}
+
+/// Retains all supported ThrowBeam receivers ([`ReceiverKind::DisplayAndAudio`] and
+/// [`ReceiverKind::AudioOnly`]), dropping macOS computers and incomplete non-AirPlay stubs.
+pub fn retain_supported_receivers(devices: &mut Vec<DiscoveredDevice>) {
+    devices.retain(DiscoveredDevice::is_supported_receiver);
 }
 
 #[inline]
@@ -690,6 +848,103 @@ fn strip_hex_prefix(s: &str) -> &str {
         .unwrap_or(s)
 }
 
+fn parse_feature_half_word(raw: &str, label: &str) -> Result<u64, CoreError> {
+    let clean = strip_hex_prefix(raw.trim()).trim();
+    if clean.is_empty() {
+        return Err(CoreError::ProtocolParse(format!(
+            "empty {label} feature word '{raw}'"
+        )));
+    }
+    let val = u64::from_str_radix(clean, 16).map_err(|e| {
+        CoreError::ProtocolParse(format!("failed to parse {label} feature word '{raw}': {e}"))
+    })?;
+    if val > u64::from(u32::MAX) {
+        return Err(CoreError::ProtocolParse(format!(
+            "{label} feature word '{raw}' exceeds 32 bits"
+        )));
+    }
+    Ok(val)
+}
+
+fn normalize_device_id_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Canonicalize bare 12-hex ("02AABBCCDD01") or hyphen-separated ("02-AA-BB-CC-DD-01") MACs.
+    let hex_only: String = trimmed.chars().filter(|c| *c != ':' && *c != '-').collect();
+    let is_sep_mac = trimmed.len() == 17
+        && trimmed.as_bytes().iter().enumerate().all(|(i, b)| {
+            if i % 3 == 2 {
+                *b == b':' || *b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        });
+    if (trimmed.len() == 12 || is_sep_mac)
+        && hex_only.len() == 12
+        && hex_only.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let upper = hex_only.to_ascii_uppercase();
+        let mut out = String::with_capacity(17);
+        for i in (0..12).step_by(2) {
+            if i > 0 {
+                out.push(':');
+            }
+            out.push_str(&upper[i..i + 2]);
+        }
+        return out;
+    }
+    trimmed.to_ascii_uppercase()
+}
+
+fn decode_public_key_hex(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != ':' && *c != '-')
+        .collect();
+    decode_hex_vec(&cleaned)
+        .ok()
+        .filter(|b| b.len() == 32)
+        .map(|b| encode_hex(&b))
+}
+
+fn infer_raop_txt_audio_features(txt_map: &BTreeMap<String, String>) -> AirPlayFeatures {
+    let mut bits = 0u64;
+    if let Some(cn) = txt_map.get("cn") {
+        for tok in cn.split(',').map(str::trim) {
+            match tok {
+                "0" => bits |= AirPlayFeatures::AUDIO,
+                "1" => bits |= AirPlayFeatures::AUDIO | AirPlayFeatures::AUDIO_ALAC,
+                "2" => bits |= AirPlayFeatures::AUDIO,
+                "3" => bits |= AirPlayFeatures::AUDIO | AirPlayFeatures::AUDIO_AAC_ELD,
+                _ => {}
+            }
+        }
+    }
+    if bits == 0
+        && txt_map.contains_key("ch")
+        && txt_map.contains_key("sr")
+        && txt_map.contains_key("ss")
+    {
+        bits |= AirPlayFeatures::AUDIO;
+    }
+    AirPlayFeatures(bits)
+}
+
+fn describe_get_info_status(status_code: u16) -> String {
+    match status_code {
+        401 | 403 | 470 => format!(
+            "GET /info returned HTTP/RTSP {status_code} (access denied — check the TV/speaker's AirPlay access policy is set to 'Everyone' or 'Same Network')"
+        ),
+        404 => "GET /info returned 404 Not Found (endpoint is reachable, but does not expose an AirPlay 2 /info service on this port)".to_string(),
+        500..=599 => format!(
+            "GET /info returned server error {status_code} (receiver AirPlay daemon may still be initializing; retry in a few seconds)"
+        ),
+        other => format!("GET /info returned non-200 status code: {other}"),
+    }
+}
+
 /// Builds the wire-format RTSP `GET /info` request for Direct-IP Travel Mode (`sans-I/O`).
 pub fn build_get_info_request(host_header: &str) -> Vec<u8> {
     format!(
@@ -708,8 +963,8 @@ pub fn parse_get_info_http_message(
         CoreError::ProtocolParse("GET /info HTTP message missing status code".to_string())
     })?;
     if status_code != 200 {
-        return Err(CoreError::ProtocolParse(format!(
-            "GET /info returned non-200 status code: {status_code}"
+        return Err(CoreError::ProtocolParse(describe_get_info_status(
+            status_code,
         )));
     }
     parse_get_info_response(&msg.body, ip, port)
@@ -741,8 +996,8 @@ pub fn probe_direct_ip(addr_str: &str, timeout: Duration) -> Result<DiscoveredDe
 
     let (status_code, _headers, body) = read_rtsp_or_http_response(&mut stream)?;
     if status_code != 200 {
-        return Err(CoreError::ProtocolParse(format!(
-            "GET /info returned non-200 status code: {status_code}"
+        return Err(CoreError::ProtocolParse(describe_get_info_status(
+            status_code,
         )));
     }
 
@@ -763,13 +1018,17 @@ pub fn parse_get_info_response(
     let id = dict
         .get("deviceID")
         .or_else(|| dict.get("deviceid"))
+        .or_else(|| dict.get("macAddress"))
+        .or_else(|| dict.get("macaddress"))
         .and_then(BplistValue::as_str)
-        .map(|s| s.trim().to_ascii_uppercase())
+        .map(normalize_device_id_str)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "00:00:00:00:00:00".to_string());
 
     let name = dict
         .get("name")
+        .or_else(|| dict.get("deviceName"))
+        .or_else(|| dict.get("friendlyName"))
         .and_then(BplistValue::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -779,54 +1038,86 @@ pub fn parse_get_info_response(
     let model = dict
         .get("model")
         .and_then(BplistValue::as_str)
+        .filter(|s| !is_unknown_model(s))
+        .or_else(|| {
+            dict.get("modelName")
+                .and_then(BplistValue::as_str)
+                .filter(|s| !is_unknown_model(s))
+        })
+        .or_else(|| {
+            dict.get("am")
+                .and_then(BplistValue::as_str)
+                .filter(|s| !is_unknown_model(s))
+        })
+        .or_else(|| {
+            dict.get("manufacturer")
+                .and_then(BplistValue::as_str)
+                .filter(|s| !is_unknown_model(s))
+        })
+        .map(str::trim)
         .unwrap_or("Unknown")
         .to_string();
 
-    let features = match dict.get("features") {
+    let features = match dict.get("features").or_else(|| dict.get("ft")) {
         Some(BplistValue::UInt(v)) => AirPlayFeatures(*v),
         Some(BplistValue::Int(v)) => AirPlayFeatures(*v as u64),
         Some(BplistValue::String(s)) => AirPlayFeatures::parse(s)?,
         _ => AirPlayFeatures(0),
     };
 
-    let status_flags = match dict.get("statusFlags").or_else(|| dict.get("flags")) {
+    let status_flags = match dict
+        .get("statusFlags")
+        .or_else(|| dict.get("flags"))
+        .or_else(|| dict.get("sf"))
+    {
         Some(BplistValue::UInt(v)) => AirPlayStatusFlags(*v as u32),
         Some(BplistValue::Int(v)) => AirPlayStatusFlags(*v as u32),
         Some(BplistValue::String(s)) => AirPlayStatusFlags::parse(s)?,
         _ => AirPlayStatusFlags(0),
     };
 
-    let public_key_hex = match dict.get("pk") {
+    let public_key_hex = match dict.get("pk").or_else(|| dict.get("publicKey")) {
         Some(BplistValue::Data(bytes)) if bytes.len() == 32 => Some(encode_hex(bytes)),
-        Some(BplistValue::String(s)) => decode_hex_vec(s)
-            .ok()
-            .filter(|b| b.len() == 32)
-            .map(|b| encode_hex(&b)),
+        Some(BplistValue::String(s)) => decode_public_key_hex(s),
         _ => None,
     };
 
     let pairing_id = dict
         .get("pi")
+        .or_else(|| dict.get("psi"))
         .and_then(BplistValue::as_str)
+        .filter(|s| !s.trim().is_empty())
         .map(String::from);
 
     let source_version = dict
         .get("sourceVersion")
         .or_else(|| dict.get("srcvers"))
+        .or_else(|| dict.get("vs"))
         .and_then(BplistValue::as_str)
+        .filter(|s| !s.trim().is_empty())
         .map(String::from);
 
     let max_display_mode = dict.get("displays").and_then(|v| match v {
-        BplistValue::Array(arr) => arr.first().and_then(|first| {
-            let d = first.as_dict()?;
-            let w = d.get("width")?.as_u64()? as u32;
-            let h = d.get("height")?.as_u64()? as u32;
-            let hz = d
-                .get("refreshRate")
-                .and_then(BplistValue::as_u64)
-                .unwrap_or(60) as u32;
-            Some((w, h, hz))
-        }),
+        BplistValue::Array(arr) => arr
+            .iter()
+            .filter_map(|entry| {
+                let d = entry.as_dict()?;
+                let w = d
+                    .get("width")
+                    .or_else(|| d.get("widthPixels"))
+                    .and_then(bplist_positive_u32)?;
+                let h = d
+                    .get("height")
+                    .or_else(|| d.get("heightPixels"))
+                    .and_then(bplist_positive_u32)?;
+                let hz = d
+                    .get("refreshRate")
+                    .or_else(|| d.get("maxFPS"))
+                    .and_then(bplist_positive_u32)
+                    .unwrap_or(60);
+                Some((w, h, hz))
+            })
+            .max_by_key(|&(w, h, hz)| (u64::from(w) * u64::from(h), hz)),
         _ => None,
     });
 
@@ -834,6 +1125,9 @@ pub fn parse_get_info_response(
         Some(BplistValue::Bool(v)) => *v,
         Some(BplistValue::UInt(v)) => *v != 0,
         Some(BplistValue::Int(v)) => *v != 0,
+        Some(BplistValue::String(s)) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+        }
         _ => false,
     };
 
@@ -863,6 +1157,19 @@ fn bplist_bits_u64(val: &BplistValue) -> Option<u64> {
     match val {
         BplistValue::UInt(v) => Some(*v),
         BplistValue::Int(v) => Some(*v as u64),
+        _ => None,
+    }
+}
+
+#[inline]
+fn bplist_positive_u32(val: &BplistValue) -> Option<u32> {
+    match val {
+        BplistValue::UInt(v) if *v > 0 && *v <= u64::from(u32::MAX) => Some(*v as u32),
+        BplistValue::Int(v) if *v > 0 && *v <= i64::from(u32::MAX) => Some(*v as u32),
+        BplistValue::Real(r) if r.is_finite() && *r > 0.0 && *r <= f64::from(u32::MAX) => {
+            let rounded = r.round() as u32;
+            (rounded > 0).then_some(rounded)
+        }
         _ => None,
     }
 }
@@ -970,23 +1277,58 @@ fn read_rtsp_or_http_response(stream: &mut TcpStream) -> Result<RawRtspHttpRespo
         crate::airplay2::http::parse_http_headers_and_content_length(lines)?;
 
     let mut body = Vec::with_capacity(content_length);
-    if buf.len() > header_end_pos {
-        let already = &buf[header_end_pos..];
-        let take = already.len().min(content_length);
-        body.extend_from_slice(&already[..take]);
-    }
-
-    while body.len() < content_length {
-        let n = stream.read(&mut chunk)?;
-        if n == 0 {
-            return Err(CoreError::Network(format!(
-                "unexpected EOF reading response body ({}/{})",
-                body.len(),
-                content_length
-            )));
+    if !headers.contains_key("content-length") {
+        // Close-delimited fallback for quirky third-party TVs that omit Content-Length on GET /info.
+        if buf.len() > header_end_pos {
+            let already = &buf[header_end_pos..];
+            if already.len() > crate::airplay2::http::MAX_HTTP_BODY_BYTES {
+                return Err(CoreError::ProtocolParse(
+                    "close-delimited GET /info body exceeded maximum body limit".to_string(),
+                ));
+            }
+            body.extend_from_slice(already);
         }
-        let rem = content_length - body.len();
-        body.extend_from_slice(&chunk[..n.min(rem)]);
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if body.len().saturating_add(n) > crate::airplay2::http::MAX_HTTP_BODY_BYTES {
+                        return Err(CoreError::ProtocolParse(
+                            "close-delimited GET /info body exceeded maximum body limit"
+                                .to_string(),
+                        ));
+                    }
+                    body.extend_from_slice(&chunk[..n]);
+                }
+                Err(e)
+                    if (e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut)
+                        && !body.is_empty() =>
+                {
+                    break;
+                }
+                Err(e) => return Err(CoreError::from(e)),
+            }
+        }
+    } else {
+        if buf.len() > header_end_pos {
+            let already = &buf[header_end_pos..];
+            let take = already.len().min(content_length);
+            body.extend_from_slice(&already[..take]);
+        }
+
+        while body.len() < content_length {
+            let n = stream.read(&mut chunk)?;
+            if n == 0 {
+                return Err(CoreError::Network(format!(
+                    "unexpected EOF reading response body ({}/{})",
+                    body.len(),
+                    content_length
+                )));
+            }
+            let rem = content_length - body.len();
+            body.extend_from_slice(&chunk[..n.min(rem)]);
+        }
     }
 
     Ok((status_code, headers, body))
@@ -1347,10 +1689,12 @@ pub fn discover_receivers(
     if let Some(ip_str) = direct_ip_fallback {
         let probe_timeout = timeout.max(Duration::from_millis(1500));
         let direct_dev = probe_direct_ip(ip_str, probe_timeout)?;
-        if let Some(existing) = devices
-            .iter_mut()
-            .find(|d| d.id.eq_ignore_ascii_case(&direct_dev.id))
-        {
+        if let Some(existing) = devices.iter_mut().find(|d| {
+            d.id.eq_ignore_ascii_case(&direct_dev.id)
+                || (!(is_mac_device_id(&d.id) && is_mac_device_id(&direct_dev.id))
+                    && d.ip == direct_dev.ip
+                    && d.port == direct_dev.port)
+        }) {
             existing.merge_from(&direct_dev);
         } else {
             devices.push(direct_dev);
@@ -1886,6 +2230,8 @@ impl MdnsRecordCache {
             {
                 let preserve_ip = existing_meta.has_resolved_ip && !cand_meta.has_resolved_ip;
                 let preserve_srv = existing_meta.has_srv && !cand_meta.has_srv;
+                let preserve_airplay_port =
+                    existing_meta.is_airplay && existing_meta.has_srv && !cand_meta.is_airplay;
                 let saved_ip = existing_dev.ip;
                 let saved_port = existing_dev.port;
                 let saved_host = existing_dev.host_name.clone();
@@ -1898,6 +2244,8 @@ impl MdnsRecordCache {
                 if preserve_srv {
                     existing_dev.port = saved_port;
                     existing_dev.host_name = saved_host;
+                } else if preserve_airplay_port {
+                    existing_dev.port = saved_port;
                 }
 
                 existing_meta.is_airplay |= cand_meta.is_airplay;
@@ -3231,5 +3579,230 @@ mod tests {
         for ip in &ifaces {
             assert!(!ip.is_loopback(), "loopback interfaces must be excluded");
         }
+    }
+
+    #[test]
+    fn test_receiver_kind_classification_homepod_audio_only_and_dedup() {
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 70));
+
+        // 1. HomePod mini advertising both _airplay._tcp (port 7000) and _raop._tcp (port 5000)
+        //    with AUDIO + ALAC + CoreUtils pairing and NO SCREEN_MIRRORING bit 7.
+        let mut cache = MdnsRecordCache::new();
+        let mut pkt = build_dns_header(0x8400, 0, 7, 0, 0);
+        append_ptr_rr(
+            &mut pkt,
+            "_airplay._tcp.local",
+            "Kitchen HomePod._airplay._tcp.local",
+            120,
+        );
+        append_srv_rr(
+            &mut pkt,
+            "Kitchen HomePod._airplay._tcp.local",
+            7000,
+            "Kitchen-HomePod.local",
+            120,
+        );
+        append_txt_rr(
+            &mut pkt,
+            "Kitchen HomePod._airplay._tcp.local",
+            &[
+                "deviceid=aa-bb-cc-dd-ee-11",
+                "features=0x445F8A00,0x1C340",
+                "flags=0x4",
+                "model=AudioAccessory5,1",
+                "srcvers=366.0",
+            ],
+            120,
+        );
+        append_ptr_rr(
+            &mut pkt,
+            "_raop._tcp.local",
+            "AABBCCDDEE11@Kitchen HomePod._raop._tcp.local",
+            120,
+        );
+        append_srv_rr(
+            &mut pkt,
+            "AABBCCDDEE11@Kitchen HomePod._raop._tcp.local",
+            5000,
+            "Kitchen-HomePod.local",
+            120,
+        );
+        append_txt_rr(
+            &mut pkt,
+            "AABBCCDDEE11@Kitchen HomePod._raop._tcp.local",
+            &[
+                "am=AudioAccessory5,1",
+                "cn=0,1,2,3",
+                "ch=2",
+                "sr=44100",
+                "ss=16",
+                "ft=0x445F8A00,0x1C340",
+            ],
+            120,
+        );
+        append_a_rr(
+            &mut pkt,
+            "Kitchen-HomePod.local",
+            Ipv4Addr::new(192, 0, 2, 70),
+            120,
+        );
+        cache.ingest_packet(&pkt, ip).expect("ingest homepod");
+
+        let mut devices = cache.materialize_devices();
+        assert_eq!(
+            devices.len(),
+            1,
+            "HomePod _airplay + _raop must deduplicate"
+        );
+        let hp = &devices[0];
+        assert_eq!(hp.id, "AA:BB:CC:DD:EE:11");
+        assert_eq!(hp.name, "Kitchen HomePod");
+        assert_eq!(
+            hp.port, 7000,
+            "AirPlay 2 port 7000 must not be downgraded to RAOP 5000"
+        );
+        assert_eq!(hp.receiver_kind(), ReceiverKind::AudioOnly);
+        assert!(hp.is_audio_only());
+        assert!(!hp.supports_video_mirroring());
+        assert!(!hp.is_supported_screen_receiver());
+        assert!(hp.supports_audio_streaming());
+        assert!(hp.is_supported_audio_receiver());
+        assert!(hp.is_supported_receiver());
+
+        // Merge order reversal: merging RAOP port 5000 into AirPlay port 7000 preserves 7000
+        let raop_only = DiscoveredDevice::from_txt(
+            "AABBCCDDEE11@Kitchen HomePod",
+            Some("Kitchen-HomePod.local."),
+            ip,
+            5000,
+            &["am=AudioAccessory5,1".to_string(), "cn=0,1".to_string()],
+        );
+        assert!(raop_only.is_audio_only());
+        assert!(raop_only.features.supports_audio());
+        assert!(raop_only.features.supports_alac());
+
+        let mut airplay_first = hp.clone();
+        airplay_first.merge_from(&raop_only);
+        assert_eq!(airplay_first.port, 7000);
+        assert_eq!(airplay_first.receiver_kind(), ReceiverKind::AudioOnly);
+
+        // retain_supported_receivers keeps DisplayAndAudio + AudioOnly and drops macOS + stubs
+        let tv = DiscoveredDevice::from_txt(
+            "Living Room",
+            Some("Living-Room.local."),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50)),
+            7000,
+            &[
+                "deviceid=02:AA:BB:CC:DD:01".to_string(),
+                "features=0x4A7FDFD5,0x3C177FDE".to_string(),
+                "model=AppleTV11,1".to_string(),
+            ],
+        );
+        let mac = DiscoveredDevice::from_txt(
+            "Work MacBook",
+            Some("Work-MacBook.local."),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 62)),
+            7000,
+            &[
+                "deviceid=02:AA:BB:CC:DD:02".to_string(),
+                "features=0x4A7FDFD5,0x3C177FDE".to_string(),
+                "model=Mac15,12".to_string(),
+            ],
+        );
+        let bare_stub = DiscoveredDevice::from_txt(
+            "Incomplete",
+            None,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
+            7000,
+            &[],
+        );
+        assert_eq!(tv.receiver_kind(), ReceiverKind::DisplayAndAudio);
+        assert_eq!(mac.receiver_kind(), ReceiverKind::Unsupported);
+        assert_eq!(bare_stub.receiver_kind(), ReceiverKind::Unsupported);
+
+        devices.push(tv);
+        devices.push(mac);
+        devices.push(bare_stub);
+        retain_supported_receivers(&mut devices);
+        assert_eq!(devices.len(), 2);
+        assert!(devices
+            .iter()
+            .any(|d| d.receiver_kind() == ReceiverKind::AudioOnly));
+        assert!(devices
+            .iter()
+            .any(|d| d.receiver_kind() == ReceiverKind::DisplayAndAudio));
+    }
+
+    #[test]
+    fn test_third_party_tv_quirky_features_and_get_info_bplist_hardening() {
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 81));
+
+        // Split features with trailing comma, padded low word, and NTP-only high word
+        let roku_trailing = AirPlayFeatures::parse("0x5A7FFFF7,").expect("trailing comma");
+        assert_eq!(roku_trailing.bits(), 0x5A7F_FFF7);
+        assert!(roku_trailing.supports_screen_mirroring());
+        assert!(!roku_trailing.supports_ptp());
+
+        let padded = AirPlayFeatures::parse("0x000000004A7FDFD5, 0x000000000001C140")
+            .expect("zero-padded split");
+        assert_eq!(padded.bits(), 0x0001_C140_4A7F_DFD5);
+        assert!(padded.supports_screen_mirroring());
+        assert!(padded.supports_coreutils_pairing());
+        assert!(padded.supports_transient_pairing());
+        assert!(!padded.supports_ptp());
+
+        assert!(AirPlayFeatures::parse(",").is_err());
+        assert!(AirPlayFeatures::parse("0x").is_err());
+
+        // 64-bit status flags string truncates gracefully to low 32 bits
+        let sf = AirPlayStatusFlags::parse("0x100000208").expect("parse wide flags");
+        assert!(sf.requires_pairing());
+
+        // Quirky Samsung/LG/Roku GET /info bplist: macAddress, friendlyName, manufacturer,
+        // signed negative Int features, Real refreshRate, widthPixels/heightPixels, publicKey hex
+        let mut root = BTreeMap::new();
+        root.insert(
+            "macAddress".to_string(),
+            BplistValue::String("aabbcc112233".to_string()),
+        );
+        root.insert(
+            "friendlyName".to_string(),
+            BplistValue::String("Samsung Q90 TV".to_string()),
+        );
+        root.insert(
+            "manufacturer".to_string(),
+            BplistValue::String("Samsung".to_string()),
+        );
+        root.insert(
+            "features".to_string(),
+            BplistValue::Int(0x0001_C140_4A7F_DFD5_u64 as i64),
+        );
+        root.insert("sf".to_string(), BplistValue::String("0x44".to_string()));
+        root.insert(
+            "publicKey".to_string(),
+            BplistValue::String("aa".repeat(32)),
+        );
+        root.insert(
+            "displays".to_string(),
+            BplistValue::Array(vec![BplistValue::Dict(BTreeMap::from([
+                ("widthPixels".to_string(), BplistValue::UInt(3840)),
+                ("heightPixels".to_string(), BplistValue::UInt(2160)),
+                ("maxFPS".to_string(), BplistValue::Real(59.94)),
+            ]))]),
+        );
+
+        let dev = parse_get_info_response(&encode_bplist(&BplistValue::Dict(root)), ip, 7000)
+            .expect("parse quirky TV /info");
+        assert_eq!(dev.id, "AA:BB:CC:11:22:33");
+        assert_eq!(dev.name, "Samsung Q90 TV");
+        assert_eq!(dev.model, "Samsung");
+        assert_eq!(dev.receiver_kind(), ReceiverKind::DisplayAndAudio);
+        assert!(dev.supports_video_mirroring());
+        assert!(!dev.features.supports_ptp());
+        assert_eq!(dev.max_display_mode, Some((3840, 2160, 60)));
+        assert_eq!(
+            dev.public_key_hex.as_deref(),
+            Some("aa".repeat(32).as_str())
+        );
     }
 }

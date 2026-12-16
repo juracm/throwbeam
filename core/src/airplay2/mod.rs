@@ -10,12 +10,23 @@
 pub mod audio;
 pub mod hap;
 pub mod http;
+pub mod ntp;
 pub mod ptp;
 pub mod rtsp;
 pub mod srp;
 pub mod tlv8;
 pub mod verify;
 pub mod video;
+
+pub use ntp::{
+    can_fallback_to_ntp, compute_ntp_sample, NtpClockSample, NtpTimingMachine, NtpTimingPacket,
+    NtpTimingUdpLoop, TimingFallbackReason, TimingProtocol, NTP_TIMING_PROBE_INTERVAL_NS,
+};
+pub use rtsp::{
+    clamp_airplay_volume_db, linear_volume_to_airplay_db, SessionStreamMode, AIRPLAY_VOLUME_MAX_DB,
+    AIRPLAY_VOLUME_MIN_DB, AIRPLAY_VOLUME_MUTED_DB, SLOW_TV_RTSP_HANDSHAKE_STEP_TIMEOUT_NS,
+};
+pub use srp::{is_credential_rejected_error, is_transient_pairing_rejected_error};
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
@@ -73,6 +84,24 @@ pub enum AirPlay2Auth {
     ExplicitPin(String),
 }
 
+/// Selects the recommended initial [`AirPlay2Auth`] strategy for a discovered receiver:
+/// 1. Stored long-term [`DeviceCredential`] -> `Pair-Verify` (`PairedCredential`),
+/// 2. Receiver flags require PIN / one-time pairing -> `InteractiveOnScreenPin`,
+/// 3. Otherwise -> HomeKit transient `PIN = "3939"` (`TransientPin3939`), which works out-of-the-box
+///    on HomePods and third-party AirPlay 2 TVs (Samsung, LG, Roku, Sony) when no PIN is required.
+pub fn recommended_auth_strategy(
+    device: &DiscoveredDevice,
+    stored_cred: Option<DeviceCredential>,
+) -> AirPlay2Auth {
+    if let Some(cred) = stored_cred {
+        AirPlay2Auth::PairedCredential(cred)
+    } else if device.requires_pairing() {
+        AirPlay2Auth::InteractiveOnScreenPin
+    } else {
+        AirPlay2Auth::TransientPin3939
+    }
+}
+
 /// Configuration for [`AirPlay2Sink`].
 #[deprecated(
     since = "0.1.0",
@@ -82,6 +111,8 @@ pub enum AirPlay2Auth {
 pub struct AirPlay2SinkConfig {
     pub device: DiscoveredDevice,
     pub auth: AirPlay2Auth,
+    /// Media stream topology (`VideoAndAudio` default, or `AudioOnly` omitting `streamType = 110`).
+    pub stream_mode: SessionStreamMode,
     /// Optional fixed video cipher mode; `None` probes HAP DataStream ChaCha20-Poly1305 first
     /// and automatically falls back through AES-128-CTR modes if the receiver closes `videoDataPort`.
     pub preferred_video_cipher: Option<MirrorCipherMode>,
@@ -104,6 +135,7 @@ impl AirPlay2SinkConfig {
         Self {
             device,
             auth,
+            stream_mode: SessionStreamMode::VideoAndAudio,
             preferred_video_cipher: None,
             preferred_audio_format: None,
             timing_protocol: TimingProtocolPreference::NtpWithPtpFallback,
@@ -112,6 +144,24 @@ impl AirPlay2SinkConfig {
             ptp_sync_interval: DEFAULT_PTP_SYNC_INTERVAL,
             apply_tv_loudness_gain: false,
         }
+    }
+
+    /// Creates an [`AirPlay2SinkConfig`] configured for [`SessionStreamMode::AudioOnly`] casting
+    /// (`streamType = 96` ALAC audio + clock sync + volume control without `streamType = 110`).
+    pub fn new_audio_only(device: DiscoveredDevice, auth: AirPlay2Auth) -> Self {
+        Self::new(device, auth).with_stream_mode(SessionStreamMode::AudioOnly)
+    }
+
+    /// Configures the session stream topology (`VideoAndAudio` or `AudioOnly`).
+    pub fn with_stream_mode(mut self, mode: SessionStreamMode) -> Self {
+        self.stream_mode = mode;
+        self
+    }
+
+    /// Configures the Phase 1 Control `SETUP` timing protocol preference.
+    pub fn with_timing_protocol(mut self, pref: TimingProtocolPreference) -> Self {
+        self.timing_protocol = pref;
+        self
     }
 }
 
@@ -131,8 +181,10 @@ pub struct AirPlay2Sink {
     rtsp: Option<RtspSessionManager<HapStream<TcpStream>>>,
     pending_ptp_control: Option<(UdpSocket, SocketAddr, Arc<TimingClock>)>,
     ptp_announcer: Option<PtpTimeAnnouncer>,
+    ntp_fallback_loop: Option<NtpTimingUdpLoop>,
     video_sender: Option<VideoSender>,
     negotiated_protocol_ptp: bool,
+    timing_fallback_reason: Option<TimingFallbackReason>,
     negotiated_audio_format: RealtimeAudioFormat,
     audio_framer: Option<Arc<Mutex<AudioFramer>>>,
     live_audio_rtp_ts: Arc<AtomicU32>,
@@ -154,8 +206,10 @@ impl AirPlay2Sink {
             rtsp: None,
             pending_ptp_control: None,
             ptp_announcer: None,
+            ntp_fallback_loop: None,
             video_sender: None,
             negotiated_protocol_ptp: false,
+            timing_fallback_reason: None,
             negotiated_audio_format: initial_fmt,
             audio_framer: None,
             live_audio_rtp_ts: Arc::new(AtomicU32::new(initial_fmt.initial_rtp_timestamp())),
@@ -175,23 +229,150 @@ impl AirPlay2Sink {
         let Some((local_udp, remote_ctrl, clock)) = self.pending_ptp_control.take() else {
             return Ok(());
         };
-        let announcer = PtpTimeAnnouncer::start_with_mode_and_rate(
+        let fallback_clone = local_udp.try_clone().ok();
+        match PtpTimeAnnouncer::start_with_mode_and_rate(
             local_udp,
             remote_ctrl,
-            clock,
+            Arc::clone(&clock),
             self.cfg.ptp_sync_interval,
             Some(Arc::clone(&self.live_audio_rtp_ts)),
             self.audio_framer.as_ref().map(Arc::clone),
             self.negotiated_protocol_ptp,
             self.negotiated_audio_format.sample_rate(),
-        )?;
-        self.ptp_announcer = Some(announcer);
-        Ok(())
+        ) {
+            Ok(announcer) => {
+                self.ptp_announcer = Some(announcer);
+                Ok(())
+            }
+            Err(err)
+                if self.negotiated_protocol_ptp
+                    && can_fallback_to_ntp(self.cfg.timing_protocol, false) =>
+            {
+                self.negotiated_protocol_ptp = false;
+                self.timing_fallback_reason = Some(TimingFallbackReason::LocalPtpSyncFailed);
+                clock.set_sender_master(true);
+                if self.ntp_fallback_loop.is_none() {
+                    if let Ok(loop_hdl) = NtpTimingUdpLoop::bind_and_start(
+                        self.cfg.device.ip.is_ipv6(),
+                        None,
+                        Arc::clone(&clock),
+                    ) {
+                        self.ntp_fallback_loop = Some(loop_hdl);
+                    }
+                }
+                let retry_sock = match fallback_clone {
+                    Some(s) => s,
+                    None => {
+                        let bind_addr = if self.cfg.device.ip.is_ipv6() {
+                            "[::]:0"
+                        } else {
+                            "0.0.0.0:0"
+                        };
+                        UdpSocket::bind(bind_addr).map_err(|_| err)?
+                    }
+                };
+                let announcer = PtpTimeAnnouncer::start_with_mode_and_rate(
+                    retry_sock,
+                    remote_ctrl,
+                    clock,
+                    self.cfg.ptp_sync_interval,
+                    Some(Arc::clone(&self.live_audio_rtp_ts)),
+                    self.audio_framer.as_ref().map(Arc::clone),
+                    false,
+                    self.negotiated_audio_format.sample_rate(),
+                )?;
+                self.ptp_announcer = Some(announcer);
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Returns the configured [`SessionStreamMode`] (`VideoAndAudio` or `AudioOnly`).
+    pub fn stream_mode(&self) -> SessionStreamMode {
+        self.cfg.stream_mode
+    }
+
+    /// Returns `true` when this sink is configured for audio-only casting (zero video setup).
+    pub fn is_audio_only(&self) -> bool {
+        self.cfg.stream_mode.is_audio_only()
+    }
+
+    /// Returns the active [`TimingProtocol`] (`TimingProtocol::Ptp` or `TimingProtocol::Ntp`)
+    /// once connected.
+    pub fn active_timing_protocol(&self) -> Option<TimingProtocol> {
+        self.timing_mode().map(TimingProtocol::from_timing_mode)
+    }
+
+    /// Returns the diagnostic [`TimingFallbackReason`] if NTP was selected or fallen back to.
+    pub fn timing_fallback_reason(&self) -> Option<TimingFallbackReason> {
+        self.timing_fallback_reason.or_else(|| {
+            self.rtsp
+                .as_ref()
+                .and_then(RtspSessionManager::timing_fallback_reason)
+        })
+    }
+
+    /// Forces automatic fallback from PTP to pure-Rust NTP timing when local PTP synchronization
+    /// fails. Returns `false` if `TimingProtocolPreference::PtpOnly` is configured or not connected.
+    pub fn fallback_to_ntp(&mut self, reason: TimingFallbackReason) -> bool {
+        if self.cfg.timing_protocol == TimingProtocolPreference::PtpOnly {
+            return false;
+        }
+        let Some(rtsp) = self.rtsp.as_mut() else {
+            return false;
+        };
+        let clock = rtsp.clock();
+        self.negotiated_protocol_ptp = false;
+        self.timing_fallback_reason = Some(reason);
+        rtsp.set_timing_fallback_reason(Some(reason));
+        clock.set_sender_master(true);
+        if let Some(mut announcer) = self.ptp_announcer.take() {
+            announcer.stop();
+        }
+        if self.ntp_fallback_loop.is_none() {
+            let remote = (rtsp.remote_timing_port() > 0)
+                .then(|| SocketAddr::new(self.cfg.device.ip, rtsp.remote_timing_port()));
+            if let Ok(loop_hdl) = NtpTimingUdpLoop::bind_and_start(
+                self.cfg.device.ip.is_ipv6(),
+                remote,
+                Arc::clone(&clock),
+            ) {
+                self.ntp_fallback_loop = Some(loop_hdl);
+            }
+        }
+        true
+    }
+
+    /// Adjusts live playback volume in AirPlay decibels (`[-144.0, 0.0]`, where `-144.0` is muted).
+    pub fn set_volume_db(&mut self, volume_db: f32) -> Result<(), CoreError> {
+        let rtsp = self
+            .rtsp
+            .as_mut()
+            .ok_or_else(|| CoreError::Unsupported("ThrowBeam sink is not connected".to_string()))?;
+        rtsp.set_volume_db(volume_db)
+    }
+
+    /// Adjusts live playback volume using a normalized `[0.0, 1.0]` linear slider level.
+    pub fn set_volume_linear(&mut self, linear: f32) -> Result<(), CoreError> {
+        self.set_volume_db(linear_volume_to_airplay_db(linear))
+    }
+
+    /// Returns the most recently set volume level in AirPlay decibels (`[-144.0, 0.0]`).
+    pub fn volume_db(&self) -> f32 {
+        self.rtsp
+            .as_ref()
+            .map_or(AIRPLAY_VOLUME_MAX_DB, RtspSessionManager::volume_db)
     }
 
     /// Sends an explicit ISO/IEC 14496-15 `avcC` decoder configuration record (`0x01`)
     /// before subsequent AVCC video frames.
     pub fn send_codec_data(&mut self, avcc_record: &[u8]) -> Result<(), CoreError> {
+        if self.cfg.stream_mode.is_audio_only() {
+            return Err(CoreError::Unsupported(
+                "cannot send video codec data in AudioOnly AirPlay 2 session mode".to_string(),
+            ));
+        }
         let sender = self
             .video_sender
             .as_mut()
@@ -212,6 +393,11 @@ impl AirPlay2Sink {
 
     /// Sends a zero-length `0x02` video keepalive heartbeat packet over `videoDataPort`.
     pub fn send_video_heartbeat(&mut self) -> Result<(), CoreError> {
+        if self.cfg.stream_mode.is_audio_only() {
+            return Err(CoreError::Unsupported(
+                "cannot send video heartbeat in AudioOnly AirPlay 2 session mode".to_string(),
+            ));
+        }
         let sender = self
             .video_sender
             .as_mut()
@@ -250,9 +436,16 @@ impl AirPlay2Sink {
     pub fn timing_mode(&self) -> Option<TimingMode> {
         self.rtsp.as_ref()?;
         if !self.negotiated_protocol_ptp {
-            if self.cfg.timing_protocol == TimingProtocolPreference::PtpWithNtpFallback
-                && self.cfg.device.features.supports_ptp()
-            {
+            let fell_back = matches!(
+                self.timing_fallback_reason(),
+                Some(
+                    TimingFallbackReason::ReceiverRejectedPtpSetup { .. }
+                        | TimingFallbackReason::LocalPtpSyncFailed
+                )
+            ) || (self.cfg.timing_protocol
+                == TimingProtocolPreference::PtpWithNtpFallback
+                && self.cfg.device.features.supports_ptp());
+            if fell_back {
                 Some(TimingMode::NtpFallback)
             } else {
                 Some(TimingMode::Ntp)
@@ -444,7 +637,10 @@ impl CastSink for AirPlay2Sink {
                 connect_pair_verified(target_addr, &host, port, cred)?
             }
             AirPlay2Auth::ExplicitPin(pin) => {
-                let setup = PairSetupClient::new(host.clone(), port);
+                let mut setup = PairSetupClient::new(host.clone(), port);
+                if self.cfg.stream_mode.is_audio_only() {
+                    setup.include_screen_capture_acl = false;
+                }
                 let pin_owned = pin.clone();
                 let cred = setup.pair_setup_full(false, move || Ok(pin_owned))?;
                 connect_pair_verified(target_addr, &host, port, &cred)?
@@ -489,10 +685,11 @@ impl CastSink for AirPlay2Sink {
             port,
             shared_secret,
         )?;
+        rtsp.set_stream_mode(self.cfg.stream_mode);
+        let receiver_lacks_ptp = !self.cfg.device.features.supports_ptp();
         let effective_timing_pref = match self.cfg.timing_protocol {
-            TimingProtocolPreference::PtpWithNtpFallback
-                if !self.cfg.device.features.supports_ptp() =>
-            {
+            TimingProtocolPreference::PtpWithNtpFallback if receiver_lacks_ptp => {
+                rtsp.set_timing_fallback_reason(Some(TimingFallbackReason::ReceiverLacksPtp));
                 TimingProtocolPreference::NtpOnly
             }
             other => other,
@@ -506,10 +703,13 @@ impl CastSink for AirPlay2Sink {
         rtsp.options()?;
         rtsp.setup_control(local_ipv4)?;
         self.negotiated_protocol_ptp = rtsp.negotiated_protocol_ptp();
+        self.timing_fallback_reason = rtsp.timing_fallback_reason();
         rtsp.setup_audio()?;
         let neg_audio_fmt = rtsp.negotiated_audio_codec();
         self.negotiated_audio_format = neg_audio_fmt;
-        rtsp.setup_video()?;
+        if self.cfg.stream_mode.includes_video() {
+            rtsp.setup_video()?;
+        }
         rtsp.start_streaming()?;
 
         // 3. Stage unprivileged PTP TimeAnnounce (0xD7) + NACK responder socket for audioControlPort.
@@ -559,14 +759,23 @@ impl CastSink for AirPlay2Sink {
             }
         }
 
-        // 5. Connect streamType = 110 TCP video transport (with WMM Video QoS + cipher probe)
-        let video_sender = self.connect_video_channel(&mut rtsp)?;
-        self.video_sender = Some(video_sender);
+        // 5. Connect streamType = 110 TCP video transport (omitted completely in AudioOnly mode)
+        if self.cfg.stream_mode.includes_video() {
+            let video_sender = self.connect_video_channel(&mut rtsp)?;
+            self.video_sender = Some(video_sender);
+        } else {
+            self.video_sender = None;
+        }
         self.rtsp = Some(rtsp);
         Ok(())
     }
 
     fn send_video_frame(&mut self, frame: &VideoFrame) -> Result<(), CoreError> {
+        if self.cfg.stream_mode.is_audio_only() {
+            return Err(CoreError::Unsupported(
+                "cannot send video frames in AudioOnly AirPlay 2 session mode".to_string(),
+            ));
+        }
         if self.ptp_announcer.is_none() && self.pending_ptp_control.is_some() {
             let cur_rtp = self.live_audio_rtp_ts.load(Ordering::Acquire);
             self.ensure_ptp_announcer_started(cur_rtp)?;
@@ -686,6 +895,9 @@ impl CastSink for AirPlay2Sink {
         if let Some(mut ptp) = self.ptp_announcer.take() {
             ptp.stop();
         }
+        if let Some(mut ntp_loop) = self.ntp_fallback_loop.take() {
+            ntp_loop.stop();
+        }
         self.video_sender = None;
         self.audio_framer = None;
         self.audio_socket = None;
@@ -794,6 +1006,8 @@ pub fn can_fallback_to_ptp(
 pub struct AirPlay2SessionConfig {
     pub device: DiscoveredDevice,
     pub auth: AirPlay2Auth,
+    /// Media stream topology (`VideoAndAudio` default, or `AudioOnly` omitting `streamType = 110`).
+    pub stream_mode: SessionStreamMode,
     /// Optional fixed video cipher mode; `None` probes `HapDataStreamChaCha` ->
     /// `Aes128CtrStreamKey16` -> `Aes128CtrEaZero16` -> `Aes128CtrStreamKey32` -> `Unencrypted`.
     pub preferred_video_cipher: Option<MirrorCipherMode>,
@@ -804,6 +1018,14 @@ pub struct AirPlay2SessionConfig {
     /// unprivileged `ChannelId::TimingUdp` `"timingPort"` `0xD2 -> 0xD3` responder and seamless
     /// `"PTP"` fallback by default).
     pub timing_protocol: TimingProtocolPreference,
+    /// Optional custom per-step RTSP handshake timeout in nanoseconds (`None` uses the default
+    /// `6.0 s` [`rtsp::RTSP_HANDSHAKE_STEP_TIMEOUT_NS`]; use [`SLOW_TV_RTSP_HANDSHAKE_STEP_TIMEOUT_NS`]
+    /// for slower third-party smart TVs).
+    pub rtsp_step_timeout_ns: Option<TimestampNs>,
+    /// Optional PTP `ClockID` confirmation deadline in nanoseconds (`None` preserves `tvOS 27.2+`
+    /// port-override continuous PTP when `ClockID == 0`; `Some(ns)` automatically triggers
+    /// [`TimingFallbackReason::LocalPtpSyncFailed`] -> NTP fallback if `ClockID` stays `0` past `ns`).
+    pub ptp_confirm_timeout_ns: Option<TimestampNs>,
     pub source_width: u32,
     pub source_height: u32,
     /// Includes the `Tag 0x12` OPACK `ScreenCapture` ACL in non-interactive Pair-Setup `M5`.
@@ -822,9 +1044,12 @@ impl AirPlay2SessionConfig {
         Self {
             device,
             auth,
+            stream_mode: SessionStreamMode::VideoAndAudio,
             preferred_video_cipher: None,
             preferred_audio_format: None,
             timing_protocol: TimingProtocolPreference::NtpWithPtpFallback,
+            rtsp_step_timeout_ns: None,
+            ptp_confirm_timeout_ns: None,
             source_width: 320,
             source_height: 192,
             include_screen_capture_acl: true,
@@ -832,6 +1057,49 @@ impl AirPlay2SessionConfig {
             apply_tv_loudness_gain: false,
             pair_only: false,
         }
+    }
+
+    /// Creates an [`AirPlay2SessionConfig`] configured for [`SessionStreamMode::AudioOnly`] casting
+    /// (`streamType = 96` ALAC audio + clock sync + live volume control, omitting `streamType = 110`
+    /// video setup and `ScreenCapture` ACL).
+    pub fn new_audio_only(device: DiscoveredDevice, auth: AirPlay2Auth) -> Self {
+        Self::new(device, auth).with_stream_mode(SessionStreamMode::AudioOnly)
+    }
+
+    /// Configures the session stream topology (`VideoAndAudio` or `AudioOnly`).
+    ///
+    /// Automatically disables `include_screen_capture_acl` when `AudioOnly` is selected.
+    pub fn with_stream_mode(mut self, mode: SessionStreamMode) -> Self {
+        self.stream_mode = mode;
+        if mode.is_audio_only() {
+            self.include_screen_capture_acl = false;
+        }
+        self
+    }
+
+    /// Configures the Phase 1 Control `SETUP` timing protocol preference.
+    pub fn with_timing_protocol(mut self, pref: TimingProtocolPreference) -> Self {
+        self.timing_protocol = pref;
+        self
+    }
+
+    /// Overrides the preferred realtime audio wire format.
+    pub fn with_preferred_audio_format(mut self, format: RealtimeAudioFormat) -> Self {
+        self.preferred_audio_format = Some(format);
+        self
+    }
+
+    /// Overrides the per-step RTSP handshake timeout (e.g., [`SLOW_TV_RTSP_HANDSHAKE_STEP_TIMEOUT_NS`]).
+    pub fn with_rtsp_step_timeout_ns(mut self, timeout_ns: TimestampNs) -> Self {
+        self.rtsp_step_timeout_ns = Some(timeout_ns);
+        self
+    }
+
+    /// Configures an optional PTP `ClockID` confirmation deadline before automatically falling back
+    /// to NTP timing ([`TimingFallbackReason::LocalPtpSyncFailed`]).
+    pub fn with_ptp_confirm_timeout_ns(mut self, timeout_ns: TimestampNs) -> Self {
+        self.ptp_confirm_timeout_ns = Some(timeout_ns);
+        self
     }
 
     /// Returns the `Host:` header / RTSP authority (`IP:PORT`) for the target receiver.
@@ -867,6 +1135,8 @@ pub struct AirPlay2Session {
     video: Option<VideoChannelMachine>,
     clock_sync: Option<ClockSyncMachine>,
     reported_timing: Option<(TimingMode, u64)>,
+    timing_fallback_reason: Option<TimingFallbackReason>,
+    ptp_confirm_deadline_ns: Option<TimestampNs>,
     clock_start_ns: TimestampNs,
     last_audio_enqueue_ns: Option<TimestampNs>,
     audio_framer: Option<AudioFramer>,
@@ -947,6 +1217,8 @@ impl AirPlay2Session {
             video: None,
             clock_sync: None,
             reported_timing: None,
+            timing_fallback_reason: None,
+            ptp_confirm_deadline_ns: None,
             clock_start_ns: 0,
             last_audio_enqueue_ns: None,
             audio_framer: None,
@@ -984,6 +1256,94 @@ impl AirPlay2Session {
     /// Returns the current PTP / NTP timing mode once clock synchronization has started.
     pub fn timing_mode(&self) -> Option<TimingMode> {
         self.clock_sync.as_ref().map(ClockSyncMachine::mode)
+    }
+
+    /// Returns the active negotiated [`TimingProtocol`] (`TimingProtocol::Ptp` or
+    /// `TimingProtocol::Ntp`) for UI/CLI diagnostics once Phase 1 Control `SETUP` completes.
+    pub fn active_timing_protocol(&self) -> Option<TimingProtocol> {
+        self.timing_mode()
+            .map(TimingProtocol::from_timing_mode)
+            .or_else(|| {
+                self.rtsp
+                    .as_ref()
+                    .and_then(RtspSignalingMachine::active_timing_protocol)
+            })
+    }
+
+    /// Returns the diagnostic [`TimingFallbackReason`] if NTP was selected or fallen back to.
+    pub fn timing_fallback_reason(&self) -> Option<TimingFallbackReason> {
+        self.timing_fallback_reason.or_else(|| {
+            self.rtsp
+                .as_ref()
+                .and_then(RtspSignalingMachine::timing_fallback_reason)
+        })
+    }
+
+    /// Returns the configured [`SessionStreamMode`] (`VideoAndAudio` or `AudioOnly`).
+    pub fn stream_mode(&self) -> SessionStreamMode {
+        self.cfg.stream_mode
+    }
+
+    /// Returns `true` when this session runs in audio-only mode (no `streamType = 110` video).
+    pub fn is_audio_only(&self) -> bool {
+        self.cfg.stream_mode.is_audio_only()
+    }
+
+    /// Returns the most recently requested volume level in AirPlay decibels (`[-144.0, 0.0]`).
+    pub fn volume_db(&self) -> f32 {
+        self.rtsp
+            .as_ref()
+            .map_or(AIRPLAY_VOLUME_MAX_DB, RtspSignalingMachine::volume_db)
+    }
+
+    /// Queues a live `SET_PARAMETER` `volume: <dB>\r\n` adjustment (`[-144.0, 0.0]`, where `-144.0`
+    /// is mute) over the encrypted HAP control channel.
+    pub fn set_volume_db(&mut self, now_ns: TimestampNs, volume_db: f32) -> Result<(), CoreError> {
+        let rtsp = self.rtsp.as_mut().ok_or_else(|| {
+            CoreError::Unsupported(
+                "cannot adjust volume before AirPlay 2 signaling is active".to_string(),
+            )
+        })?;
+        rtsp.advance_now_ns(now_ns);
+        rtsp.set_volume_db(volume_db)?;
+        while let Some(out) = rtsp.poll_output() {
+            self.out_queue.push_back(out);
+        }
+        Ok(())
+    }
+
+    /// Queues a live volume adjustment using a normalized `[0.0, 1.0]` linear slider level.
+    pub fn set_volume_linear(&mut self, now_ns: TimestampNs, linear: f32) -> Result<(), CoreError> {
+        self.set_volume_db(now_ns, linear_volume_to_airplay_db(linear))
+    }
+
+    /// Forces automatic fallback from PTP to AirPlay 2 NTP timing (`20`-byte `0xD4` `TimeAnnounce` +
+    /// `ChannelId::TimingUdp` `0xD2`/`0xD3` responder) when local PTP UDP port bind or clock sync
+    /// fails. Returns `false` if `TimingProtocolPreference::PtpOnly` is configured or session is closed.
+    pub fn fallback_to_ntp(&mut self, now_ns: TimestampNs, reason: TimingFallbackReason) -> bool {
+        if self.cfg.timing_protocol == TimingProtocolPreference::PtpOnly
+            || self.tearing_down
+            || matches!(self.phase, SessionPhase::Closed)
+        {
+            return false;
+        }
+        self.ptp_confirm_deadline_ns = None;
+        self.timing_fallback_reason = Some(reason);
+        self.clock.set_sender_master(true);
+        if let Some(rtsp) = self.rtsp.as_mut() {
+            rtsp.mark_local_ptp_fallback_to_ntp();
+            rtsp.set_timing_fallback_reason(Some(reason));
+            while let Some(out) = rtsp.poll_output() {
+                self.out_queue.push_back(out);
+            }
+        }
+        let rtp = self.current_rtp(now_ns);
+        if let Some(sync) = self.clock_sync.as_mut() {
+            sync.force_ntp_fallback(now_ns, rtp);
+        }
+        self.report_timing_mode();
+        self.drain_clock_datagrams();
+        true
     }
 
     /// Returns the bound local `"timingPort"` on `ChannelId::TimingUdp` (`0` in `"PTP"` mode).
@@ -1157,6 +1517,11 @@ impl AirPlay2Session {
     }
 
     fn ready_video_mut(&mut self) -> Result<&mut VideoChannelMachine, CoreError> {
+        if self.cfg.stream_mode.is_audio_only() {
+            return Err(CoreError::Unsupported(
+                "cannot send video frames in AudioOnly AirPlay 2 session mode".to_string(),
+            ));
+        }
         match self.video.as_mut() {
             Some(v) if v.is_ready() => Ok(v),
             _ => Err(CoreError::Unsupported(
@@ -1215,10 +1580,12 @@ impl AirPlay2Session {
         now_ns: TimestampNs,
         rng: &mut dyn RngSource,
     ) -> Result<(), CoreError> {
+        let include_acl =
+            self.cfg.include_screen_capture_acl && self.cfg.stream_mode.includes_video();
         let mut machine = PairSetupMachine::new(
             self.cfg.host_header(),
             mode,
-            self.cfg.include_screen_capture_acl,
+            include_acl,
             self.cfg.paired_at_unix,
         );
         machine.start(now_ns, rng)?;
@@ -1320,15 +1687,20 @@ impl AirPlay2Session {
             Arc::clone(&self.clock),
             rng,
         )?;
+        let receiver_lacks_ptp = !self.cfg.device.features.supports_ptp();
         let effective_timing_pref = match self.cfg.timing_protocol {
-            TimingProtocolPreference::PtpWithNtpFallback
-                if !self.cfg.device.features.supports_ptp() =>
-            {
+            TimingProtocolPreference::PtpWithNtpFallback if receiver_lacks_ptp => {
+                self.timing_fallback_reason = Some(TimingFallbackReason::ReceiverLacksPtp);
+                rtsp.set_timing_fallback_reason(Some(TimingFallbackReason::ReceiverLacksPtp));
                 TimingProtocolPreference::NtpOnly
             }
             other => other,
         };
         rtsp.set_timing_preference(effective_timing_pref);
+        rtsp.set_stream_mode(self.cfg.stream_mode);
+        if let Some(step_timeout_ns) = self.cfg.rtsp_step_timeout_ns {
+            rtsp.set_handshake_step_timeout_ns(step_timeout_ns);
+        }
         rtsp.set_keep_alive_send_stats_as_body(self.cfg.device.keep_alive_send_stats_as_body);
         let preferred_audio = self
             .cfg
@@ -1338,13 +1710,17 @@ impl AirPlay2Session {
         rtsp.start_at(now_ns)?;
         rtsp.feed_initial_control_ciphertext(now_ns, trailing_rx_bytes, rng)?;
 
-        self.video = Some(VideoChannelMachine::new(
-            Arc::clone(&self.clock),
-            shared_secret,
-            self.cfg.preferred_video_cipher,
-            self.cfg.source_width,
-            self.cfg.source_height,
-        ));
+        self.video = if self.cfg.stream_mode.includes_video() {
+            Some(VideoChannelMachine::new(
+                Arc::clone(&self.clock),
+                shared_secret,
+                self.cfg.preferred_video_cipher,
+                self.cfg.source_width,
+                self.cfg.source_height,
+            ))
+        } else {
+            None
+        };
         self.rtsp = Some(rtsp);
         self.phase = SessionPhase::Signaling;
         self.pump(now_ns, rng)
@@ -1464,6 +1840,9 @@ impl AirPlay2Session {
             return false;
         };
         let (negotiated_ptp, clock_id, _ptp_clock_list_empty) = rtsp.ptp_negotiation_info();
+        if let Some(reason) = rtsp.timing_fallback_reason() {
+            self.timing_fallback_reason = Some(reason);
+        }
         let sr = audio_format.sample_rate();
         let initial_rtp = audio_format.initial_rtp_timestamp();
 
@@ -1489,6 +1868,13 @@ impl AirPlay2Session {
             // Receiver advertised FeatureSupportsPTP and caller requested PTP first,
             // but receiver rejected Phase 1 "timingProtocol": "PTP" and accepted "NTP" retry.
             sync.force_ntp_fallback(now_ns, initial_rtp);
+        }
+        if negotiated_ptp && clock_id == 0 {
+            if let Some(confirm_ns) = self.cfg.ptp_confirm_timeout_ns {
+                self.ptp_confirm_deadline_ns = Some(now_ns.saturating_add(confirm_ns));
+            }
+        } else {
+            self.ptp_confirm_deadline_ns = None;
         }
         self.clock_start_ns = now_ns;
         sync.start(now_ns, initial_rtp);
@@ -1557,25 +1943,35 @@ impl AirPlay2Session {
             // 3. EventTcp updateTimingPeerInfo ClockID -> confirm PTP
             if let (Some(rtsp), Some(sync)) = (self.rtsp.as_mut(), self.clock_sync.as_mut()) {
                 if let Some(clock_id) = rtsp.take_updated_clock_id() {
-                    sync.on_clock_id_updated(clock_id);
+                    if sync.on_clock_id_updated(clock_id) {
+                        self.ptp_confirm_deadline_ns = None;
+                    }
                 }
             }
             self.report_timing_mode();
             self.drain_clock_datagrams();
 
-            // 4. Phase 3 Video SETUP complete -> begin streamType = 110 connection / cipher probe
-            let video_setup_ready = self
+            // 4. Signaling reached Streaming -> start VideoTcp cipher probe (VideoAndAudio) or
+            //    immediately emit StreamingReady with video_data_port = 0 (AudioOnly).
+            let signaling_ready = self
                 .rtsp
                 .as_mut()
-                .is_some_and(RtspSignalingMachine::take_video_setup_ready);
-            if video_setup_ready && !self.tearing_down {
-                let params = self
-                    .rtsp
-                    .as_ref()
-                    .and_then(RtspSignalingMachine::video_params)
-                    .map(|v| (v.data_port, v.stream_conn_id));
-                if let (Some((data_port, conn_id)), Some(video)) = (params, self.video.as_mut()) {
-                    video.begin_attempt(data_port, conn_id)?;
+                .is_some_and(RtspSignalingMachine::take_signaling_ready);
+            if signaling_ready && !self.tearing_down {
+                if self.cfg.stream_mode.includes_video() {
+                    let params = self
+                        .rtsp
+                        .as_ref()
+                        .and_then(RtspSignalingMachine::video_params)
+                        .map(|v| (v.data_port, v.stream_conn_id));
+                    if let (Some((data_port, conn_id)), Some(video)) = (params, self.video.as_mut())
+                    {
+                        video.begin_attempt(data_port, conn_id)?;
+                    }
+                } else {
+                    self.streaming_ready = true;
+                    let ev = self.streaming_ready_event(MirrorCipherMode::Unencrypted);
+                    self.out_queue.push_back(ProtocolOutput::Event(ev));
                 }
                 progressed = true;
             }
@@ -1691,7 +2087,9 @@ impl AirPlay2Session {
             if !self.clock.is_sender_master() {
                 if let Ok(pkt) = unpack_ptp_time_announce(data) {
                     if let Some(sync) = self.clock_sync.as_mut() {
-                        sync.on_clock_id_updated(pkt.timeline_id);
+                        if sync.on_clock_id_updated(pkt.timeline_id) {
+                            self.ptp_confirm_deadline_ns = None;
+                        }
                     }
                 }
                 self.report_timing_mode();
@@ -1954,6 +2352,9 @@ impl SansIoProtocol for AirPlay2Session {
             if let Some(sync) = self.clock_sync.as_ref() {
                 deadline = min_deadline(deadline, sync.poll_timeout());
             }
+            if let Some(ptp_dl) = self.ptp_confirm_deadline_ns {
+                deadline = min_deadline(deadline, Some(ptp_dl));
+            }
         }
         deadline
     }
@@ -1977,6 +2378,17 @@ impl SansIoProtocol for AirPlay2Session {
             video.handle_timeout(now_ns, rng)?;
         }
         if !self.tearing_down && !matches!(self.phase, SessionPhase::Closed) {
+            if let Some(ptp_dl) = self.ptp_confirm_deadline_ns {
+                if now_ns >= ptp_dl {
+                    self.ptp_confirm_deadline_ns = None;
+                    let still_unconfirmed_ptp = self.clock_sync.as_ref().is_some_and(|s| {
+                        s.mode() == TimingMode::Ptp && self.clock.timeline_id() == 0
+                    });
+                    if still_unconfirmed_ptp {
+                        self.fallback_to_ntp(now_ns, TimingFallbackReason::LocalPtpSyncFailed);
+                    }
+                }
+            }
             let rtp = self.current_rtp(now_ns);
             if let Some(sync) = self.clock_sync.as_mut() {
                 if sync.poll_timeout().is_some_and(|d| now_ns >= d) {
