@@ -1277,8 +1277,10 @@ fn read_rtsp_or_http_response(stream: &mut TcpStream) -> Result<RawRtspHttpRespo
         crate::airplay2::http::parse_http_headers_and_content_length(lines)?;
 
     let mut body = Vec::with_capacity(content_length);
-    if !headers.contains_key("content-length") {
-        // Close-delimited fallback for quirky third-party TVs that omit Content-Length on GET /info.
+    if status_code == 200 && !headers.contains_key("content-length") {
+        // Close-delimited fallback for quirky third-party TVs that omit Content-Length on 200 OK
+        // GET /info. Non-200 RTSP responses without Content-Length carry no body per RFC 2326 and
+        // must return immediately on persistent connections without waiting for close/timeout.
         if buf.len() > header_end_pos {
             let already = &buf[header_end_pos..];
             if already.len() > crate::airplay2::http::MAX_HTTP_BODY_BYTES {
@@ -3804,5 +3806,62 @@ mod tests {
             dev.public_key_hex.as_deref(),
             Some("aa".repeat(32).as_str())
         );
+    }
+
+    #[test]
+    fn test_probe_direct_ip_non_200_without_content_length_returns_immediately_on_persistent_rtsp()
+    {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        for (status, reason, expected_substr) in [
+            (401u16, "Unauthorized", "access denied"),
+            (403, "Forbidden", "access denied"),
+            (470, "Connection Authorization Required", "access denied"),
+            (404, "Not Found", "404 Not Found"),
+            (503, "Service Unavailable", "server error 503"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock rtsp");
+            let addr = listener.local_addr().expect("local addr");
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+
+            let srv = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut req = [0u8; 512];
+                let _ = stream.read(&mut req).expect("read GET /info");
+                // Persistent RTSP reply: intentionally omits Content-Length and keeps TCP open.
+                let reply = format!("RTSP/1.0 {status} {reason}\r\nCSeq: 1\r\n\r\n");
+                stream.write_all(reply.as_bytes()).expect("write status");
+                stream.flush().expect("flush");
+                let _ = release_rx.recv_timeout(Duration::from_secs(3));
+            });
+
+            let started = Instant::now();
+            let err = probe_direct_ip(&addr.to_string(), Duration::from_secs(2))
+                .expect_err("non-200 GET /info must error");
+            let elapsed = started.elapsed();
+
+            let _ = release_tx.send(());
+            srv.join().expect("join mock rtsp");
+
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "non-200 ({status}) without Content-Length hung for {elapsed:?} on persistent RTSP"
+            );
+            match err {
+                CoreError::ProtocolParse(msg) => {
+                    assert_eq!(msg, describe_get_info_status(status));
+                    assert!(
+                        msg.contains(expected_substr),
+                        "status {status} error '{msg}' missing '{expected_substr}'"
+                    );
+                }
+                other => {
+                    panic!("expected actionable ProtocolParse for status {status}, got {other:?}")
+                }
+            }
+        }
     }
 }

@@ -180,7 +180,9 @@ pub struct AirPlay2Sink {
     cfg: AirPlay2SinkConfig,
     rtsp: Option<RtspSessionManager<HapStream<TcpStream>>>,
     pending_ptp_control: Option<(UdpSocket, SocketAddr, Arc<TimingClock>)>,
+    audio_control_endpoint: Option<(UdpSocket, SocketAddr)>,
     ptp_announcer: Option<PtpTimeAnnouncer>,
+    prior_ptp_packets_sent: u64,
     ntp_fallback_loop: Option<NtpTimingUdpLoop>,
     video_sender: Option<VideoSender>,
     negotiated_protocol_ptp: bool,
@@ -205,7 +207,9 @@ impl AirPlay2Sink {
             cfg,
             rtsp: None,
             pending_ptp_control: None,
+            audio_control_endpoint: None,
             ptp_announcer: None,
+            prior_ptp_packets_sent: 0,
             ntp_fallback_loop: None,
             video_sender: None,
             negotiated_protocol_ptp: false,
@@ -271,6 +275,7 @@ impl AirPlay2Sink {
                         UdpSocket::bind(bind_addr).map_err(|_| err)?
                     }
                 };
+                self.audio_control_endpoint = retry_sock.try_clone().ok().map(|s| (s, remote_ctrl));
                 let announcer = PtpTimeAnnouncer::start_with_mode_and_rate(
                     retry_sock,
                     remote_ctrl,
@@ -314,7 +319,9 @@ impl AirPlay2Sink {
     }
 
     /// Forces automatic fallback from PTP to pure-Rust NTP timing when local PTP synchronization
-    /// fails. Returns `false` if `TimingProtocolPreference::PtpOnly` is configured or not connected.
+    /// fails. Restarts the `audioControlPort` announcer in NTP mode (`use_ptp = false`) so
+    /// periodic `20`-byte `0xD4` `TimeAnnounce` packets and `0xD5` audio NACK recovery remain
+    /// active. Returns `false` if `TimingProtocolPreference::PtpOnly` is configured or not connected.
     pub fn fallback_to_ntp(&mut self, reason: TimingFallbackReason) -> bool {
         if self.cfg.timing_protocol == TimingProtocolPreference::PtpOnly {
             return false;
@@ -327,18 +334,44 @@ impl AirPlay2Sink {
         self.timing_fallback_reason = Some(reason);
         rtsp.set_timing_fallback_reason(Some(reason));
         clock.set_sender_master(true);
-        if let Some(mut announcer) = self.ptp_announcer.take() {
+        let remote = (rtsp.remote_timing_port() > 0)
+            .then(|| SocketAddr::new(self.cfg.device.ip, rtsp.remote_timing_port()));
+        let was_announcer_running = if let Some(mut announcer) = self.ptp_announcer.take() {
+            self.prior_ptp_packets_sent = self
+                .prior_ptp_packets_sent
+                .saturating_add(announcer.packets_sent());
             announcer.stop();
-        }
+            true
+        } else {
+            false
+        };
         if self.ntp_fallback_loop.is_none() {
-            let remote = (rtsp.remote_timing_port() > 0)
-                .then(|| SocketAddr::new(self.cfg.device.ip, rtsp.remote_timing_port()));
             if let Ok(loop_hdl) = NtpTimingUdpLoop::bind_and_start(
                 self.cfg.device.ip.is_ipv6(),
                 remote,
                 Arc::clone(&clock),
             ) {
                 self.ntp_fallback_loop = Some(loop_hdl);
+            }
+        }
+        if was_announcer_running {
+            let restart_endpoint = self
+                .audio_control_endpoint
+                .as_ref()
+                .and_then(|(sock, addr)| sock.try_clone().ok().map(|cloned| (cloned, *addr)));
+            if let Some((local_udp, remote_ctrl)) = restart_endpoint {
+                if let Ok(announcer) = PtpTimeAnnouncer::start_with_mode_and_rate(
+                    local_udp,
+                    remote_ctrl,
+                    Arc::clone(&clock),
+                    self.cfg.ptp_sync_interval,
+                    Some(Arc::clone(&self.live_audio_rtp_ts)),
+                    self.audio_framer.as_ref().map(Arc::clone),
+                    false,
+                    self.negotiated_audio_format.sample_rate(),
+                ) {
+                    self.ptp_announcer = Some(announcer);
+                }
             }
         }
         true
@@ -412,9 +445,11 @@ impl AirPlay2Sink {
 
     /// Returns the number of unprivileged `TimeAnnounce` (`0xD4` NTP or `0xD7` PTP) datagrams transmitted.
     pub fn ptp_packets_sent(&self) -> u64 {
-        self.ptp_announcer
-            .as_ref()
-            .map_or(0, PtpTimeAnnouncer::packets_sent)
+        self.prior_ptp_packets_sent.saturating_add(
+            self.ptp_announcer
+                .as_ref()
+                .map_or(0, PtpTimeAnnouncer::packets_sent),
+        )
     }
 
     /// Returns the number of `32`-byte `0xD3` NTP timing responses sent on `"timingPort"`.
@@ -730,6 +765,7 @@ impl CastSink for AirPlay2Sink {
                     }
                 };
                 let remote_ctrl = SocketAddr::new(self.cfg.device.ip, audio_ctrl_port);
+                self.audio_control_endpoint = local_udp.try_clone().ok().map(|s| (s, remote_ctrl));
                 self.pending_ptp_control = Some((local_udp, remote_ctrl, rtsp.clock()));
             }
         }
@@ -895,6 +931,7 @@ impl CastSink for AirPlay2Sink {
         if let Some(mut ptp) = self.ptp_announcer.take() {
             ptp.stop();
         }
+        self.audio_control_endpoint = None;
         if let Some(mut ntp_loop) = self.ntp_fallback_loop.take() {
             ntp_loop.stop();
         }
@@ -1688,13 +1725,26 @@ impl AirPlay2Session {
             rng,
         )?;
         let receiver_lacks_ptp = !self.cfg.device.features.supports_ptp();
-        let effective_timing_pref = match self.cfg.timing_protocol {
-            TimingProtocolPreference::PtpWithNtpFallback if receiver_lacks_ptp => {
-                self.timing_fallback_reason = Some(TimingFallbackReason::ReceiverLacksPtp);
-                rtsp.set_timing_fallback_reason(Some(TimingFallbackReason::ReceiverLacksPtp));
-                TimingProtocolPreference::NtpOnly
+        let pre_fallback_to_ntp = matches!(
+            self.timing_fallback_reason,
+            Some(
+                TimingFallbackReason::ReceiverRejectedPtpSetup { .. }
+                    | TimingFallbackReason::LocalPtpSyncFailed
+            )
+        ) && self.cfg.timing_protocol
+            != TimingProtocolPreference::PtpOnly;
+        let effective_timing_pref = if pre_fallback_to_ntp {
+            rtsp.set_timing_fallback_reason(self.timing_fallback_reason);
+            TimingProtocolPreference::NtpOnly
+        } else {
+            match self.cfg.timing_protocol {
+                TimingProtocolPreference::PtpWithNtpFallback if receiver_lacks_ptp => {
+                    self.timing_fallback_reason = Some(TimingFallbackReason::ReceiverLacksPtp);
+                    rtsp.set_timing_fallback_reason(Some(TimingFallbackReason::ReceiverLacksPtp));
+                    TimingProtocolPreference::NtpOnly
+                }
+                other => other,
             }
-            other => other,
         };
         rtsp.set_timing_preference(effective_timing_pref);
         rtsp.set_stream_mode(self.cfg.stream_mode);
@@ -1841,7 +1891,19 @@ impl AirPlay2Session {
         };
         let (negotiated_ptp, clock_id, _ptp_clock_list_empty) = rtsp.ptp_negotiation_info();
         if let Some(reason) = rtsp.timing_fallback_reason() {
-            self.timing_fallback_reason = Some(reason);
+            let preserve_explicit_fallback = matches!(
+                self.timing_fallback_reason,
+                Some(
+                    TimingFallbackReason::ReceiverRejectedPtpSetup { .. }
+                        | TimingFallbackReason::LocalPtpSyncFailed
+                )
+            ) && matches!(
+                reason,
+                TimingFallbackReason::PrimaryConfigured | TimingFallbackReason::ReceiverLacksPtp
+            );
+            if !preserve_explicit_fallback {
+                self.timing_fallback_reason = Some(reason);
+            }
         }
         let sr = audio_format.sample_rate();
         let initial_rtp = audio_format.initial_rtp_timestamp();
@@ -1861,12 +1923,18 @@ impl AirPlay2Session {
             clock_id,
             sr,
         );
-        if self.cfg.timing_protocol == TimingProtocolPreference::PtpWithNtpFallback
-            && self.cfg.device.features.supports_ptp()
-            && !negotiated_ptp
-        {
-            // Receiver advertised FeatureSupportsPTP and caller requested PTP first,
-            // but receiver rejected Phase 1 "timingProtocol": "PTP" and accepted "NTP" retry.
+        let fell_back_from_ptp = matches!(
+            self.timing_fallback_reason,
+            Some(
+                TimingFallbackReason::ReceiverRejectedPtpSetup { .. }
+                    | TimingFallbackReason::LocalPtpSyncFailed
+            )
+        ) || (self.cfg.timing_protocol
+            == TimingProtocolPreference::PtpWithNtpFallback
+            && self.cfg.device.features.supports_ptp());
+        if !negotiated_ptp && fell_back_from_ptp {
+            // Receiver rejected/downgraded Phase 1 "timingProtocol": "PTP" or local PTP
+            // synchronization failed before Phase 2 completed -> record `TimingMode::NtpFallback`.
             sync.force_ntp_fallback(now_ns, initial_rtp);
         }
         if negotiated_ptp && clock_id == 0 {
@@ -10164,5 +10232,304 @@ mod tests {
             0,
             true
         ));
+    }
+
+    #[test]
+    fn test_session_pre_phase2_fallback_to_ntp_records_ntp_fallback_timing_mode() {
+        use crate::airplay2::hap::{derive_hap_control_keys, hkdf_sha512_32};
+        use crate::airplay2::http::HttpByteDecoder;
+        use crate::airplay2::tlv8::{
+            decode_tlv8, encode_tlv8, TlvItem, TLV_ENCRYPTED_DATA, TLV_IDENTIFIER, TLV_PUBLIC_KEY,
+            TLV_SIGNATURE, TLV_STATE,
+        };
+        use crate::bplist::BplistValue;
+        use crate::discovery::{
+            AirPlayFeatures, AirPlayStatusFlags, DiscoveredDevice, DiscoverySource,
+        };
+
+        for reason in [
+            TimingFallbackReason::LocalPtpSyncFailed,
+            TimingFallbackReason::ReceiverRejectedPtpSetup { status: 461 },
+        ] {
+            let mut rng = DeterministicRng::new(0x0044_5566_7788_99AA);
+            let client_sk = SigningKey::from_bytes(&[0x51u8; 32]);
+            let server_sk = SigningKey::from_bytes(&[0x61u8; 32]);
+            let dev = DiscoveredDevice {
+                id: "02:AA:BB:CC:DD:44".to_string(),
+                name: "Pre-Phase2 Fallback TV".to_string(),
+                host_name: "Pre-Phase2-TV.local".to_string(),
+                ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55)),
+                port: 7000,
+                model: "AppleTV11,1".to_string(),
+                features: AirPlayFeatures(AirPlayFeatures::SUPPORTS_PTP),
+                status_flags: AirPlayStatusFlags::default(),
+                public_key_hex: None,
+                pairing_id: None,
+                source_version: Some("1005.13.2".to_string()),
+                max_display_mode: Some((1920, 1080, 60)),
+                keep_alive_send_stats_as_body: false,
+                realtime_audio_formats: 0,
+                discovery_source: DiscoverySource::DirectIpGetInfo,
+            };
+            let cred = DeviceCredential {
+                device_id: dev.id.clone(),
+                device_name: dev.name.clone(),
+                client_uuid: "throwbeam-pre-phase2-fallback".to_string(),
+                client_ltsk_hex: encode_hex(&client_sk.to_bytes()),
+                client_ltpk_hex: encode_hex(&client_sk.verifying_key().to_bytes()),
+                device_ltpk_hex: encode_hex(&server_sk.verifying_key().to_bytes()),
+                paired_at_unix: 1_700_000_000,
+            };
+
+            // Default NtpWithPtpFallback: previously maybe_start_audio_and_clock left TimingMode::Ntp
+            // when fallback_to_ntp(LocalPtpSyncFailed | ReceiverRejectedPtpSetup) ran before Phase 2.
+            let cfg =
+                AirPlay2SessionConfig::new_audio_only(dev, AirPlay2Auth::PairedCredential(cred));
+            assert_eq!(
+                cfg.timing_protocol,
+                TimingProtocolPreference::NtpWithPtpFallback
+            );
+            let mut session = AirPlay2Session::new(cfg);
+            let _ = drain_all_outputs(&mut session);
+
+            let mut now_ns: TimestampNs = 1_000_000;
+            session
+                .handle_input(
+                    now_ns,
+                    ProtocolInput::TcpConnected {
+                        channel: ChannelId::ControlTcp,
+                        local_ip: Some([192, 0, 2, 10]),
+                    },
+                    &mut rng,
+                )
+                .expect("ctrl connected");
+
+            // Pair-Verify V1 -> V2 -> V3 -> V4
+            let v1_wire = take_tcp_bytes(&drain_all_outputs(&mut session), ChannelId::ControlTcp);
+            let mut http_srv = HttpByteDecoder::new();
+            http_srv.feed(&v1_wire);
+            let v1_msg = http_srv.next_message().expect("v1").expect("v1 msg");
+            let v1_tlv = decode_tlv8(&v1_msg.body).expect("v1 tlv");
+            let client_eph_pub: [u8; 32] = v1_tlv
+                .get(&TLV_PUBLIC_KEY)
+                .expect("v1 pk")
+                .as_slice()
+                .try_into()
+                .expect("32B");
+
+            let srv_eph_sk = StaticSecret::from([0x82u8; 32]);
+            let srv_eph_pub = PublicKey::from(&srv_eph_sk).to_bytes();
+            let shared = srv_eph_sk
+                .diffie_hellman(&PublicKey::from(client_eph_pub))
+                .to_bytes();
+            let verify_key = hkdf_sha512_32(
+                &shared,
+                b"Pair-Verify-Encrypt-Salt",
+                b"Pair-Verify-Encrypt-Info",
+            )
+            .expect("verify key");
+            let mut srv_sig_msg = Vec::new();
+            srv_sig_msg.extend_from_slice(&srv_eph_pub);
+            srv_sig_msg.extend_from_slice(b"02:AA:BB:CC:DD:44");
+            srv_sig_msg.extend_from_slice(&client_eph_pub);
+            let srv_sig = server_sk.sign(&srv_sig_msg).to_bytes();
+            let v2_plain = encode_tlv8(&[
+                TlvItem::new(TLV_IDENTIFIER, b"02:AA:BB:CC:DD:44".to_vec()),
+                TlvItem::new(TLV_SIGNATURE, srv_sig.to_vec()),
+            ]);
+            let v2_enc = ChaCha20Poly1305::new(Key::from_slice(&verify_key))
+                .encrypt(
+                    Nonce::from_slice(b"\x00\x00\x00\x00PV-Msg02"),
+                    v2_plain.as_slice(),
+                )
+                .expect("enc v2");
+            let v2_wire = build_http_tlv_ok_bytes(&encode_tlv8(&[
+                TlvItem::byte(TLV_STATE, 2),
+                TlvItem::new(TLV_PUBLIC_KEY, srv_eph_pub.to_vec()),
+                TlvItem::new(TLV_ENCRYPTED_DATA, v2_enc),
+            ]));
+            now_ns += 1_000_000;
+            session
+                .handle_input(
+                    now_ns,
+                    ProtocolInput::TcpBytes {
+                        channel: ChannelId::ControlTcp,
+                        data: &v2_wire,
+                    },
+                    &mut rng,
+                )
+                .expect("v2");
+            let _ = drain_all_outputs(&mut session); // V3
+
+            let v4_wire = build_http_tlv_ok_bytes(&encode_tlv8(&[TlvItem::byte(TLV_STATE, 4)]));
+            now_ns += 1_000_000;
+            session
+                .handle_input(
+                    now_ns,
+                    ProtocolInput::TcpBytes {
+                        channel: ChannelId::ControlTcp,
+                        data: &v4_wire,
+                    },
+                    &mut rng,
+                )
+                .expect("v4");
+
+            // Invoke fallback_to_ntp BEFORE Phase 2 Audio SETUP completes!
+            now_ns += 1_000_000;
+            assert!(session.fallback_to_ntp(now_ns, reason));
+
+            let (c2s, s2c) = derive_hap_control_keys(&shared).expect("hap keys");
+            let mut srv_hap = HapCodec::new(&s2c, &c2s);
+            let mut ctrl_http = HttpByteDecoder::new();
+
+            fn drive_next_rtsp(
+                session: &mut AirPlay2Session,
+                now_ns: &mut TimestampNs,
+                srv_hap: &mut HapCodec,
+                ctrl_http: &mut HttpByteDecoder,
+                rng: &mut dyn RngSource,
+            ) -> (String, u32) {
+                for _ in 0..8 {
+                    let outs = drain_all_outputs(session);
+                    for out in outs {
+                        match out {
+                            ProtocolOutput::BindUdp { channel } => {
+                                *now_ns += 100_000;
+                                session
+                                    .handle_input(
+                                        *now_ns,
+                                        ProtocolInput::UdpBound {
+                                            channel,
+                                            local_port: 54_321,
+                                        },
+                                        rng,
+                                    )
+                                    .expect("udp bound");
+                            }
+                            ProtocolOutput::SendTcp {
+                                channel: ChannelId::ControlTcp,
+                                bytes,
+                            } => {
+                                srv_hap.feed_ciphertext(&bytes);
+                                while let Some(p) = srv_hap.poll_plaintext().expect("dec") {
+                                    ctrl_http.feed(&p);
+                                }
+                                if let Some(msg) = ctrl_http.next_message().expect("http") {
+                                    let cseq: u32 =
+                                        msg.header("cseq").expect("cseq").parse().expect("u32");
+                                    let method = msg.method.expect("method");
+                                    return (method, cseq);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                panic!("expected next ControlTcp RTSP request");
+            }
+
+            // OPTIONS * -> 200 OK
+            let (m_opt, c_opt) = drive_next_rtsp(
+                &mut session,
+                &mut now_ns,
+                &mut srv_hap,
+                &mut ctrl_http,
+                &mut rng,
+            );
+            assert_eq!(m_opt, "OPTIONS");
+            now_ns += 1_000_000;
+            let opt_enc = srv_hap
+                .encrypt_bytes(
+                    format!("RTSP/1.0 200 OK\r\nCSeq: {c_opt}\r\nContent-Length: 0\r\n\r\n")
+                        .as_bytes(),
+                )
+                .expect("enc opt");
+            session
+                .handle_input(
+                    now_ns,
+                    ProtocolInput::TcpBytes {
+                        channel: ChannelId::ControlTcp,
+                        data: &opt_enc,
+                    },
+                    &mut rng,
+                )
+                .expect("opt ok");
+
+            // Phase 1 Control SETUP -> 200 OK
+            let (m_p1, c_p1) = drive_next_rtsp(
+                &mut session,
+                &mut now_ns,
+                &mut srv_hap,
+                &mut ctrl_http,
+                &mut rng,
+            );
+            assert_eq!(m_p1, "SETUP");
+            let p1_body = encode_bplist(&BplistValue::Dict(BTreeMap::from([
+                ("timingPort".to_string(), BplistValue::UInt(53_500)),
+                ("skipRecord".to_string(), BplistValue::Bool(true)),
+            ])));
+            let mut p1_raw = format!(
+                "RTSP/1.0 200 OK\r\nCSeq: {c_p1}\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+                p1_body.len()
+            )
+            .into_bytes();
+            p1_raw.extend_from_slice(&p1_body);
+            now_ns += 1_000_000;
+            let p1_enc = srv_hap.encrypt_bytes(&p1_raw).expect("enc p1");
+            session
+                .handle_input(
+                    now_ns,
+                    ProtocolInput::TcpBytes {
+                        channel: ChannelId::ControlTcp,
+                        data: &p1_enc,
+                    },
+                    &mut rng,
+                )
+                .expect("p1 ok");
+
+            // Phase 2 Audio SETUP -> 200 OK -> triggers maybe_start_audio_and_clock!
+            let (m_p2, c_p2) = drive_next_rtsp(
+                &mut session,
+                &mut now_ns,
+                &mut srv_hap,
+                &mut ctrl_http,
+                &mut rng,
+            );
+            assert_eq!(m_p2, "SETUP");
+            let p2_body = encode_bplist(&BplistValue::Dict(BTreeMap::from([(
+                "streams".to_string(),
+                BplistValue::Array(vec![BplistValue::Dict(BTreeMap::from([
+                    ("type".to_string(), BplistValue::UInt(96)),
+                    ("dataPort".to_string(), BplistValue::UInt(57_000)),
+                    ("controlPort".to_string(), BplistValue::UInt(57_001)),
+                ]))]),
+            )])));
+            let mut p2_raw = format!(
+                "RTSP/1.0 200 OK\r\nCSeq: {c_p2}\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+                p2_body.len()
+            )
+            .into_bytes();
+            p2_raw.extend_from_slice(&p2_body);
+            now_ns += 1_000_000;
+            let p2_enc = srv_hap.encrypt_bytes(&p2_raw).expect("enc p2");
+            session
+                .handle_input(
+                    now_ns,
+                    ProtocolInput::TcpBytes {
+                        channel: ChannelId::ControlTcp,
+                        data: &p2_enc,
+                    },
+                    &mut rng,
+                )
+                .expect("p2 ok");
+
+            assert_eq!(
+                session.timing_mode(),
+                Some(TimingMode::NtpFallback),
+                "pre-Phase-2 fallback ({reason:?}) must record TimingMode::NtpFallback"
+            );
+            assert_eq!(session.timing_fallback_reason(), Some(reason));
+            assert_eq!(session.active_timing_protocol(), Some(TimingProtocol::Ntp));
+        }
     }
 }

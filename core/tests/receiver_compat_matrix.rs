@@ -738,6 +738,8 @@ mod loopback_matrix {
         video_frames_received: AtomicU64,
         ptp_0xd7_received: AtomicU64,
         ntp_0xd4_received: AtomicU64,
+        audio_retransmits_0xd6_received: AtomicU64,
+        probe_nack_on_first_d4: AtomicBool,
         is_screen_mirroring_flags: Mutex<Vec<bool>>,
         using_screen_flags: Mutex<Vec<bool>>,
         volume_bodies: Mutex<Vec<String>>,
@@ -2000,7 +2002,7 @@ mod loopback_matrix {
                     if *shutdown_rx.borrow() { break; }
                 }
                 res = udp.recv_from(&mut buf) => {
-                    let Ok((n, _)) = res else { break; };
+                    let Ok((n, src)) = res else { break; };
                     if n >= PTP_SYNC_PACKET_LEN
                         && buf[1] == PTP_PAYLOAD_TYPE
                         && unpack_ptp_time_announce(&buf[..n]).is_ok()
@@ -2011,6 +2013,21 @@ mod loopback_matrix {
                         && unpack_ntp_time_announce(&buf[..n]).is_ok()
                     {
                         shared.stats.ntp_0xd4_received.fetch_add(1, Ordering::Relaxed);
+                        if shared
+                            .stats
+                            .probe_nack_on_first_d4
+                            .swap(false, Ordering::AcqRel)
+                        {
+                            // Send an AirPlay 2 0xD5 audio NACK for seq=1, count=1 back to sender's
+                            // audioControlPort to verify NACK recovery stays alive after NTP fallback.
+                            let nack = [0x80u8, 0xD5, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00];
+                            let _ = udp.send_to(&nack, src).await;
+                        }
+                    } else if n >= 16 && buf[1] == 0xD6 {
+                        shared
+                            .stats
+                            .audio_retransmits_0xd6_received
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -2577,6 +2594,10 @@ mod loopback_matrix {
     #[allow(deprecated)]
     async fn test_sync_airplay2_sink_audio_only_volume_and_fallback() {
         let sim = SimulatedReceiver::start(ReceiverProfile::homepod_audio_only()).await;
+        sim.stats
+            .probe_nack_on_first_d4
+            .store(true, Ordering::Release);
+        let stats_for_sink = Arc::clone(&sim.stats);
         let dev = probe_direct_ip_async(&sim.control_addr.to_string(), Duration::from_secs(2))
             .await
             .expect("probe HomePod");
@@ -2620,10 +2641,31 @@ mod loopback_matrix {
             sink.set_volume_linear(0.5).expect("set volume 0.5");
             assert!((sink.volume_db() - (-15.0)).abs() < 0.01);
 
-            // Exercise explicit local PTP -> NTP fallback on AirPlay2Sink
+            // Exercise explicit local PTP -> NTP fallback on AirPlay2Sink:
+            // must restart PtpTimeAnnouncer in NTP mode (use_ptp = false), preserving both 0xD4
+            // TimeAnnounce and 0xD5 -> 0xD6 audio NACK recovery on audioControlPort.
             assert!(sink.fallback_to_ntp(TimingFallbackReason::LocalPtpSyncFailed));
             assert_eq!(sink.active_timing_protocol(), Some(TimingProtocol::Ntp));
             assert_eq!(sink.timing_mode(), Some(TimingMode::NtpFallback));
+
+            let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while (stats_for_sink.ntp_0xd4_received.load(Ordering::Relaxed) == 0
+                || stats_for_sink
+                    .audio_retransmits_0xd6_received
+                    .load(Ordering::Relaxed)
+                    == 0)
+                && std::time::Instant::now() < wait_deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                sink.stats().audio_nacks_received >= 1,
+                "restarted NTP announcer must receive 0xD5 audio NACKs"
+            );
+            assert!(
+                sink.stats().audio_retransmits_sent >= 1,
+                "restarted NTP announcer must transmit 0xD6 audio retransmits"
+            );
 
             sink.teardown().expect("teardown");
         });
@@ -2633,6 +2675,21 @@ mod loopback_matrix {
 
         assert_eq!(sim.stats.video_setup_requests.load(Ordering::Relaxed), 0);
         assert!(sim.stats.audio_packets_decrypted.load(Ordering::Relaxed) >= 3);
+        assert!(
+            sim.stats.ptp_0xd7_received.load(Ordering::Relaxed) >= 1,
+            "initial PTP 0xD7 TimeAnnounce must have arrived before fallback"
+        );
+        assert!(
+            sim.stats.ntp_0xd4_received.load(Ordering::Relaxed) >= 1,
+            "NTP 0xD4 TimeAnnounce must resume after AirPlay2Sink::fallback_to_ntp"
+        );
+        assert!(
+            sim.stats
+                .audio_retransmits_0xd6_received
+                .load(Ordering::Relaxed)
+                >= 1,
+            "0xD5 -> 0xD6 audio NACK recovery must remain active after AirPlay2Sink::fallback_to_ntp"
+        );
         assert!(sim
             .stats
             .volume_bodies
