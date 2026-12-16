@@ -21,7 +21,7 @@ use throwbeam_core::{
 };
 use throwbeam_linux::pw_audio::{PipeWireAudioCapture, StandaloneAudioCaptureConfig};
 use throwbeam_linux::{
-    EncoderConfig, EncoderPreference, EngineTelemetry, EngineTelemetrySnapshot, LinuxCastPipeline,
+    EncoderPreference, EngineTelemetry, EngineTelemetrySnapshot, LinuxCastPipeline,
     LinuxCastPipelineConfig, LinuxCodecBackend, MonotonicClockBase, WifiLinkMetrics,
 };
 use tokio::sync::{mpsc, Notify};
@@ -355,12 +355,6 @@ impl CastEngineController {
             };
         }
 
-        dst.current_bitrate_bps = self.shared.abr_current_bitrate_bps.load(Ordering::Relaxed);
-        dst.target_bitrate_bps = self.shared.abr_target_bitrate_bps.load(Ordering::Relaxed);
-        dst.abr_congestion_level =
-            CongestionLevel::from_u8(self.shared.abr_congestion_level.load(Ordering::Relaxed));
-        dst.abr_adjustments_count = self.shared.abr_adjustments_count.load(Ordering::Relaxed);
-
         dst.telemetry = self
             .shared
             .telemetry
@@ -369,6 +363,19 @@ impl CastEngineController {
             .as_ref()
             .map(|t| t.snapshot())
             .unwrap_or_default();
+
+        if dst.telemetry.current_bitrate_bps > 0 || dst.telemetry.target_bitrate_bps > 0 {
+            dst.current_bitrate_bps = dst.telemetry.current_bitrate_bps;
+            dst.target_bitrate_bps = dst.telemetry.target_bitrate_bps;
+            dst.abr_congestion_level = dst.telemetry.congestion_level();
+            dst.abr_adjustments_count = dst.telemetry.abr_adjustments_count;
+        } else {
+            dst.current_bitrate_bps = self.shared.abr_current_bitrate_bps.load(Ordering::Relaxed);
+            dst.target_bitrate_bps = self.shared.abr_target_bitrate_bps.load(Ordering::Relaxed);
+            dst.abr_congestion_level =
+                CongestionLevel::from_u8(self.shared.abr_congestion_level.load(Ordering::Relaxed));
+            dst.abr_adjustments_count = self.shared.abr_adjustments_count.load(Ordering::Relaxed);
+        }
     }
 
     /// Convenience snapshot helper used by unit tests.
@@ -1140,6 +1147,35 @@ struct StreamPumpCtx {
 }
 
 impl StreamPumpCtx {
+    fn build_abr_sample(
+        &self,
+        v_stats: &throwbeam_core::airplay2::video::VideoSenderStats,
+        a_stats: &throwbeam_core::AudioSenderStats,
+        fb_count: u64,
+    ) -> AdaptiveBitrateSample {
+        let transport = SinkTransportStats {
+            video_frames_sent: v_stats.frames_sent,
+            video_keyframes_sent: v_stats.keyframes_sent,
+            video_bytes_sent: v_stats.bytes_sent,
+            audio_packets_sent: a_stats.packets_sent,
+            audio_nacks_received: a_stats.nacks_received,
+            audio_retransmits_sent: a_stats.retransmits_sent,
+            avg_write_latency_us: 0,
+            heartbeats_sent: fb_count,
+        };
+        let wifi_dbm = self.telemetry.wifi_signal_dbm.load(Ordering::Relaxed);
+        let wifi_lq = self.telemetry.wifi_link_quality.load(Ordering::Relaxed);
+        AdaptiveBitrateSample {
+            transport,
+            rtt_us: None,
+            wifi_signal_dbm: (wifi_dbm < 0).then_some(wifi_dbm),
+            wifi_link_quality: (wifi_lq > 0).then_some(wifi_lq),
+            dropped_video_frames: self.telemetry.ring_overruns.load(Ordering::Relaxed),
+            send_queue_depth: self.video_ring.len() as u32,
+            send_queue_capacity: 16,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn drain_audio_batch(
         &mut self,
@@ -1489,35 +1525,32 @@ impl StreamPumpCtx {
                 let wifi = WifiLinkMetrics::read_from_proc();
                 self.telemetry.record_wifi(&wifi);
             }
-            if let Some(abr) = self.abr.as_mut() {
-                let transport = SinkTransportStats {
-                    video_frames_sent: v_stats.frames_sent,
-                    video_keyframes_sent: v_stats.keyframes_sent,
-                    video_bytes_sent: v_stats.bytes_sent,
-                    audio_packets_sent: a_stats.packets_sent,
-                    audio_nacks_received: a_stats.nacks_received,
-                    audio_retransmits_sent: a_stats.retransmits_sent,
-                    avg_write_latency_us: 0,
-                    heartbeats_sent: fb_count,
-                };
-                let wifi_dbm = self.telemetry.wifi_signal_dbm.load(Ordering::Relaxed);
-                let wifi_lq = self.telemetry.wifi_link_quality.load(Ordering::Relaxed);
-                let sample = AdaptiveBitrateSample {
-                    transport,
-                    rtt_us: None,
-                    wifi_signal_dbm: (wifi_dbm < 0).then_some(wifi_dbm),
-                    wifi_link_quality: (wifi_lq > 0).then_some(wifi_lq),
-                    dropped_video_frames: self.telemetry.ring_overruns.load(Ordering::Relaxed),
-                    send_queue_depth: self.video_ring.len() as u32,
-                    send_queue_capacity: 16,
-                };
-                if let Some(new_bitrate_bps) = abr.observe(client.now_ns(), &sample) {
-                    // Wave 2b hook: forward to pipeline.update_bitrate(new_bitrate_bps)
-                    // once Track A (`v2-pipeline-cli`) merges dynamic encoder rate control.
-                    let _ = new_bitrate_bps;
+            if let Some(pipe) = pipeline {
+                if !pipe.is_audio_only() {
+                    let sample = self.build_abr_sample(&v_stats, &a_stats, fb_count);
+                    if let Some(new_bitrate_bps) =
+                        pipe.observe_transport_stats(client.now_ns(), &sample)
+                    {
+                        pipe.update_bitrate(new_bitrate_bps);
+                    }
+                    if shared.current_session_id.load(Ordering::Acquire) == session_id {
+                        let mut state = pipe.abr_state();
+                        let applied = pipe.current_bitrate_bps();
+                        if applied != 0 {
+                            state.current_bitrate_bps = applied;
+                        }
+                        shared.record_abr_state(&state);
+                    }
                 }
-                if shared.current_session_id.load(Ordering::Acquire) == session_id {
-                    shared.record_abr_state(&abr.state());
+            } else if self.abr.is_some() {
+                let sample = self.build_abr_sample(&v_stats, &a_stats, fb_count);
+                if let Some(abr) = self.abr.as_mut() {
+                    let _ = abr.observe(client.now_ns(), &sample);
+                    let state = abr.state();
+                    self.telemetry.record_abr_state(&state);
+                    if shared.current_session_id.load(Ordering::Acquire) == session_id {
+                        shared.record_abr_state(&state);
+                    }
                 }
             }
             let cur_timing: TimingSyncSnapshot = (
@@ -1725,14 +1758,6 @@ async fn run_cast_session(
         return;
     }
 
-    let preset_enc_cfg = EncoderConfig::from_quality_preset(req.quality_preset);
-    let override_canvas = match req.quality_preset {
-        StreamQualityPreset::Auto => None,
-        _ => match active_capture_mode {
-            CaptureModeChoice::Virtual1080p60 => None,
-            _ => Some((preset_enc_cfg.width, preset_enc_cfg.height)),
-        },
-    };
     let pipeline_cfg = LinuxCastPipelineConfig {
         capture_mode: active_capture_mode.to_capture_target_mode(),
         audio_target: Some(AudioIsolationTarget::SystemMix {
@@ -1740,9 +1765,9 @@ async fn run_cast_session(
         }),
         audio_sample_rate: device.preferred_realtime_sample_rate(),
         encoder_preference: EncoderPreference::Auto,
-        fps: preset_enc_cfg.fps,
+        fps: req.quality_preset.target_fps(),
         static_keepalive_interval: Duration::from_millis(100),
-        override_canvas,
+        override_canvas: None,
         use_restore_token: active_capture_mode != CaptureModeChoice::SingleWindow,
         virtual_sink_description: Some(format!("ThrowBeam ({target_name})")),
     };
@@ -1750,7 +1775,12 @@ async fn run_cast_session(
     let start_res = tokio::select! {
         biased;
         _ = stop.wait() => None,
-        res = LinuxCastPipeline::start(pipeline_cfg, None, Arc::clone(&clock_base)) => Some(res),
+        res = LinuxCastPipeline::start_with_quality(
+            pipeline_cfg,
+            req.quality_preset,
+            None,
+            Arc::clone(&clock_base),
+        ) => Some(res),
     };
 
     let mut pipeline = match start_res {
@@ -1778,17 +1808,22 @@ async fn run_cast_session(
         }
     };
 
-    let abr = AdaptiveBitrateController::new(req.quality_preset);
     let (canvas_w, canvas_h) = pipeline.canvas_dimensions();
     if shared.current_session_id.load(Ordering::Acquire) == session_id {
-        shared.record_abr_state(&abr.state());
+        let mut initial_abr = pipeline.abr_state();
+        let applied_bps = pipeline.current_bitrate_bps();
+        if applied_bps != 0 {
+            initial_abr.current_bitrate_bps = applied_bps;
+        }
+        shared.record_abr_state(&initial_abr);
         let mut t_guard = shared.telemetry.lock().unwrap_or_else(|e| e.into_inner());
         *t_guard = Some(Arc::clone(pipeline.telemetry()));
         let mut meta = shared.meta.lock().unwrap_or_else(|e| e.into_inner());
         if shared.current_session_id.load(Ordering::Acquire) == session_id {
-            meta.backend = Some(pipeline.backend());
+            meta.backend = pipeline.active_backend();
             meta.encoder_label = pipeline.encoder_label().to_string();
-            meta.fps = preset_enc_cfg.fps;
+            meta.fps = pipeline.fps();
+            meta.quality_preset = pipeline.quality_preset();
             shared.meta_generation.fetch_add(1, Ordering::Release);
         }
     }
@@ -1943,6 +1978,35 @@ async fn run_cast_session(
     // Drain any stale pre-handshake audio/video frames accumulated during Pair-Verify + RTSP +
     // cipher probing so live streaming starts with 0 ms ring backlog!
     pipeline.reset_for_streaming_start();
+    {
+        let v_stats = client.protocol().video_stats();
+        let a_stats = client.protocol().audio_stats();
+        let fb_count = client.protocol().rtsp().map_or(0, |r| r.feedback_count());
+        let wifi_dbm = pipeline.telemetry().wifi_signal_dbm.load(Ordering::Relaxed);
+        let wifi_lq = pipeline
+            .telemetry()
+            .wifi_link_quality
+            .load(Ordering::Relaxed);
+        let baseline = AdaptiveBitrateSample {
+            transport: SinkTransportStats {
+                video_frames_sent: v_stats.frames_sent,
+                video_keyframes_sent: v_stats.keyframes_sent,
+                video_bytes_sent: v_stats.bytes_sent,
+                audio_packets_sent: a_stats.packets_sent,
+                audio_nacks_received: a_stats.nacks_received,
+                audio_retransmits_sent: a_stats.retransmits_sent,
+                avg_write_latency_us: 0,
+                heartbeats_sent: fb_count,
+            },
+            rtt_us: None,
+            wifi_signal_dbm: (wifi_dbm < 0).then_some(wifi_dbm),
+            wifi_link_quality: (wifi_lq > 0).then_some(wifi_lq),
+            dropped_video_frames: pipeline.telemetry().ring_overruns.load(Ordering::Relaxed),
+            send_queue_depth: pipeline.video_ring().len() as u32,
+            send_queue_capacity: 16,
+        };
+        pipeline.sync_abr_baseline(client.now_ns(), &baseline);
+    }
     let initial_sink_node_id = pipeline.virtual_sink_node_id();
     update_phase(
         &shared,
@@ -1971,7 +2035,7 @@ async fn run_cast_session(
         avcc_generation: Arc::clone(pipeline.avcc_generation_handle()),
         awaiting_idr: true,
         telemetry: Arc::clone(pipeline.telemetry()),
-        abr: Some(abr),
+        abr: None,
         last_sent_avcc: None,
         seen_avcc_gen: 0,
         last_synced_timing: initial_timing,
@@ -2223,6 +2287,7 @@ async fn run_audio_only_session(
 
     let negotiated_sr = client.protocol().audio_sample_rate();
     let telemetry = EngineTelemetry::new();
+    telemetry.audio_only_mode.store(true, Ordering::Relaxed);
     let wifi = WifiLinkMetrics::read_from_proc();
     telemetry.record_wifi(&wifi);
 
@@ -2521,7 +2586,7 @@ async fn handle_video_source_ended(
                     let mut meta = shared.meta.lock().unwrap_or_else(|e| e.into_inner());
                     if shared.current_session_id.load(Ordering::Acquire) == session_id {
                         meta.active_mode = CaptureModeChoice::PrimaryMonitor;
-                        meta.backend = Some(pipeline.backend());
+                        meta.backend = pipeline.active_backend();
                         meta.encoder_label = pipeline.encoder_label().to_string();
                         shared.meta_generation.fetch_add(1, Ordering::Release);
                     }
@@ -2596,7 +2661,7 @@ async fn handle_live_control_command(
                         let mut meta = shared.meta.lock().unwrap_or_else(|e| e.into_inner());
                         if shared.current_session_id.load(Ordering::Acquire) == session_id {
                             meta.active_mode = mode;
-                            meta.backend = Some(pipeline.backend());
+                            meta.backend = pipeline.active_backend();
                             meta.encoder_label = pipeline.encoder_label().to_string();
                             shared.meta_generation.fetch_add(1, Ordering::Release);
                         }
@@ -2621,17 +2686,16 @@ async fn handle_live_control_command(
             }
         }
         LiveControlCommand::QualityPreset(preset) => {
-            if let Some(abr) = pump.abr.as_mut() {
-                if let Some(new_bitrate_bps) = abr.set_preset(preset) {
-                    // Wave 2b hook: forward to pipeline.update_bitrate(new_bitrate_bps)
-                    // once Track A (`v2-pipeline-cli`) merges dynamic encoder rate control.
-                    let _ = new_bitrate_bps;
-                }
-                if shared.current_session_id.load(Ordering::Acquire) == session_id {
-                    shared.record_abr_state(&abr.state());
-                }
+            if let Some(new_bitrate_bps) = pipeline.set_quality_preset(preset) {
+                pipeline.update_bitrate(new_bitrate_bps);
+            }
+            let mut state = pipeline.abr_state();
+            let applied = pipeline.current_bitrate_bps();
+            if applied != 0 {
+                state.current_bitrate_bps = applied;
             }
             if shared.current_session_id.load(Ordering::Acquire) == session_id {
+                shared.record_abr_state(&state);
                 let mut meta = shared.meta.lock().unwrap_or_else(|e| e.into_inner());
                 if shared.current_session_id.load(Ordering::Acquire) == session_id {
                     meta.quality_preset = preset;
@@ -4178,5 +4242,152 @@ mod tests {
             StreamQualityPreset::Hd60.initial_bitrate_bps()
         );
         assert_eq!(snap.abr_congestion_level, CongestionLevel::None);
+    }
+
+    #[test]
+    fn test_engine_telemetry_abr_propagates_lock_free_into_inspector_snapshot() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctrl = CastEngineController::new(tx);
+        let telemetry = EngineTelemetry::new();
+        {
+            let mut guard = ctrl
+                .shared
+                .telemetry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some(Arc::clone(&telemetry));
+        }
+
+        let mut snap = ctrl.snapshot();
+        let gen_before = snap.meta_generation;
+
+        // Simulate pipeline.observe_transport_stats() recording ABR state + encoder worker
+        // applying update_bitrate() into lock-free EngineTelemetry atomics.
+        let mut abr = AdaptiveBitrateController::new(StreamQualityPreset::FullHd60);
+        let congested = AdaptiveBitrateSample {
+            transport: SinkTransportStats {
+                audio_packets_sent: 240,
+                audio_nacks_received: 32,
+                audio_retransmits_sent: 32,
+                avg_write_latency_us: 135_000,
+                ..Default::default()
+            },
+            rtt_us: Some(140_000),
+            wifi_signal_dbm: Some(-78),
+            wifi_link_quality: Some(28),
+            dropped_video_frames: 5,
+            send_queue_depth: 13,
+            send_queue_capacity: 16,
+        };
+        let new_bps = abr
+            .observe(2_000_000_000, &congested)
+            .expect("severe congestion must trigger ABR bitrate step-down");
+        let state = abr.state();
+        telemetry.record_abr_state(&state);
+        // Simulate encoder worker applying a slightly quantized actual bitrate
+        telemetry
+            .current_bitrate_bps
+            .store(new_bps.saturating_sub(50_000), Ordering::Relaxed);
+
+        ctrl.refresh_snapshot(&mut snap);
+        assert_eq!(snap.meta_generation, gen_before);
+        assert_eq!(snap.target_bitrate_bps, state.target_bitrate_bps);
+        assert_eq!(snap.current_bitrate_bps, new_bps.saturating_sub(50_000));
+        assert_eq!(snap.abr_congestion_level, CongestionLevel::Severe);
+        assert_eq!(snap.abr_adjustments_count, 1);
+    }
+
+    #[tokio::test]
+    async fn test_pump_once_sync_tick_records_abr_state_to_telemetry_and_shared() {
+        let demo = throwbeam_core::DemoLoopbackReceiver::start()
+            .await
+            .expect("start demo loopback receiver");
+        let dev = demo.discovered_device();
+        let stop = SessionStop::new();
+        let (_pin_tx, mut pin_rx) = mpsc::unbounded_channel::<String>();
+
+        let outcome = connect_and_drive_handshake(
+            &dev,
+            AirPlay2Auth::PairedCredential(demo.paired_credential()),
+            TimingProtocolPreference::NtpWithPtpFallback,
+            SessionStreamMode::VideoAndAudio,
+            1920,
+            1080,
+            tokio::time::Instant::now(),
+            HandshakeTimeouts::DEFAULT,
+            &stop,
+            &mut pin_rx,
+            || {},
+            || {},
+            |_| {},
+        )
+        .await;
+        let mut connected = match outcome {
+            HandshakeOutcome::Ready(c) => c,
+            HandshakeOutcome::Cancelled => panic!("unexpected cancellation"),
+            HandshakeOutcome::Error(msg) => panic!("handshake failed: {msg}"),
+        };
+
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let telemetry = EngineTelemetry::new();
+        let shared = SharedEngineState {
+            current_session_id: AtomicU64::new(7),
+            meta_generation: AtomicU64::new(1),
+            active_sink_node_id: AtomicU32::new(NO_SINK_NODE_ID),
+            abr_current_bitrate_bps: AtomicU32::new(0),
+            abr_target_bitrate_bps: AtomicU32::new(0),
+            abr_congestion_level: AtomicU8::new(CongestionLevel::None.as_u8()),
+            abr_adjustments_count: AtomicU64::new(0),
+            meta: Mutex::new(SessionMeta::default()),
+            telemetry: Mutex::new(Some(Arc::clone(&telemetry))),
+        };
+        let mut pump = StreamPumpCtx {
+            audio_ring: Arc::new(ZeroCopyRingBuffer::<AudioFrame, 64>::new()),
+            audio_notify: Arc::new(Notify::new()),
+            audio_batch: Vec::with_capacity(MAX_AUDIO_DRAIN_PER_BATCH),
+            video_ring: Arc::new(FramePoolRingBuffer::<16>::new(64)),
+            video_notify: Arc::new(Notify::new()),
+            keyframe_requested: Arc::new(AtomicBool::new(false)),
+            latest_avcc: Arc::new(Mutex::new(None)),
+            avcc_generation: Arc::new(AtomicU64::new(0)),
+            awaiting_idr: false,
+            telemetry: Arc::clone(&telemetry),
+            abr: Some(AdaptiveBitrateController::new(
+                StreamQualityPreset::FullHd30,
+            )),
+            last_sent_avcc: None,
+            seen_avcc_gen: 0,
+            last_synced_timing: (
+                connected.client.protocol().timing_mode(),
+                connected.client.protocol().active_timing_protocol(),
+                connected.client.protocol().timing_fallback_reason(),
+                connected.client.protocol().clock_id(),
+            ),
+            last_synced_sink_node_id: None,
+            event_tx: ev_tx,
+            wifi_tick_counter: 0,
+            // Expire immediately so pump_once executes the 4 Hz telemetry + ABR tick
+            next_sync_at: tokio::time::Instant::now(),
+            next_silence_at: tokio::time::Instant::now() + Duration::from_secs(10),
+            local_rng: OsRng,
+            session_err: None,
+        };
+
+        pump.pump_once(&mut connected.client, None, None, true, &shared, 7, &stop)
+            .await;
+
+        let t_snap = telemetry.snapshot();
+        assert_eq!(
+            t_snap.target_bitrate_bps,
+            StreamQualityPreset::FullHd30.initial_bitrate_bps()
+        );
+        assert_eq!(
+            shared.abr_target_bitrate_bps.load(Ordering::Relaxed),
+            StreamQualityPreset::FullHd30.initial_bitrate_bps()
+        );
+        assert_eq!(t_snap.congestion_level(), CongestionLevel::None);
+
+        best_effort_teardown(&mut connected.client, Duration::from_millis(300)).await;
+        demo.shutdown().await;
     }
 }
