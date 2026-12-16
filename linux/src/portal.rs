@@ -4,14 +4,15 @@
 //! Wayland `xdg-desktop-portal` `ScreenCast` session management and restore-token storage.
 //!
 //! Uses `ashpd` to request monitor, single-window, or virtual extended display PipeWire streams
-//! on Wayland compositors (such as GNOME Mutter), persists per-mode `restore_token` files with
-//! `0600` permissions in user-private XDG directories, and monitors D-Bus session closure.
+//! across Wayland compositors (GNOME Mutter, KDE KWin, Hyprland, Sway, and niri), persists
+//! per-mode `restore_token` files with `0600` permissions in user-private XDG directories,
+//! validates compositor source/cursor capabilities, and monitors D-Bus session closure.
 
 use std::env;
 use std::fs;
 use std::io::Write;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,8 +21,8 @@ use ashpd::desktop::screencast::{
     CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
     StartCastOptions,
 };
-use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
-use ashpd::WindowIdentifier;
+use ashpd::desktop::{CreateSessionOptions, PersistMode, ResponseError, Session};
+use ashpd::{Error as AshpdError, PortalError, WindowIdentifier};
 use throwbeam_core::{CaptureTargetMode, CoreError};
 use tokio::task::JoinHandle;
 
@@ -123,21 +124,41 @@ impl PortalRestoreTokenStore {
             return self.clear();
         }
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(|e| {
+                CoreError::Capture(format!(
+                    "failed to create portal restore token directory '{}': {e}",
+                    parent.display()
+                ))
+            })?;
         }
-        let tmp_path = self.path.with_extension("tmp");
-        {
+        let tmp_name = match self.path.file_name().and_then(|n| n.to_str()) {
+            Some(name) => format!(".{name}.{}.tmp", std::process::id()),
+            None => format!(".portal_restore_token.{}.tmp", std::process::id()),
+        };
+        let tmp_path = self.path.with_file_name(tmp_name);
+        let write_res = (|| -> std::io::Result<()> {
             let mut file = fs::OpenOptions::new()
                 .create(true)
                 .truncate(true)
                 .write(true)
                 .mode(0o600)
                 .open(&tmp_path)?;
+            // Enforce 0600 even if a stale temp file already existed with looser mode bits.
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
             file.write_all(trimmed.as_bytes())?;
             file.write_all(b"\n")?;
             file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, &self.path)?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CoreError::Capture(format!(
+                "failed to persist portal restore token '{}': {e}",
+                self.path.display()
+            )));
         }
-        fs::rename(&tmp_path, &self.path)?;
         Ok(())
     }
 
@@ -293,10 +314,17 @@ impl PortalStreamHandle {
         if let Some(task) = self.closed_watcher_task.take() {
             task.abort();
         }
+        let already_closed = {
+            let mut guard = self.watcher_state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.callbacks.clear();
+            guard.closed_externally
+        };
         if let Some(session) = self.session.take() {
-            session.close().await.map_err(|e| {
-                CoreError::Capture(format!("failed to close ScreenCast portal session: {e}"))
-            })?;
+            if !already_closed {
+                session.close().await.map_err(|e| {
+                    CoreError::Capture(format!("failed to close ScreenCast portal session: {e}"))
+                })?;
+            }
         }
         Ok(())
     }
@@ -307,6 +335,20 @@ impl Drop for PortalStreamHandle {
         self.closing_intentionally.store(true, Ordering::Release);
         if let Some(task) = self.closed_watcher_task.take() {
             task.abort();
+        }
+        let already_closed = {
+            let mut guard = self.watcher_state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.callbacks.clear();
+            guard.closed_externally
+        };
+        if let Some(session) = self.session.take() {
+            if !already_closed {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let _ = session.close().await;
+                    });
+                }
+            }
         }
     }
 }
@@ -319,11 +361,231 @@ fn source_type_for_mode(mode: &CaptureTargetMode) -> SourceType {
     }
 }
 
+fn mode_display_name(mode: &CaptureTargetMode) -> &'static str {
+    match mode {
+        CaptureTargetMode::PrimaryMonitor { .. } => "Primary Monitor",
+        CaptureTargetMode::SingleWindow { .. } => "Single Window",
+        CaptureTargetMode::VirtualExtendedDisplay { .. } => "Virtual Extended Display",
+    }
+}
+
+fn format_source_types(types: SourceType) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if types.contains(SourceType::MONITOR) {
+        parts.push("Monitor");
+    }
+    if types.contains(SourceType::WINDOW) {
+        parts.push("Window");
+    }
+    if types.contains(SourceType::VIRTUAL) {
+        parts.push("Virtual Display");
+    }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Validates that the active Wayland `ScreenCast` portal supports the requested capture mode
+/// (e.g., `xdg-desktop-portal-wlr` supports `MONITOR` only, while `xdg-desktop-portal-hyprland`
+/// and `niri` typically omit `VIRTUAL`).
+fn validate_portal_source_support(
+    mode: &CaptureTargetMode,
+    available_sources: Option<SourceType>,
+    portal_version: u32,
+) -> Result<(), CoreError> {
+    if matches!(mode, CaptureTargetMode::VirtualExtendedDisplay { .. })
+        && portal_version > 0
+        && portal_version < 3
+    {
+        return Err(CoreError::Capture(format!(
+            "Wayland ScreenCast portal v{portal_version} does not support Virtual Extended Displays \
+             (requires portal v3+); switch to Primary Monitor or Single Window mode"
+        )));
+    }
+    let requested = source_type_for_mode(mode);
+    if let Some(avail) = available_sources {
+        if !avail.is_empty() && !avail.contains(requested) {
+            let available_list = format_source_types(avail);
+            let hint = if avail.contains(SourceType::MONITOR) && avail.contains(SourceType::WINDOW)
+            {
+                "switch to Primary Monitor or Single Window mode"
+            } else if avail.contains(SourceType::MONITOR) {
+                "switch to Primary Monitor mode"
+            } else {
+                "choose a capture mode supported by your compositor portal"
+            };
+            return Err(CoreError::Capture(format!(
+                "Wayland compositor ScreenCast portal does not support {} capture \
+                 (available sources: {available_list}); {hint}",
+                mode_display_name(mode)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Picks the best cursor mode supported by the compositor portal (`EMBEDDED` preferred, falling
+/// back cleanly to `HIDDEN` / `METADATA`, or `None` on pre-v2 portals).
+fn choose_cursor_mode(
+    available_modes: Option<CursorMode>,
+    portal_version: u32,
+) -> Option<CursorMode> {
+    if portal_version > 0 && portal_version < 2 {
+        return None;
+    }
+    if let Some(avail) = available_modes {
+        if !avail.is_empty() {
+            if avail.contains(CursorMode::EMBEDDED) {
+                return Some(CursorMode::EMBEDDED);
+            }
+            if avail.contains(CursorMode::HIDDEN) {
+                return Some(CursorMode::HIDDEN);
+            }
+            if avail.contains(CursorMode::METADATA) {
+                return Some(CursorMode::METADATA);
+            }
+            return None;
+        }
+    }
+    Some(CursorMode::EMBEDDED)
+}
+
+/// `persist_mode` and `restore_token` were introduced in `org.freedesktop.portal.ScreenCast` v4.
+#[inline]
+fn portal_supports_restore_token(portal_version: u32) -> bool {
+    portal_version == 0 || portal_version >= 4
+}
+
+fn normalize_restore_token(token: Option<&str>) -> Option<String> {
+    token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(String::from)
+}
+
+fn normalize_portal_stream_size(raw: Option<(i32, i32)>) -> Option<(u32, u32)> {
+    raw.and_then(|(w, h)| {
+        if w > 0 && h > 0 {
+            Some((w as u32, h as u32))
+        } else {
+            None
+        }
+    })
+}
+
+fn build_select_sources_options(
+    mode: &CaptureTargetMode,
+    portal_version: u32,
+    available_cursor_modes: Option<CursorMode>,
+    restore_token: Option<&str>,
+) -> SelectSourcesOptions {
+    let mut select_opts = SelectSourcesOptions::default()
+        .set_sources(source_type_for_mode(mode))
+        .set_multiple(false);
+
+    if let Some(cursor_mode) = choose_cursor_mode(available_cursor_modes, portal_version) {
+        select_opts = select_opts.set_cursor_mode(cursor_mode);
+    }
+
+    if portal_supports_restore_token(portal_version) {
+        select_opts = select_opts.set_persist_mode(persist_mode_for_target(mode));
+        if let Some(tok) = restore_token.map(str::trim).filter(|t| !t.is_empty()) {
+            select_opts = select_opts.set_restore_token(tok);
+        }
+    }
+
+    select_opts
+}
+
 pub(crate) fn persist_mode_for_target(mode: &CaptureTargetMode) -> PersistMode {
     if matches!(mode, CaptureTargetMode::SingleWindow { .. }) {
         PersistMode::DoNot
     } else {
         PersistMode::ExplicitlyRevoked
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortalStage {
+    Connect,
+    CreateSession,
+    SelectSources,
+    Start,
+    OpenPipeWireRemote,
+}
+
+#[derive(Debug)]
+enum PortalAttemptError {
+    /// User explicitly clicked Cancel in the compositor dialog; never delete a stored token or
+    /// open a duplicate dialog.
+    Cancelled(CoreError),
+    /// Unrecoverable portal/compositor error (D-Bus unavailable, unsupported source type);
+    /// never delete a stored token or retry unnecessarily.
+    Fatal(CoreError),
+    /// Likely stale/revoked restore token or transient selection failure; clear stale token and
+    /// retry interactively once.
+    TokenRecoverable(CoreError),
+}
+
+impl PortalAttemptError {
+    #[inline]
+    fn should_clear_token_and_retry(&self) -> bool {
+        matches!(self, Self::TokenRecoverable(_))
+    }
+
+    #[inline]
+    fn into_core_error(self) -> CoreError {
+        match self {
+            Self::Cancelled(e) | Self::Fatal(e) | Self::TokenRecoverable(e) => e,
+        }
+    }
+}
+
+fn is_ashpd_cancelled(err: &AshpdError) -> bool {
+    matches!(
+        err,
+        AshpdError::Response(ResponseError::Cancelled)
+            | AshpdError::Portal(PortalError::Cancelled(_))
+    )
+}
+
+fn classify_portal_error(stage: PortalStage, err: AshpdError) -> PortalAttemptError {
+    if is_ashpd_cancelled(&err) {
+        let prefix = match stage {
+            PortalStage::SelectSources => "ScreenCast SelectSources failed or cancelled",
+            _ => "ScreenCast Start failed or cancelled",
+        };
+        return PortalAttemptError::Cancelled(CoreError::Capture(format!("{prefix}: {err}")));
+    }
+
+    if matches!(
+        err,
+        AshpdError::PortalNotFound(_) | AshpdError::RequiresVersion(_, _)
+    ) {
+        return PortalAttemptError::Fatal(CoreError::Capture(format!(
+            "Wayland ScreenCast portal unavailable ({stage:?}): {err}"
+        )));
+    }
+
+    match stage {
+        PortalStage::Connect => PortalAttemptError::Fatal(CoreError::Capture(format!(
+            "failed to connect to org.freedesktop.portal.ScreenCast over D-Bus \
+             (if running inside snap, source scripts/dev-env.sh): {err}"
+        ))),
+        PortalStage::CreateSession => PortalAttemptError::Fatal(CoreError::Capture(format!(
+            "ScreenCast CreateSession failed: {err}"
+        ))),
+        PortalStage::SelectSources => PortalAttemptError::TokenRecoverable(CoreError::Capture(
+            format!("ScreenCast SelectSources failed: {err}"),
+        )),
+        PortalStage::Start => PortalAttemptError::TokenRecoverable(CoreError::Capture(format!(
+            "ScreenCast Start failed or cancelled: {err}"
+        ))),
+        PortalStage::OpenPipeWireRemote => PortalAttemptError::TokenRecoverable(
+            CoreError::Capture(format!("ScreenCast OpenPipeWireRemote failed: {err}")),
+        ),
     }
 }
 
@@ -334,7 +596,7 @@ pub(crate) fn persist_mode_for_target(mode: &CaptureTargetMode) -> PersistMode {
 /// - Accepts `window_id: Option<WindowIdentifier>` (`None` in `throwbeam-cli`, Wayland parent surface
 ///   handle in `throwbeam-gui`).
 /// - If a stored `restore_token` is rejected/revoked by the compositor, automatically clears it and
-///   retries once interactively.
+///   retries once interactively (without retrying on explicit user cancellation or unsupported modes).
 pub async fn open_screencast_session(
     mode: &CaptureTargetMode,
     window_id: Option<WindowIdentifier>,
@@ -350,7 +612,9 @@ pub async fn open_screencast_session(
         if let Some(default_window_store) = PortalRestoreTokenStore::for_mode(mode) {
             let _ = default_window_store.clear();
         }
-        return open_screencast_once(mode, window_id.as_ref(), None).await;
+        return open_screencast_once(mode, window_id.as_ref(), None)
+            .await
+            .map_err(PortalAttemptError::into_core_error);
     }
 
     let stored_token = match token_store {
@@ -368,7 +632,10 @@ pub async fn open_screencast_session(
                 }
                 return Ok(handle);
             }
-            Err(_) => {
+            Err(err) => {
+                if !err.should_clear_token_and_retry() {
+                    return Err(err.into_core_error());
+                }
                 // Stored token was likely revoked or incompatible with the requested source type;
                 // clear it and fall back cleanly to an interactive portal picker once.
                 if let Some(store) = token_store {
@@ -378,7 +645,9 @@ pub async fn open_screencast_session(
         }
     }
 
-    let handle = open_screencast_once(mode, window_id.as_ref(), None).await?;
+    let handle = open_screencast_once(mode, window_id.as_ref(), None)
+        .await
+        .map_err(PortalAttemptError::into_core_error)?;
     if let (Some(store), Some(new_token)) = (token_store, handle.restore_token.as_deref()) {
         let _ = store.save(new_token);
     }
@@ -389,19 +658,27 @@ async fn open_screencast_once(
     mode: &CaptureTargetMode,
     window_id: Option<&WindowIdentifier>,
     restore_token: Option<&str>,
-) -> Result<PortalStreamHandle, CoreError> {
-    let proxy = Screencast::new().await.map_err(|e| {
-        CoreError::Capture(format!(
-            "failed to connect to org.freedesktop.portal.ScreenCast over D-Bus \
-             (if running inside snap, source scripts/dev-env.sh): {e}"
-        ))
-    })?;
+) -> Result<PortalStreamHandle, PortalAttemptError> {
+    let proxy = Screencast::new()
+        .await
+        .map_err(|e| classify_portal_error(PortalStage::Connect, e))?;
+
+    let portal_version = proxy.version();
+    let available_sources = proxy.available_source_types().await.ok();
+    validate_portal_source_support(mode, available_sources, portal_version)
+        .map_err(PortalAttemptError::Fatal)?;
+
+    let available_cursor_modes = if portal_version == 0 || portal_version >= 2 {
+        proxy.available_cursor_modes().await.ok()
+    } else {
+        None
+    };
 
     let session = Arc::new(
         proxy
             .create_session(CreateSessionOptions::default())
             .await
-            .map_err(|e| CoreError::Capture(format!("ScreenCast CreateSession failed: {e}")))?,
+            .map_err(|e| classify_portal_error(PortalStage::CreateSession, e))?,
     );
 
     // Subscribe to `org.freedesktop.portal.Session::Closed` BEFORE `Start` so even an immediate
@@ -429,75 +706,101 @@ async fn open_screencast_once(
     let _ = sub_ready_rx.await;
 
     struct AbortTaskGuard(Option<JoinHandle<()>>, Arc<AtomicBool>);
-    impl Drop for AbortTaskGuard {
-        fn drop(&mut self) {
+    impl AbortTaskGuard {
+        fn disarm_and_abort(&mut self) {
             if let Some(t) = self.0.take() {
                 self.1.store(true, Ordering::Release);
                 t.abort();
             }
         }
     }
+    impl Drop for AbortTaskGuard {
+        fn drop(&mut self) {
+            self.disarm_and_abort();
+        }
+    }
     let mut task_guard = AbortTaskGuard(Some(watcher_task), Arc::clone(&closing_intentionally));
 
-    let persist_mode = persist_mode_for_target(mode);
+    let setup_res = async {
+        let select_opts = build_select_sources_options(
+            mode,
+            portal_version,
+            available_cursor_modes,
+            restore_token,
+        );
 
-    let mut select_opts = SelectSourcesOptions::default()
-        .set_sources(source_type_for_mode(mode))
-        .set_cursor_mode(CursorMode::EMBEDDED)
-        .set_multiple(false)
-        .set_persist_mode(persist_mode);
+        proxy
+            .select_sources(&session, select_opts)
+            .await
+            .and_then(|req| req.response())
+            .map_err(|e| classify_portal_error(PortalStage::SelectSources, e))?;
 
-    if let Some(tok) = restore_token {
-        select_opts = select_opts.set_restore_token(tok);
-    }
+        let response = proxy
+            .start(&session, window_id, StartCastOptions::default())
+            .await
+            .and_then(|req| req.response())
+            .map_err(|e| classify_portal_error(PortalStage::Start, e))?;
 
-    proxy
-        .select_sources(&session, select_opts)
-        .await
-        .and_then(|req| req.response())
-        .map_err(|e| CoreError::Capture(format!("ScreenCast SelectSources failed: {e}")))?;
+        let requested_source = source_type_for_mode(mode);
+        let first_stream = response
+            .streams()
+            .iter()
+            .find(|s| {
+                s.source_type()
+                    .is_some_and(|st| st.contains(requested_source))
+            })
+            .or_else(|| response.streams().first())
+            .ok_or_else(|| {
+                PortalAttemptError::TokenRecoverable(CoreError::Capture(
+                    "ScreenCast portal returned zero PipeWire streams".to_string(),
+                ))
+            })?;
 
-    let response = proxy
-        .start(&session, window_id, StartCastOptions::default())
-        .await
-        .and_then(|req| req.response())
-        .map_err(|e| CoreError::Capture(format!("ScreenCast Start failed or cancelled: {e}")))?;
-
-    let first_stream = response.streams().first().ok_or_else(|| {
-        CoreError::Capture("ScreenCast portal returned zero PipeWire streams".to_string())
-    })?;
-
-    let pw_node_id = first_stream.pipe_wire_node_id();
-    let size = first_stream.size().and_then(|(w, h)| {
-        if w > 0 && h > 0 {
-            Some((w as u32, h as u32))
-        } else {
-            None
+        let pw_node_id = first_stream.pipe_wire_node_id();
+        if pw_node_id == 0 {
+            return Err(PortalAttemptError::TokenRecoverable(CoreError::Capture(
+                "ScreenCast portal returned invalid PipeWire node ID 0".to_string(),
+            )));
         }
-    });
-    let new_restore_token = if matches!(mode, CaptureTargetMode::SingleWindow { .. }) {
-        None
-    } else {
-        response.restore_token().map(String::from)
-    };
 
-    let pipewire_fd = proxy
-        .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
-        .await
-        .map_err(|e| CoreError::Capture(format!("ScreenCast OpenPipeWireRemote failed: {e}")))?;
+        let size = normalize_portal_stream_size(first_stream.size());
+        let new_restore_token = if matches!(mode, CaptureTargetMode::SingleWindow { .. }) {
+            None
+        } else {
+            normalize_restore_token(response.restore_token())
+        };
 
-    let closed_watcher_task = task_guard.0.take();
+        let pipewire_fd = proxy
+            .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
+            .await
+            .map_err(|e| classify_portal_error(PortalStage::OpenPipeWireRemote, e))?;
 
-    Ok(PortalStreamHandle {
-        pw_node_id,
-        pipewire_fd,
-        size,
-        restore_token: new_restore_token,
-        closing_intentionally,
-        watcher_state,
-        closed_watcher_task,
-        session: Some(session),
-    })
+        Ok((pw_node_id, pipewire_fd, size, new_restore_token))
+    }
+    .await;
+
+    match setup_res {
+        Ok((pw_node_id, pipewire_fd, size, new_restore_token)) => {
+            let closed_watcher_task = task_guard.0.take();
+            Ok(PortalStreamHandle {
+                pw_node_id,
+                pipewire_fd,
+                size,
+                restore_token: new_restore_token,
+                closing_intentionally,
+                watcher_state,
+                closed_watcher_task,
+                session: Some(session),
+            })
+        }
+        Err(err) => {
+            // Explicitly close the portal session on any setup/cancel error so compositors
+            // never leak virtual monitors or screen-sharing indicators.
+            task_guard.disarm_and_abort();
+            let _ = session.close().await;
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -721,5 +1024,200 @@ mod tests {
             virt.path(),
             Path::new("/run/user/1000/throwbeam/portal_restore_token_virtual")
         );
+    }
+
+    #[test]
+    fn test_portal_compositor_capability_validation_for_sway_hyprland_niri_kde_gnome() {
+        let monitor = CaptureTargetMode::PrimaryMonitor { connector: None };
+        let window = CaptureTargetMode::SingleWindow {
+            window_id: 7,
+            app_id: None,
+            title_hint: None,
+            isolate_app_audio: false,
+        };
+        let virtual_1080p30 = CaptureTargetMode::VirtualExtendedDisplay {
+            name: "ThrowBeam-Virtual-1".to_string(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 30,
+        };
+        let virtual_720p60 = CaptureTargetMode::VirtualExtendedDisplay {
+            name: "ThrowBeam-Virtual-1".to_string(),
+            width: 1280,
+            height: 720,
+            refresh_hz: 60,
+        };
+
+        // GNOME Mutter / KDE KWin (v4+, MONITOR | WINDOW | VIRTUAL): all modes succeed
+        let full_caps = SourceType::MONITOR | SourceType::WINDOW | SourceType::VIRTUAL;
+        assert!(validate_portal_source_support(&monitor, Some(full_caps), 5).is_ok());
+        assert!(validate_portal_source_support(&window, Some(full_caps), 5).is_ok());
+        assert!(validate_portal_source_support(&virtual_1080p30, Some(full_caps), 5).is_ok());
+        assert!(validate_portal_source_support(&virtual_720p60, Some(full_caps), 5).is_ok());
+
+        // Hyprland / niri (MONITOR | WINDOW, no VIRTUAL): Virtual Extended Display fails cleanly
+        let hypr_niri_caps = SourceType::MONITOR | SourceType::WINDOW;
+        assert!(validate_portal_source_support(&monitor, Some(hypr_niri_caps), 4).is_ok());
+        assert!(validate_portal_source_support(&window, Some(hypr_niri_caps), 4).is_ok());
+        let virt_err = validate_portal_source_support(&virtual_720p60, Some(hypr_niri_caps), 4)
+            .expect_err("Hyprland/niri without VIRTUAL must return actionable error");
+        let virt_msg = virt_err.to_string();
+        assert!(virt_msg.contains("Virtual Extended Display"));
+        assert!(virt_msg.contains("Monitor, Window"));
+
+        // Sway / xdg-desktop-portal-wlr (MONITOR only): Window & Virtual both fail cleanly
+        let sway_caps = SourceType::MONITOR;
+        assert!(validate_portal_source_support(&monitor, Some(sway_caps), 3).is_ok());
+        let win_err = validate_portal_source_support(&window, Some(sway_caps), 3)
+            .expect_err("Sway wlr portal without WINDOW must return actionable error");
+        assert!(win_err.to_string().contains("Single Window"));
+        assert!(win_err.to_string().contains("Primary Monitor"));
+
+        // Pre-v3 portal cannot host Virtual Extended Displays even if AvailableSourceTypes omitted
+        let v2_err = validate_portal_source_support(&virtual_1080p30, None, 2)
+            .expect_err("portal v2 must reject VirtualExtendedDisplay");
+        assert!(v2_err.to_string().contains("v2"));
+        assert!(v2_err.to_string().contains("v3+"));
+    }
+
+    #[test]
+    fn test_portal_cursor_mode_version_and_cancel_error_classification() {
+        // Cursor mode selection across portal versions and backend capabilities
+        assert_eq!(choose_cursor_mode(Some(CursorMode::EMBEDDED), 1), None);
+        assert_eq!(
+            choose_cursor_mode(Some(CursorMode::EMBEDDED | CursorMode::HIDDEN), 4),
+            Some(CursorMode::EMBEDDED)
+        );
+        assert_eq!(
+            choose_cursor_mode(Some(CursorMode::HIDDEN | CursorMode::METADATA), 4),
+            Some(CursorMode::HIDDEN)
+        );
+        assert_eq!(
+            choose_cursor_mode(Some(CursorMode::METADATA), 4),
+            Some(CursorMode::METADATA)
+        );
+        assert_eq!(choose_cursor_mode(None, 4), Some(CursorMode::EMBEDDED));
+
+        // Restore token gating by ScreenCast portal interface version
+        assert!(!portal_supports_restore_token(1));
+        assert!(!portal_supports_restore_token(3));
+        assert!(portal_supports_restore_token(4));
+        assert!(portal_supports_restore_token(6));
+        assert!(portal_supports_restore_token(0));
+
+        // User cancellation must preserve exact gui `is_user_portal_cancel` substring and NOT retry
+        let cancelled = classify_portal_error(
+            PortalStage::Start,
+            AshpdError::Response(ResponseError::Cancelled),
+        );
+        assert!(!cancelled.should_clear_token_and_retry());
+        let cancel_msg = cancelled.into_core_error().to_string();
+        assert!(
+            cancel_msg.contains("ScreenCast Start failed or cancelled:")
+                && cancel_msg.to_ascii_lowercase().contains("cancelled"),
+            "cancel error must remain compatible with gui::engine::is_user_portal_cancel: {cancel_msg}"
+        );
+
+        // PortalError::Cancelled also must NOT clear token or retry
+        let portal_cancelled = classify_portal_error(
+            PortalStage::Start,
+            AshpdError::Portal(PortalError::Cancelled("user dismissed".to_string())),
+        );
+        assert!(!portal_cancelled.should_clear_token_and_retry());
+
+        // Non-cancel Start/SelectSources failure (e.g., revoked restore token) retries once
+        let revoked = classify_portal_error(
+            PortalStage::Start,
+            AshpdError::Response(ResponseError::Other),
+        );
+        assert!(revoked.should_clear_token_and_retry());
+
+        // CreateSession / Connect / RequiresVersion failures are fatal (never wipe valid token)
+        let fatal_ver = classify_portal_error(
+            PortalStage::SelectSources,
+            AshpdError::RequiresVersion(4, 2),
+        );
+        assert!(!fatal_ver.should_clear_token_and_retry());
+
+        // Stream size & restore token normalization
+        assert_eq!(
+            normalize_portal_stream_size(Some((1920, 1080))),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            normalize_portal_stream_size(Some((1280, 720))),
+            Some((1280, 720))
+        );
+        assert_eq!(normalize_portal_stream_size(Some((0, 1080))), None);
+        assert_eq!(normalize_portal_stream_size(Some((-1, 720))), None);
+        assert_eq!(normalize_portal_stream_size(None), None);
+        assert_eq!(normalize_restore_token(Some("  ")), None);
+        assert_eq!(
+            normalize_restore_token(Some(" tok-123 \n")),
+            Some("tok-123".to_string())
+        );
+
+        // Exercise `build_select_sources_options` across v1/v3/v4+ portals and preset virtual modes
+        for mode in [
+            CaptureTargetMode::PrimaryMonitor { connector: None },
+            CaptureTargetMode::SingleWindow {
+                window_id: 9,
+                app_id: None,
+                title_hint: None,
+                isolate_app_audio: false,
+            },
+            CaptureTargetMode::VirtualExtendedDisplay {
+                name: "ThrowBeam-Virtual-1".to_string(),
+                width: 1920,
+                height: 1080,
+                refresh_hz: 30,
+            },
+            CaptureTargetMode::VirtualExtendedDisplay {
+                name: "ThrowBeam-Virtual-1".to_string(),
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+            },
+        ] {
+            for ver in [1u32, 3, 4, 6] {
+                let _opts = build_select_sources_options(
+                    &mode,
+                    ver,
+                    Some(CursorMode::EMBEDDED | CursorMode::HIDDEN),
+                    Some("tok-abc"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_portal_restore_token_store_tightens_stale_tmp_permissions_to_0600() {
+        let dir = std::env::temp_dir().join(format!(
+            "throwbeam_portal_tmp_perm_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+
+        let token_path = dir.join("portal_restore_token_virtual");
+        let stale_tmp = dir.join(format!(
+            ".portal_restore_token_virtual.{}.tmp",
+            std::process::id()
+        ));
+        fs::write(&stale_tmp, "stale").expect("seed stale tmp");
+        fs::set_permissions(&stale_tmp, fs::Permissions::from_mode(0o644))
+            .expect("loosen stale tmp perms");
+
+        let store = PortalRestoreTokenStore::with_path(&token_path);
+        store.save("virt-720p60-tok").expect("save token");
+
+        let meta = fs::metadata(&token_path).expect("token metadata");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert!(!stale_tmp.exists(), "temp file must be atomically renamed");
+        assert_eq!(
+            store.load().expect("load"),
+            Some("virt-720p60-tok".to_string())
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
