@@ -4,13 +4,14 @@
 //! AirPlay 2 unprivileged NTP (`0xD2`/`0xD3`/`0xD4`) and PTP (`0xD7`) clock synchronization.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::airplay2::audio::{AudioFramer, ALAC_SAMPLE_RATE};
+use crate::airplay2::ntp::{ips_match, MAX_NTP_RESPONSES_PER_SEC};
 use crate::error::CoreError;
 use crate::sans_io::{TimestampNs, TimingMode};
 
@@ -958,7 +959,7 @@ pub fn pack_ntp_timing_response(
     rx_ntp_compact: u64,
     tx_ntp_compact: u64,
 ) -> Option<[u8; NTP_TIMING_PACKET_LEN]> {
-    if req.len() < NTP_TIMING_PACKET_LEN {
+    if req.len() != NTP_TIMING_PACKET_LEN || (req[0] & 0xC0) != 0x80 {
         return None;
     }
     let pt = req[1];
@@ -1432,6 +1433,7 @@ pub struct NtpTimingResponder {
     local_port: u16,
     socket: Option<UdpSocket>,
     clock: Arc<TimingClock>,
+    expected_peer_ip: Arc<Mutex<Option<IpAddr>>>,
     wake_addr: Option<SocketAddr>,
     stop_flag: Arc<AtomicBool>,
     responses_sent: Arc<AtomicU64>,
@@ -1442,11 +1444,34 @@ impl NtpTimingResponder {
     pub fn bind_and_start(bind_ipv6: bool, clock: Arc<TimingClock>) -> Result<Self, CoreError> {
         let bind_addr = if bind_ipv6 { "[::]:0" } else { "0.0.0.0:0" };
         let socket = UdpSocket::bind(bind_addr)?;
-        Self::start_with_socket(socket, clock)
+        Self::start_with_socket_for_peer(socket, None, clock)
+    }
+
+    /// Binds an unprivileged UDP `"timingPort"` socket restricted to answering `0xD2`/`0x52`
+    /// probes from `peer_ip` only.
+    pub fn bind_and_start_for_peer(
+        peer_ip: IpAddr,
+        clock: Arc<TimingClock>,
+    ) -> Result<Self, CoreError> {
+        let bind_addr = if peer_ip.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let socket = UdpSocket::bind(bind_addr)?;
+        Self::start_with_socket_for_peer(socket, Some(peer_ip), clock)
     }
 
     pub fn start_with_socket(
         socket: UdpSocket,
+        clock: Arc<TimingClock>,
+    ) -> Result<Self, CoreError> {
+        Self::start_with_socket_for_peer(socket, None, clock)
+    }
+
+    pub fn start_with_socket_for_peer(
+        socket: UdpSocket,
+        expected_peer_ip: Option<IpAddr>,
         clock: Arc<TimingClock>,
     ) -> Result<Self, CoreError> {
         configure_voice_qos_udp(&socket);
@@ -1459,25 +1484,48 @@ impl NtpTimingResponder {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let responses_sent = Arc::new(AtomicU64::new(0));
+        let expected_peer = Arc::new(Mutex::new(expected_peer_ip));
         let stop_bg = Arc::clone(&stop_flag);
         let sent_bg = Arc::clone(&responses_sent);
+        let peer_bg = Arc::clone(&expected_peer);
         let clock_bg = Arc::clone(&clock);
 
         let handle = thread::Builder::new()
             .name("throwbeam-ntp-timing".to_string())
             .spawn(move || {
                 let mut buf = [0u8; 512];
+                let mut resp_window_start = Instant::now();
+                let mut resp_in_window: u32 = 0;
                 while !stop_bg.load(Ordering::Acquire) {
                     match socket.recv_from(&mut buf) {
                         Ok((n, src))
-                            if n >= NTP_TIMING_PACKET_LEN && matches!(buf[1], 0xD2 | 0x52) =>
+                            if n == NTP_TIMING_PACKET_LEN
+                                && (buf[0] & 0xC0) == 0x80
+                                && matches!(buf[1], 0xD2 | 0x52) =>
                         {
+                            let peer_ok = (*peer_bg.lock().unwrap_or_else(|e| e.into_inner()))
+                                .is_none_or(|target_ip| ips_match(src.ip(), target_ip));
+                            if !peer_ok {
+                                continue;
+                            }
+                            let now_inst = Instant::now();
+                            if now_inst.saturating_duration_since(resp_window_start)
+                                >= Duration::from_secs(1)
+                            {
+                                resp_window_start = now_inst;
+                                resp_in_window = 0;
+                            }
+                            if resp_in_window >= MAX_NTP_RESPONSES_PER_SEC {
+                                continue;
+                            }
                             let rx_ntp = clock_bg.now_ntp_compact();
                             let tx_ntp = clock_bg.now_ntp_compact().max(rx_ntp.saturating_add(1));
                             if let Some(reply) = pack_ntp_timing_response(&buf[..n], rx_ntp, tx_ntp)
                             {
                                 sent_bg.fetch_add(1, Ordering::AcqRel);
-                                if socket.send_to(&reply, src).is_err() {
+                                if socket.send_to(&reply, src).is_ok() {
+                                    resp_in_window = resp_in_window.saturating_add(1);
+                                } else {
                                     sent_bg.fetch_sub(1, Ordering::AcqRel);
                                 }
                             }
@@ -1498,11 +1546,20 @@ impl NtpTimingResponder {
             local_port,
             socket: Some(tx_socket),
             clock,
+            expected_peer_ip: expected_peer,
             wake_addr,
             stop_flag,
             responses_sent,
             thread: Some(handle),
         })
+    }
+
+    /// Updates the authorized receiver IP for inbound `0xD2`/`0x52` probes.
+    pub fn set_expected_peer_ip(&self, ip: Option<IpAddr>) {
+        *self
+            .expected_peer_ip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = ip;
     }
 
     pub fn local_port(&self) -> u16 {
@@ -1513,6 +1570,22 @@ impl NtpTimingResponder {
     /// socket to `remote_addr`, creating a stateful firewall (`nf_conntrack`) pinhole for inbound
     /// `0xD2` timing probes from the receiver.
     pub fn send_hole_punch(&self, remote_addr: SocketAddr) -> Result<(), CoreError> {
+        {
+            let mut guard = self
+                .expected_peer_ip
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(expected) = *guard {
+                if !ips_match(expected, remote_addr.ip()) {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "hole-punch destination {} does not match authorized peer {expected}",
+                        remote_addr.ip()
+                    )));
+                }
+            } else {
+                *guard = Some(remote_addr.ip());
+            }
+        }
         let Some(socket) = self.socket.as_ref() else {
             return Err(CoreError::Network(
                 "NTP timing responder socket is closed".to_string(),
@@ -1679,6 +1752,8 @@ impl PtpTimeAnnouncer {
             .spawn(move || {
                 let mut nack_buf = [0u8; 512];
                 let mut next_tick = Instant::now() + step_interval;
+                let mut ntp_resp_window_start = Instant::now();
+                let mut ntp_resp_in_window: u32 = 0;
                 while !stop_bg.load(Ordering::Acquire) {
                     if reanchor_bg.swap(false, Ordering::AcqRel) {
                         let ptp_ns = clock.now_ptp_nanos();
@@ -1757,13 +1832,31 @@ impl PtpTimeAnnouncer {
                     // Listen for incoming receiver NACK requests (0xD5 / 0xCD) or NTP timing (0xD2)
                     match local_socket.recv_from(&mut nack_buf) {
                         Ok((n, src)) if n >= 8 => {
-                            if n >= NTP_TIMING_PACKET_LEN && matches!(nack_buf[1], 0xD2 | 0x52) {
+                            if !ips_match(src.ip(), remote_ctrl_addr.ip()) {
+                                continue;
+                            }
+                            if n == NTP_TIMING_PACKET_LEN
+                                && (nack_buf[0] & 0xC0) == 0x80
+                                && matches!(nack_buf[1], 0xD2 | 0x52)
+                            {
+                                let now_inst = Instant::now();
+                                if now_inst.saturating_duration_since(ntp_resp_window_start)
+                                    >= Duration::from_secs(1)
+                                {
+                                    ntp_resp_window_start = now_inst;
+                                    ntp_resp_in_window = 0;
+                                }
+                                if ntp_resp_in_window >= MAX_NTP_RESPONSES_PER_SEC {
+                                    continue;
+                                }
                                 let rx_ntp = clock.now_ntp_compact();
                                 let tx_ntp = clock.now_ntp_compact().max(rx_ntp.saturating_add(1));
                                 if let Some(reply) =
                                     pack_ntp_timing_response(&nack_buf[..n], rx_ntp, tx_ntp)
                                 {
-                                    let _ = local_socket.send_to(&reply, src);
+                                    if local_socket.send_to(&reply, src).is_ok() {
+                                        ntp_resp_in_window = ntp_resp_in_window.saturating_add(1);
+                                    }
                                 }
                             } else if let Some(ref framer_arc) = audio_framer {
                                 let resends = {
@@ -2969,5 +3062,107 @@ mod tests {
 
         responder.stop();
         assert!(responder.send_hole_punch(peer_addr).is_err());
+    }
+
+    #[test]
+    fn test_ntp_responder_and_ptp_announcer_drop_spoofed_ip_and_rate_limit() {
+        let valid_req = pack_ntp_timing_request(0x83AA_7E80_0000_1234);
+        let mut oversized = valid_req.to_vec();
+        oversized.push(0xFF);
+        assert!(
+            pack_ntp_timing_response(&oversized, 10, 11).is_none(),
+            "pack_ntp_timing_response must reject >32-byte packets"
+        );
+        let mut bad_ver = valid_req;
+        bad_ver[0] = 0x40;
+        assert!(
+            pack_ntp_timing_response(&bad_ver, 10, 11).is_none(),
+            "pack_ntp_timing_response must reject non-RTP-v2 version bits"
+        );
+
+        let clock = Arc::new(TimingClock::new(0, 0));
+        clock.set_sender_master(true);
+
+        let auth_sock = UdpSocket::bind("127.0.0.2:0").expect("bind 127.0.0.2");
+        let auth_addr = auth_sock.local_addr().expect("auth addr");
+        auth_sock
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .expect("timeout");
+
+        let spoof_sock = UdpSocket::bind("127.0.0.1:0").expect("bind 127.0.0.1");
+        spoof_sock
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .expect("timeout");
+
+        let mut responder =
+            NtpTimingResponder::bind_and_start_for_peer(auth_addr.ip(), Arc::clone(&clock))
+                .expect("start peer-restricted responder");
+        let resp_addr = SocketAddr::new(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            responder.local_port(),
+        );
+
+        // Spoofed 127.0.0.1 probe must be dropped
+        spoof_sock
+            .send_to(&valid_req, resp_addr)
+            .expect("send spoofed 0xD2");
+        let mut rx = [0u8; 64];
+        assert!(
+            spoof_sock.recv_from(&mut rx).is_err(),
+            "NtpTimingResponder must drop 0xD2 from spoofed IP"
+        );
+        assert_eq!(responder.responses_sent(), 0);
+
+        // Flood from authorized 127.0.0.2 must be rate-limited at <= MAX_NTP_RESPONSES_PER_SEC
+        for _ in 0..60 {
+            let _ = auth_sock.send_to(&valid_req, resp_addr);
+        }
+        let mut got = 0usize;
+        while auth_sock.recv_from(&mut rx).is_ok() {
+            got += 1;
+        }
+        assert!(got >= 1 && got <= MAX_NTP_RESPONSES_PER_SEC as usize);
+        assert!(responder.responses_sent() <= u64::from(MAX_NTP_RESPONSES_PER_SEC));
+        responder.stop();
+
+        // PtpTimeAnnouncer must drop spoofed-IP 0xD2 and 0xD5 NACKs
+        let local_ctrl = UdpSocket::bind("0.0.0.0:0").expect("bind ctrl");
+        let ctrl_addr = SocketAddr::new(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            local_ctrl.local_addr().expect("ctrl local").port(),
+        );
+        let framer = Arc::new(Mutex::new(AudioFramer::new(&[0x42u8; 32], false)));
+        framer
+            .lock()
+            .expect("framer lock")
+            .frame_alac_payload(&[0x11u8; 64])
+            .expect("populate seq 1");
+        let mut announcer = PtpTimeAnnouncer::start_with_mode_and_rate(
+            local_ctrl,
+            auth_addr,
+            Arc::clone(&clock),
+            Duration::from_secs(5),
+            None,
+            Some(Arc::clone(&framer)),
+            false,
+            ALAC_SAMPLE_RATE,
+        )
+        .expect("start announcer");
+
+        // Spoofed 0xD2 and spoofed 0xD5 from 127.0.0.1 must both be dropped
+        spoof_sock
+            .send_to(&valid_req, ctrl_addr)
+            .expect("send spoofed 0xD2 to announcer");
+        let nack_d5 = [0x80u8, 0xD5, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00];
+        spoof_sock
+            .send_to(&nack_d5, ctrl_addr)
+            .expect("send spoofed 0xD5 to announcer");
+        assert!(spoof_sock.recv_from(&mut rx).is_err());
+        assert_eq!(
+            framer.lock().expect("framer lock").stats().nacks_received,
+            0,
+            "spoofed-IP NACK must never reach AudioFramer"
+        );
+        announcer.stop();
     }
 }

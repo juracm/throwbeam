@@ -29,23 +29,27 @@ pub use rtsp::{
 pub use srp::{is_credential_rejected_error, is_transient_pairing_rejected_error};
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use zeroize::Zeroize;
+
 use crate::airplay2::audio::{
     AudioFramer, AudioSenderStats, RealtimeAudioFormat, ALAC_SAMPLES_PER_FRAME,
 };
 use crate::airplay2::hap::{HapCodec, HapStream};
+use crate::airplay2::ntp::MAX_NTP_RESPONSES_PER_SEC;
 use crate::airplay2::ptp::{
     configure_voice_qos_udp, unpack_ptp_time_announce, ClockSyncMachine, PtpTimeAnnouncer,
-    TimingClock, DEFAULT_PTP_SYNC_INTERVAL, NTP_TIMING_RESP_PAYLOAD_TYPE, PTP_PAYLOAD_TYPE,
-    PTP_SYNC_PACKET_LEN,
+    TimingClock, DEFAULT_PTP_SYNC_INTERVAL, NTP_TIMING_PACKET_LEN, NTP_TIMING_RESP_PAYLOAD_TYPE,
+    PTP_PAYLOAD_TYPE, PTP_SYNC_PACKET_LEN,
 };
 #[allow(deprecated)]
 use crate::airplay2::rtsp::RtspSessionManager;
-use crate::airplay2::rtsp::RtspSignalingMachine;
+use crate::airplay2::rtsp::{RtspSignalingMachine, RTSP_HANDSHAKE_STEP_TIMEOUT_NS};
 use crate::airplay2::srp::{
     DeviceCredential, PairSetupEvent, PairSetupMachine, PairSetupMachineOutcome, PairSetupMode,
 };
@@ -56,7 +60,7 @@ use crate::airplay2::verify::PairVerifyClient;
 use crate::airplay2::verify::PairVerifyMachine;
 use crate::airplay2::video::{
     build_avcc_record, build_synthetic_h264_test_frame, convert_annex_b_to_avcc, MirrorCipherMode,
-    SyntheticPatternStyle, VideoChannelMachine, VideoSender, VideoSenderStats,
+    SyntheticPatternStyle, VideoChannelMachine, VideoSender, VideoSenderStats, CIPHER_PROBE_ORDER,
 };
 use crate::discovery::DiscoveredDevice;
 use crate::error::CoreError;
@@ -69,7 +73,7 @@ use crate::traits::{
 };
 
 /// Authentication strategy for establishing an AirPlay 2 session.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum AirPlay2Auth {
     /// Pair-Verify (`V1`–`V4`) using long-term Ed25519 credentials from full `M1`–`M6` Pair-Setup.
     PairedCredential(DeviceCredential),
@@ -84,8 +88,38 @@ pub enum AirPlay2Auth {
     ExplicitPin(String),
 }
 
+impl AirPlay2Auth {
+    /// Returns `true` when this strategy uses the public unauthenticated transient PIN `"3939"`
+    /// (suitable for trusted home LANs when no stored credential exists, but vulnerable to active
+    /// MitM on untrusted/public networks).
+    #[inline]
+    pub const fn is_unauthenticated_transient(&self) -> bool {
+        matches!(self, Self::TransientPin3939)
+    }
+}
+
+impl fmt::Debug for AirPlay2Auth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PairedCredential(cred) => f.debug_tuple("PairedCredential").field(cred).finish(),
+            Self::TransientPin3939 => f.write_str("TransientPin3939"),
+            Self::InteractiveOnScreenPin => f.write_str("InteractiveOnScreenPin"),
+            Self::ExplicitPin(_) => f.debug_tuple("ExplicitPin").field(&"[REDACTED]").finish(),
+        }
+    }
+}
+
+impl Drop for AirPlay2Auth {
+    fn drop(&mut self) {
+        if let Self::ExplicitPin(pin) = self {
+            pin.zeroize();
+        }
+    }
+}
+
 /// Selects the recommended initial [`AirPlay2Auth`] strategy for a discovered receiver:
-/// 1. Stored long-term [`DeviceCredential`] -> `Pair-Verify` (`PairedCredential`),
+/// 1. Stored long-term [`DeviceCredential`] -> `Pair-Verify` (`PairedCredential`), never
+///    downgrading to unauthenticated transient PIN `"3939"` even if mDNS flags omit `PIN_REQUIRED`,
 /// 2. Receiver flags require PIN / one-time pairing -> `InteractiveOnScreenPin`,
 /// 3. Otherwise -> HomeKit transient `PIN = "3939"` (`TransientPin3939`), which works out-of-the-box
 ///    on HomePods and third-party AirPlay 2 TVs (Samsung, LG, Roku, Sony) when no PIN is required.
@@ -565,13 +599,7 @@ impl AirPlay2Sink {
         let probe_avcc = probe_frame.avcc_record();
         let probe_idr = probe_frame.avcc_idr_au();
 
-        let modes = [
-            MirrorCipherMode::HapDataStreamChaCha,
-            MirrorCipherMode::Aes128CtrStreamKey16,
-            MirrorCipherMode::Aes128CtrEaZero16,
-            MirrorCipherMode::Aes128CtrStreamKey32,
-            MirrorCipherMode::Unencrypted,
-        ];
+        let modes = CIPHER_PROBE_ORDER;
 
         for (idx, mode) in modes.iter().copied().enumerate() {
             let vp = if idx == 0 {
@@ -692,8 +720,8 @@ impl CastSink for AirPlay2Sink {
                 match setup.pair_transient()? {
                     PairSetupOutcome::TransientSession {
                         shared_secret,
-                        write_key,
-                        read_key,
+                        mut write_key,
+                        mut read_key,
                         stream,
                     } => {
                         let local_v4 = match stream.local_addr().ok().map(|a| a.ip()) {
@@ -701,6 +729,8 @@ impl CastSink for AirPlay2Sink {
                             _ => None,
                         };
                         let hap = HapStream::new(stream, &write_key, &read_key);
+                        write_key.zeroize();
+                        read_key.zeroize();
                         (hap, shared_secret, local_v4)
                     }
                     PairSetupOutcome::Paired(_) => {
@@ -1045,8 +1075,10 @@ pub struct AirPlay2SessionConfig {
     pub auth: AirPlay2Auth,
     /// Media stream topology (`VideoAndAudio` default, or `AudioOnly` omitting `streamType = 110`).
     pub stream_mode: SessionStreamMode,
-    /// Optional fixed video cipher mode; `None` probes `HapDataStreamChaCha` ->
-    /// `Aes128CtrStreamKey16` -> `Aes128CtrEaZero16` -> `Aes128CtrStreamKey32` -> `Unencrypted`.
+    /// Optional fixed video cipher mode; `None` probes encrypted modes only (`HapDataStreamChaCha`
+    /// -> `Aes128CtrStreamKey16` -> `Aes128CtrEaZero16` -> `Aes128CtrStreamKey32`) and never
+    /// silently downgrades to plaintext. Pass `Some(MirrorCipherMode::Unencrypted)` explicitly for
+    /// diagnostic plaintext mirroring.
     pub preferred_video_cipher: Option<MirrorCipherMode>,
     /// Optional explicit realtime audio wire format override; `None` negotiates the receiver's
     /// highest-fidelity lossless format (`48 kHz` ALAC `0x100000` -> `48 kHz` LPCM `0x8000` -> `44.1 kHz` ALAC `0x40000`).
@@ -1178,6 +1210,9 @@ pub struct AirPlay2Session {
     last_audio_enqueue_ns: Option<TimestampNs>,
     audio_framer: Option<AudioFramer>,
     audio_ctrl_ntp_responses_sent: u64,
+    audio_ctrl_ntp_window_start_ns: Option<TimestampNs>,
+    audio_ctrl_ntp_in_window: u32,
+    pair_verify_deadline_ns: Option<TimestampNs>,
     streaming_ready: bool,
     tearing_down: bool,
     out_queue: VecDeque<ProtocolOutput>,
@@ -1260,6 +1295,9 @@ impl AirPlay2Session {
             last_audio_enqueue_ns: None,
             audio_framer: None,
             audio_ctrl_ntp_responses_sent: 0,
+            audio_ctrl_ntp_window_start_ns: None,
+            audio_ctrl_ntp_in_window: 0,
+            pair_verify_deadline_ns: None,
             streaming_ready: false,
             tearing_down: false,
             out_queue,
@@ -1580,8 +1618,11 @@ impl AirPlay2Session {
         now_ns: TimestampNs,
         rng: &mut dyn RngSource,
     ) -> Result<(), CoreError> {
-        match self.cfg.auth.clone() {
-            AirPlay2Auth::PairedCredential(cred) => self.start_pair_verify(cred, rng),
+        match &self.cfg.auth {
+            AirPlay2Auth::PairedCredential(cred) => {
+                let cred = cred.clone();
+                self.start_pair_verify(now_ns, cred, rng)
+            }
             AirPlay2Auth::TransientPin3939 => {
                 self.start_pair_setup(PairSetupMode::TransientPin3939, now_ns, rng)
             }
@@ -1589,13 +1630,21 @@ impl AirPlay2Session {
                 self.start_pair_setup(PairSetupMode::InteractiveOnScreenPin, now_ns, rng)
             }
             AirPlay2Auth::ExplicitPin(pin) => {
+                let pin = pin.clone();
                 self.start_pair_setup(PairSetupMode::ExplicitPin(pin), now_ns, rng)
             }
         }
     }
 
+    fn pair_verify_step_timeout_ns(&self) -> TimestampNs {
+        self.cfg
+            .rtsp_step_timeout_ns
+            .unwrap_or(RTSP_HANDSHAKE_STEP_TIMEOUT_NS)
+    }
+
     fn start_pair_verify(
         &mut self,
+        now_ns: TimestampNs,
         cred: DeviceCredential,
         rng: &mut dyn RngSource,
     ) -> Result<(), CoreError> {
@@ -1607,6 +1656,8 @@ impl AirPlay2Session {
                 bytes: tx,
             });
         }
+        self.pair_verify_deadline_ns =
+            Some(now_ns.saturating_add(self.pair_verify_step_timeout_ns()));
         self.phase = SessionPhase::PairVerify(Box::new(machine));
         Ok(())
     }
@@ -1676,12 +1727,15 @@ impl AirPlay2Session {
                 Ok(())
             }
             Some(PairSetupMachineOutcome::Transient {
-                shared_secret,
-                write_key,
-                read_key,
+                mut shared_secret,
+                mut write_key,
+                mut read_key,
                 trailing_rx_bytes,
             }) => {
                 if self.cfg.pair_only {
+                    shared_secret.zeroize();
+                    write_key.zeroize();
+                    read_key.zeroize();
                     self.out_queue.push_back(ProtocolOutput::CloseChannel {
                         channel: ChannelId::ControlTcp,
                     });
@@ -1690,14 +1744,17 @@ impl AirPlay2Session {
                     self.phase = SessionPhase::Closed;
                     Ok(())
                 } else {
-                    self.begin_signaling(
+                    let res = self.begin_signaling(
                         now_ns,
                         shared_secret,
                         &write_key,
                         &read_key,
                         &trailing_rx_bytes,
                         rng,
-                    )
+                    );
+                    write_key.zeroize();
+                    read_key.zeroize();
+                    res
                 }
             }
             None => Ok(()),
@@ -1790,11 +1847,19 @@ impl AirPlay2Session {
             }
             SessionPhase::PairVerify(machine) => {
                 let outcome = machine.handle_rx(data)?;
+                let mut sent_tx = false;
                 while let Some(tx) = machine.poll_tx() {
+                    sent_tx = true;
                     self.out_queue.push_back(ProtocolOutput::SendTcp {
                         channel: ChannelId::ControlTcp,
                         bytes: tx,
                     });
+                }
+                if outcome.is_some() {
+                    self.pair_verify_deadline_ns = None;
+                } else if sent_tx {
+                    self.pair_verify_deadline_ns =
+                        Some(now_ns.saturating_add(self.pair_verify_step_timeout_ns()));
                 }
                 verify_outcome = outcome;
             }
@@ -2170,9 +2235,20 @@ impl AirPlay2Session {
         // Answer incoming 32-byte AirPlay NTP timing requests (`0xD2` / `0x52`) with `0xD3`
         // directly back to the probing peer's UDP `src_port` (falling back to `control_port`
         // only when `src_port == 0`), ensuring strictly monotonic `rx_ntp < tx_ntp` (`T3 >= T2 + 1`).
-        if data.len() >= crate::airplay2::ptp::NTP_TIMING_PACKET_LEN
+        if data.len() == NTP_TIMING_PACKET_LEN
+            && (data[0] & 0xC0) == 0x80
             && matches!(data[1], 0xD2 | 0x52)
         {
+            let reset_window = self
+                .audio_ctrl_ntp_window_start_ns
+                .is_none_or(|start| now_ns.saturating_sub(start) >= 1_000_000_000);
+            if reset_window {
+                self.audio_ctrl_ntp_window_start_ns = Some(now_ns);
+                self.audio_ctrl_ntp_in_window = 0;
+            }
+            if self.audio_ctrl_ntp_in_window >= MAX_NTP_RESPONSES_PER_SEC {
+                return;
+            }
             let rx_ntp = self.clock.now_ntp_compact_at(now_ns);
             let tx_ntp = self
                 .clock
@@ -2183,6 +2259,7 @@ impl AirPlay2Session {
             {
                 let target_port = if src_port > 0 { src_port } else { control_port };
                 if target_port > 0 {
+                    self.audio_ctrl_ntp_in_window = self.audio_ctrl_ntp_in_window.saturating_add(1);
                     self.audio_ctrl_ntp_responses_sent =
                         self.audio_ctrl_ntp_responses_sent.saturating_add(1);
                     self.out_queue.push_back(ProtocolOutput::SendUdp {
@@ -2196,7 +2273,7 @@ impl AirPlay2Session {
         }
 
         if let Some(framer) = self.audio_framer.as_mut() {
-            for resend in framer.handle_nack_datagram(data) {
+            for resend in framer.handle_nack_datagram_at(now_ns, data) {
                 if control_port > 0 {
                     self.out_queue.push_back(ProtocolOutput::SendUdp {
                         channel: ChannelId::AudioControlUdp,
@@ -2266,7 +2343,7 @@ impl SansIoProtocol for AirPlay2Session {
                     SessionPhase::AwaitingControlConnect => self.start_auth(now_ns, rng)?,
                     SessionPhase::AwaitingVerifyReconnect(cred) => {
                         let cred = cred.clone();
-                        self.start_pair_verify(cred, rng)?;
+                        self.start_pair_verify(now_ns, cred, rng)?;
                     }
                     _ => {}
                 }
@@ -2410,6 +2487,9 @@ impl SansIoProtocol for AirPlay2Session {
         if let SessionPhase::PairSetup(machine) = &self.phase {
             deadline = min_deadline(deadline, machine.poll_timeout());
         }
+        if matches!(self.phase, SessionPhase::PairVerify(_)) {
+            deadline = min_deadline(deadline, self.pair_verify_deadline_ns);
+        }
         if let Some(rtsp) = self.rtsp.as_ref() {
             deadline = min_deadline(deadline, rtsp.poll_timeout());
         }
@@ -2435,6 +2515,15 @@ impl SansIoProtocol for AirPlay2Session {
         if let SessionPhase::PairSetup(machine) = &mut self.phase {
             machine.handle_timeout(now_ns, rng)?;
             self.drain_pair_setup(now_ns, rng)?;
+        }
+        if matches!(self.phase, SessionPhase::PairVerify(_))
+            && self.pair_verify_deadline_ns.is_some_and(|dl| now_ns >= dl)
+        {
+            self.pair_verify_deadline_ns = None;
+            self.phase = SessionPhase::Closed;
+            return Err(CoreError::Network(
+                "timed out waiting for Pair-Verify response from receiver".to_string(),
+            ));
         }
         let video_frames = self.video_stats().frames_sent;
         let audio_packets = self.audio_stats().packets_sent;
@@ -10531,5 +10620,81 @@ mod tests {
             assert_eq!(session.timing_fallback_reason(), Some(reason));
             assert_eq!(session.active_timing_protocol(), Some(TimingProtocol::Ntp));
         }
+    }
+
+    #[test]
+    fn test_recommended_auth_never_downgrades_stored_cred_pair_verify_timeout_and_auth_debug() {
+        // Device advertising zero status flags (e.g., spoofed mDNS omitting PIN_REQUIRED)
+        let device = DiscoveredDevice {
+            id: "02:AA:BB:CC:DD:88".to_string(),
+            name: "Spoofed Flags TV".to_string(),
+            host_name: "Spoofed.local".to_string(),
+            ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 88)),
+            port: 7000,
+            model: "AppleTV14,1".to_string(),
+            features: AirPlayFeatures(0x3C17_7FDE_4A7F_DFD5),
+            status_flags: AirPlayStatusFlags(0),
+            public_key_hex: None,
+            pairing_id: None,
+            source_version: None,
+            max_display_mode: None,
+            keep_alive_send_stats_as_body: false,
+            realtime_audio_formats: 0,
+            discovery_source: DiscoverySource::MdnsMulticast,
+        };
+        let cred = DeviceCredential {
+            device_id: device.id.clone(),
+            device_name: device.name.clone(),
+            client_uuid: "11111111-2222-4333-8444-555555555555".to_string(),
+            client_ltsk_hex: "aa".repeat(32),
+            client_ltpk_hex: "bb".repeat(32),
+            device_ltpk_hex: "cc".repeat(32),
+            paired_at_unix: 1_760_000_000,
+        };
+
+        // 1. With stored credential, recommended_auth_strategy MUST select PairedCredential and
+        //    NEVER downgrade to TransientPin3939.
+        let auth_with_cred = recommended_auth_strategy(&device, Some(cred.clone()));
+        assert!(matches!(auth_with_cred, AirPlay2Auth::PairedCredential(_)));
+        assert!(!auth_with_cred.is_unauthenticated_transient());
+
+        // Without stored credential and no PIN flag, TransientPin3939 is marked unauthenticated.
+        let auth_no_cred = recommended_auth_strategy(&device, None);
+        assert!(matches!(auth_no_cred, AirPlay2Auth::TransientPin3939));
+        assert!(auth_no_cred.is_unauthenticated_transient());
+
+        // 2. Redacted Debug on AirPlay2Auth::ExplicitPin & PairedCredential.
+        let pin_dbg = format!("{:?}", AirPlay2Auth::ExplicitPin("4242".to_string()));
+        assert!(pin_dbg.contains("[REDACTED]") && !pin_dbg.contains("4242"));
+        let paired_dbg = format!("{auth_with_cred:?}");
+        assert!(paired_dbg.contains("[REDACTED]") && !paired_dbg.contains(&"aa".repeat(32)));
+
+        // 3. AirPlay2Session exposes an internal PairVerify deadline via poll_timeout() and
+        //    errors with a timeout when handle_timeout() fires.
+        let mut rng = DeterministicRng::new(0x9988_7766);
+        let mut session = AirPlay2Session::new(AirPlay2SessionConfig::new(
+            device,
+            AirPlay2Auth::PairedCredential(cred),
+        ));
+        let _ = drain_all_outputs(&mut session);
+        session
+            .handle_input(
+                1_000_000_000,
+                ProtocolInput::TcpConnected {
+                    channel: ChannelId::ControlTcp,
+                    local_ip: Some([192, 0, 2, 10]),
+                },
+                &mut rng,
+            )
+            .expect("start pair-verify");
+        let pv_deadline = session
+            .poll_timeout()
+            .expect("PairVerify phase must expose an internal poll_timeout deadline");
+        assert!(pv_deadline > 1_000_000_000);
+        let err = session
+            .handle_timeout(pv_deadline, &mut rng)
+            .expect_err("PairVerify stall past deadline must fail");
+        assert!(is_handshake_timeout_error(&err));
+        assert!(session.is_closed());
     }
 }

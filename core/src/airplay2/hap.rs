@@ -3,12 +3,14 @@
 
 //! HomeKit Accessory Protocol (HAP) ChaCha20-Poly1305 framing and HKDF-SHA512 key derivation.
 
+use std::fmt;
 use std::io::{self, Read, Write};
 
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use hkdf::Hkdf;
 use sha2::Sha512;
+use zeroize::Zeroize;
 
 use crate::error::CoreError;
 
@@ -16,6 +18,11 @@ use crate::error::CoreError;
 pub const MAX_HAP_FRAME_LEN: usize = 1024;
 /// Poly1305 authentication tag size in bytes.
 pub const HAP_TAG_LEN: usize = 16;
+/// Maximum consecutive 0-byte authenticated HAP keepalive frames permitted before rejecting the
+/// stream as a keepalive-spin DoS.
+pub const MAX_CONSECUTIVE_HAP_KEEPALIVES: usize = 64;
+/// Maximum unparsed inbound ciphertext bytes buffered in [`HapCodec`] (`8 MiB`).
+pub const MAX_HAP_RX_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
 /// Derives a 32-byte key using RFC 5869 HKDF-SHA-512.
 pub fn hkdf_sha512_32(ikm: &[u8], salt: &[u8], info: &[u8]) -> Result<[u8; 32], CoreError> {
@@ -75,6 +82,28 @@ pub struct HapCodec {
     read_seq: u64,
     rx_buf: Vec<u8>,
     rx_pos: usize,
+    consecutive_keepalives: usize,
+    rx_overflowed: bool,
+}
+
+impl fmt::Debug for HapCodec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HapCodec")
+            .field("write_cipher", &"[REDACTED]")
+            .field("read_cipher", &"[REDACTED]")
+            .field("write_seq", &self.write_seq)
+            .field("read_seq", &self.read_seq)
+            .field("buffered_rx_len", &self.buffered_rx_len())
+            .field("consecutive_keepalives", &self.consecutive_keepalives)
+            .field("rx_overflowed", &self.rx_overflowed)
+            .finish()
+    }
+}
+
+impl Drop for HapCodec {
+    fn drop(&mut self) {
+        self.rx_buf.zeroize();
+    }
 }
 
 impl HapCodec {
@@ -87,19 +116,27 @@ impl HapCodec {
             read_seq: 0,
             rx_buf: Vec::new(),
             rx_pos: 0,
+            consecutive_keepalives: 0,
+            rx_overflowed: false,
         }
     }
 
     /// Initializes a `HapCodec` for an RTSP control channel (`Control-Salt`).
     pub fn from_control_secret(shared_secret: &[u8]) -> Result<Self, CoreError> {
-        let (write_key, read_key) = derive_hap_control_keys(shared_secret)?;
-        Ok(Self::new(&write_key, &read_key))
+        let (mut write_key, mut read_key) = derive_hap_control_keys(shared_secret)?;
+        let codec = Self::new(&write_key, &read_key);
+        write_key.zeroize();
+        read_key.zeroize();
+        Ok(codec)
     }
 
     /// Initializes a `HapCodec` for an RTSP event channel (`Events-Salt`).
     pub fn from_event_secret(shared_secret: &[u8]) -> Result<Self, CoreError> {
-        let (write_key, read_key) = derive_hap_event_keys(shared_secret)?;
-        Ok(Self::new(&write_key, &read_key))
+        let (mut write_key, mut read_key) = derive_hap_event_keys(shared_secret)?;
+        let codec = Self::new(&write_key, &read_key);
+        write_key.zeroize();
+        read_key.zeroize();
+        Ok(codec)
     }
 
     /// Returns the current outbound sequence counter.
@@ -186,30 +223,61 @@ impl HapCodec {
         Ok(())
     }
 
-    /// Appends inbound wire ciphertext bytes to the codec's internal accumulator.
+    /// Appends inbound wire ciphertext bytes to the codec's internal accumulator,
+    /// enforcing [`MAX_HAP_RX_BUFFER_BYTES`] so unpolled callers cannot accumulate unbounded memory.
+    ///
+    /// If the buffer limit would be exceeded, the overflow is latched and reported as
+    /// [`CoreError::ProtocolParse`] on the next [`HapCodec::poll_plaintext`] call.
     pub fn feed_ciphertext(&mut self, data: &[u8]) {
-        if data.is_empty() {
+        if data.is_empty() || self.rx_overflowed {
             return;
         }
         if self.rx_pos > 0 {
             if self.rx_pos >= self.rx_buf.len() {
                 self.rx_buf.clear();
                 self.rx_pos = 0;
-            } else if self.rx_pos >= 4096 && self.rx_pos * 2 >= self.rx_buf.len() {
+            } else if (self.rx_pos >= 4096 && self.rx_pos * 2 >= self.rx_buf.len())
+                || self.rx_buf.len().saturating_add(data.len()) > MAX_HAP_RX_BUFFER_BYTES
+            {
                 let rem = self.rx_buf.len() - self.rx_pos;
                 self.rx_buf.copy_within(self.rx_pos.., 0);
                 self.rx_buf.truncate(rem);
                 self.rx_pos = 0;
             }
         }
+        if self.buffered_rx_len().saturating_add(data.len()) > MAX_HAP_RX_BUFFER_BYTES {
+            self.rx_overflowed = true;
+            self.rx_buf.zeroize();
+            self.rx_buf.clear();
+            self.rx_pos = 0;
+            return;
+        }
         self.rx_buf.extend_from_slice(data);
+    }
+
+    /// Appends inbound wire ciphertext bytes, returning an error immediately if
+    /// [`MAX_HAP_RX_BUFFER_BYTES`] would be exceeded.
+    pub fn try_feed_ciphertext(&mut self, data: &[u8]) -> Result<(), CoreError> {
+        self.feed_ciphertext(data);
+        if self.rx_overflowed {
+            return Err(CoreError::ProtocolParse(format!(
+                "HAP inbound ciphertext buffer exceeded {MAX_HAP_RX_BUFFER_BYTES} byte limit"
+            )));
+        }
+        Ok(())
     }
 
     /// Decrypts and returns the next complete non-empty HAP plaintext frame.
     ///
-    /// Valid authenticated 0-length keepalive frames are consumed and skipped transparently.
+    /// Valid authenticated 0-length keepalive frames are consumed and skipped transparently up to
+    /// [`MAX_CONSECUTIVE_HAP_KEEPALIVES`] consecutive frames.
     /// Returns `Ok(None)` when more inbound bytes are required.
     pub fn poll_plaintext(&mut self) -> Result<Option<Vec<u8>>, CoreError> {
+        if self.rx_overflowed {
+            return Err(CoreError::ProtocolParse(format!(
+                "HAP inbound ciphertext buffer exceeded {MAX_HAP_RX_BUFFER_BYTES} byte limit"
+            )));
+        }
         loop {
             let avail = self.rx_buf.len().saturating_sub(self.rx_pos);
             if avail < 2 {
@@ -261,6 +329,12 @@ impl HapCodec {
                     self.rx_buf.clear();
                     self.rx_pos = 0;
                 }
+                self.consecutive_keepalives = self.consecutive_keepalives.saturating_add(1);
+                if self.consecutive_keepalives > MAX_CONSECUTIVE_HAP_KEEPALIVES {
+                    return Err(CoreError::ProtocolParse(format!(
+                        "exceeded maximum {MAX_CONSECUTIVE_HAP_KEEPALIVES} consecutive empty HAP keepalive frames"
+                    )));
+                }
                 continue;
             }
 
@@ -280,6 +354,7 @@ impl HapCodec {
                 })?;
 
             self.read_seq = next_read_seq;
+            self.consecutive_keepalives = 0;
             self.rx_pos += frame_total;
             if self.rx_pos >= self.rx_buf.len() {
                 self.rx_buf.clear();
@@ -300,6 +375,26 @@ pub struct HapStream<S> {
     tx_buf: Vec<u8>,
 }
 
+impl<S> fmt::Debug for HapStream<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HapStream")
+            .field("codec", &self.codec)
+            .field(
+                "buffered_read_len",
+                &self.read_buf.len().saturating_sub(self.read_pos),
+            )
+            .field("tx_buf_len", &self.tx_buf.len())
+            .finish()
+    }
+}
+
+impl<S> Drop for HapStream<S> {
+    fn drop(&mut self) {
+        self.read_buf.zeroize();
+        self.tx_buf.zeroize();
+    }
+}
+
 impl<S> HapStream<S> {
     /// Wraps `inner` with explicit 32-byte outbound (`write_key`) and inbound (`read_key`) keys.
     pub fn new(inner: S, write_key: &[u8; 32], read_key: &[u8; 32]) -> Self {
@@ -314,14 +409,20 @@ impl<S> HapStream<S> {
 
     /// Wraps an RTSP control connection using keys derived via HKDF-SHA-512 (`Control-Salt`).
     pub fn from_control_secret(inner: S, shared_secret: &[u8]) -> Result<Self, CoreError> {
-        let (write_key, read_key) = derive_hap_control_keys(shared_secret)?;
-        Ok(Self::new(inner, &write_key, &read_key))
+        let (mut write_key, mut read_key) = derive_hap_control_keys(shared_secret)?;
+        let stream = Self::new(inner, &write_key, &read_key);
+        write_key.zeroize();
+        read_key.zeroize();
+        Ok(stream)
     }
 
     /// Wraps an RTSP event connection using keys derived via HKDF-SHA-512 (`Events-Salt`).
     pub fn from_event_secret(inner: S, shared_secret: &[u8]) -> Result<Self, CoreError> {
-        let (write_key, read_key) = derive_hap_event_keys(shared_secret)?;
-        Ok(Self::new(inner, &write_key, &read_key))
+        let (mut write_key, mut read_key) = derive_hap_event_keys(shared_secret)?;
+        let stream = Self::new(inner, &write_key, &read_key);
+        write_key.zeroize();
+        read_key.zeroize();
+        Ok(stream)
     }
 
     /// Returns a shared reference to the underlying transport stream.
@@ -380,6 +481,7 @@ impl<S: Read> Read for HapStream<S> {
         }
 
         while self.read_pos >= self.read_buf.len() {
+            self.read_buf.zeroize();
             self.read_buf.clear();
             self.read_pos = 0;
 
@@ -397,7 +499,9 @@ impl<S: Read> Read for HapStream<S> {
                             "EOF while reading HAP frame",
                         ));
                     }
-                    self.codec.feed_ciphertext(&tmp[..n]);
+                    self.codec
+                        .try_feed_ciphertext(&tmp[..n])
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                 }
                 Err(e) => {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
@@ -497,6 +601,69 @@ mod tests {
         codec.feed_ciphertext(&bad_hdr);
         assert!(matches!(
             codec.poll_plaintext(),
+            Err(CoreError::ProtocolParse(_))
+        ));
+    }
+
+    #[test]
+    fn test_hap_caps_consecutive_keepalives_rx_buffer_and_redacts_debug() {
+        use std::io::Cursor;
+
+        let secret = [0x44u8; 32];
+        let mut sender = HapCodec::from_control_secret(&secret).expect("sender");
+        let (c2s, s2c) = derive_hap_control_keys(&secret).expect("keys");
+        let mut receiver = HapCodec::new(&s2c, &c2s);
+
+        // 1. Redacted Debug on HapCodec & HapStream
+        let codec_dbg = format!("{receiver:?}");
+        assert!(codec_dbg.contains("[REDACTED]"));
+        let stream_dbg = format!(
+            "{:?}",
+            HapStream::new(Cursor::new(Vec::<u8>::new()), &c2s, &s2c)
+        );
+        assert!(stream_dbg.contains("[REDACTED]"));
+
+        // 2. 64 consecutive keepalives followed by a real frame succeeds and resets counter.
+        let mut wire_ok = Vec::new();
+        for _ in 0..MAX_CONSECUTIVE_HAP_KEEPALIVES {
+            wire_ok.extend_from_slice(&sender.encrypt_keepalive().expect("keepalive"));
+        }
+        wire_ok.extend_from_slice(&sender.encrypt_bytes(b"ok").expect("data"));
+        receiver.feed_ciphertext(&wire_ok);
+        assert_eq!(
+            receiver.poll_plaintext().expect("decrypt"),
+            Some(b"ok".to_vec())
+        );
+
+        // 3. 65 consecutive empty keepalives must fail both HapCodec and HapStream::read!
+        let mut sender_flood = HapCodec::from_control_secret(&secret).expect("sender flood");
+        let mut wire_flood = Vec::new();
+        for _ in 0..=MAX_CONSECUTIVE_HAP_KEEPALIVES {
+            wire_flood.extend_from_slice(&sender_flood.encrypt_keepalive().expect("keepalive"));
+        }
+        let mut recv_codec = HapCodec::new(&s2c, &c2s);
+        recv_codec.feed_ciphertext(&wire_flood);
+        assert!(matches!(
+            recv_codec.poll_plaintext(),
+            Err(CoreError::ProtocolParse(_))
+        ));
+
+        let mut recv_stream = HapStream::new(Cursor::new(wire_flood), &s2c, &c2s);
+        let mut out = [0u8; 16];
+        let err = recv_stream
+            .read(&mut out)
+            .expect_err("HapStream::read must abort after >64 consecutive keepalives");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 4. Unpolled feed_ciphertext exceeding MAX_HAP_RX_BUFFER_BYTES bounds memory and errors on poll.
+        let mut unpolled = HapCodec::new(&[1u8; 32], &[2u8; 32]);
+        let chunk = vec![0xAAu8; 1024 * 1024];
+        for _ in 0..10 {
+            unpolled.feed_ciphertext(&chunk);
+        }
+        assert!(unpolled.buffered_rx_len() <= MAX_HAP_RX_BUFFER_BYTES);
+        assert!(matches!(
+            unpolled.poll_plaintext(),
             Err(CoreError::ProtocolParse(_))
         ));
     }

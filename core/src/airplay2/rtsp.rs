@@ -5,19 +5,21 @@
 //! `EventTcp` plist notifications, and dual `TEARDOWN`).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::airplay2::audio::RealtimeAudioFormat;
 use crate::airplay2::hap::{HapCodec, HapStream};
-use crate::airplay2::http::HttpByteDecoder;
-use crate::airplay2::ntp::{TimingFallbackReason, TimingProtocol};
+use crate::airplay2::http::{HttpByteDecoder, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES};
+use crate::airplay2::ntp::{TimingFallbackReason, TimingProtocol, MAX_NTP_RESPONSES_PER_SEC};
 use crate::airplay2::ptp::{
     pack_ntp_timing_request, pack_ntp_timing_response, NtpTimingResponder, TimingClock,
     NTP_TIMING_PACKET_LEN, NTP_TIMING_RESP_PAYLOAD_TYPE,
@@ -236,7 +238,6 @@ impl<S: Read + Write> RtspClient<S> {
 }
 
 /// Negotiated Phase 2 Realtime Audio (`type = 96`) stream parameters.
-#[derive(Debug)]
 pub struct AudioSessionParams {
     pub data_port: u16,
     pub control_port: u16,
@@ -246,13 +247,53 @@ pub struct AudioSessionParams {
     pub local_control_socket: Option<UdpSocket>,
 }
 
+impl fmt::Debug for AudioSessionParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AudioSessionParams")
+            .field("data_port", &self.data_port)
+            .field("control_port", &self.control_port)
+            .field("local_control_port", &self.local_control_port)
+            .field("audio_key", &"[REDACTED]")
+            .field("audio_format", &self.audio_format)
+            .field(
+                "has_local_control_socket",
+                &self.local_control_socket.is_some(),
+            )
+            .finish()
+    }
+}
+
+impl Drop for AudioSessionParams {
+    fn drop(&mut self) {
+        self.audio_key.zeroize();
+    }
+}
+
 /// Negotiated Phase 3 Screen Mirroring Video (`type = 110`) stream parameters.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VideoSessionParams {
     pub data_port: u16,
     pub stream_conn_id: u64,
     pub session_key: [u8; 32],
     pub session_iv: [u8; 16],
+}
+
+impl fmt::Debug for VideoSessionParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VideoSessionParams")
+            .field("data_port", &self.data_port)
+            .field("stream_conn_id", &self.stream_conn_id)
+            .field("session_key", &"[REDACTED]")
+            .field("session_iv", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for VideoSessionParams {
+    fn drop(&mut self) {
+        self.session_key.zeroize();
+        self.session_iv.zeroize();
+    }
 }
 
 /// Multi-phase AirPlay 2 RTSP session state machine over an encrypted HAP control channel.
@@ -301,6 +342,12 @@ impl<S: Read + Write> RtspSessionManager<S> {
         target_port: u16,
         shared_secret: Vec<u8>,
     ) -> Result<Self, CoreError> {
+        if shared_secret.len() < 32 {
+            return Err(CoreError::Crypto(format!(
+                "RTSP session shared_secret too short: {} bytes (minimum 32)",
+                shared_secret.len()
+            )));
+        }
         let client = RtspClient::new(stream)?;
         let initial_audio_id = random_positive_u64()?;
         let video_conn_id = random_positive_u64()?;
@@ -555,8 +602,8 @@ impl<S: Read + Write> RtspSessionManager<S> {
             } else {
                 self.clock.set_sender_master(true);
                 if self.timing_responder.is_none() {
-                    let responder = NtpTimingResponder::bind_and_start(
-                        self.target_ip.is_ipv6(),
+                    let responder = NtpTimingResponder::bind_and_start_for_peer(
+                        self.target_ip,
                         Arc::clone(&self.clock),
                     )?;
                     self.timing_responder = Some(responder);
@@ -605,13 +652,13 @@ impl<S: Read + Write> RtspSessionManager<S> {
         if !resp.body.is_empty() {
             let parsed = parse_bplist(&resp.body)?;
             if let Some(dict) = parsed.as_dict() {
-                if let Some(ep) = dict.get("eventPort").and_then(BplistValue::as_u64) {
-                    self.event_port = ep as u16;
+                if let Some(ep) =
+                    parse_optional_port_u16(dict, "eventPort", "Phase 1 Control SETUP")?
+                {
+                    self.event_port = ep;
                 }
-                if let Some(tp) = dict
-                    .get("timingPort")
-                    .and_then(BplistValue::as_u64)
-                    .and_then(|v| u16::try_from(v).ok())
+                if let Some(tp) =
+                    parse_optional_port_u16(dict, "timingPort", "Phase 1 Control SETUP")?
                 {
                     self.remote_timing_port = tp;
                 }
@@ -639,8 +686,8 @@ impl<S: Read + Write> RtspSessionManager<S> {
                     self.timing_fallback_reason =
                         Some(TimingFallbackReason::ReceiverRejectedPtpSetup { status: 200 });
                     if self.timing_responder.is_none() {
-                        if let Ok(responder) = NtpTimingResponder::bind_and_start(
-                            self.target_ip.is_ipv6(),
+                        if let Ok(responder) = NtpTimingResponder::bind_and_start_for_peer(
+                            self.target_ip,
                             Arc::clone(&self.clock),
                         ) {
                             self.timing_responder = Some(responder);
@@ -1027,6 +1074,7 @@ impl<S> Drop for RtspSessionManager<S> {
         if let Some(mut responder) = self.timing_responder.take() {
             responder.stop();
         }
+        self.shared_secret.zeroize();
     }
 }
 
@@ -1137,6 +1185,19 @@ fn encode_audio_setup_plist(
     encode_bplist(&BplistValue::Dict(root))
 }
 
+fn parse_optional_port_u16(
+    dict: &BTreeMap<String, BplistValue>,
+    key: &str,
+    context: &str,
+) -> Result<Option<u16>, CoreError> {
+    match dict.get(key).and_then(BplistValue::as_u64) {
+        Some(v) => u16::try_from(v).map(Some).map_err(|_| {
+            CoreError::ProtocolParse(format!("{context} '{key}' out of u16 range: {v}"))
+        }),
+        None => Ok(None),
+    }
+}
+
 fn extract_audio_ports_from_bplist(plist: &BplistValue) -> Result<(u16, u16), CoreError> {
     let root = plist.as_dict().ok_or_else(|| {
         CoreError::BinaryPlist("Phase 2 Audio SETUP response is not a dictionary".to_string())
@@ -1153,16 +1214,20 @@ fn extract_audio_ports_from_bplist(plist: &BplistValue) -> Result<(u16, u16), Co
         })
         .unwrap_or(root);
 
-    let mut data_port = stream_dict
-        .get("dataPort")
-        .or_else(|| stream_dict.get("serverPort"))
-        .or_else(|| stream_dict.get("audioPort"))
-        .and_then(BplistValue::as_u64)
-        .unwrap_or(0) as u16;
-    let mut ctrl_port = stream_dict
-        .get("controlPort")
-        .and_then(BplistValue::as_u64)
-        .unwrap_or(0) as u16;
+    let mut data_port = parse_optional_port_u16(stream_dict, "dataPort", "Phase 2 Audio SETUP")?
+        .or(parse_optional_port_u16(
+            stream_dict,
+            "serverPort",
+            "Phase 2 Audio SETUP",
+        )?)
+        .or(parse_optional_port_u16(
+            stream_dict,
+            "audioPort",
+            "Phase 2 Audio SETUP",
+        )?)
+        .unwrap_or(0);
+    let mut ctrl_port =
+        parse_optional_port_u16(stream_dict, "controlPort", "Phase 2 Audio SETUP")?.unwrap_or(0);
 
     if let Some(conns) = stream_dict
         .get("streamConnections")
@@ -1173,11 +1238,10 @@ fn extract_audio_ports_from_bplist(plist: &BplistValue) -> Result<(u16, u16), Co
                 .get("streamConnectionTypeRTP")
                 .and_then(BplistValue::as_dict)
             {
-                if let Some(p) = rtp
-                    .get("streamConnectionKeyPort")
-                    .and_then(BplistValue::as_u64)
+                if let Some(p) =
+                    parse_optional_port_u16(rtp, "streamConnectionKeyPort", "Phase 2 Audio SETUP")?
                 {
-                    data_port = p as u16;
+                    data_port = p;
                 }
             }
         }
@@ -1186,24 +1250,23 @@ fn extract_audio_ports_from_bplist(plist: &BplistValue) -> Result<(u16, u16), Co
                 .get("streamConnectionTypeRTCP")
                 .and_then(BplistValue::as_dict)
             {
-                if let Some(p) = rtcp
-                    .get("streamConnectionKeyPort")
-                    .and_then(BplistValue::as_u64)
+                if let Some(p) =
+                    parse_optional_port_u16(rtcp, "streamConnectionKeyPort", "Phase 2 Audio SETUP")?
                 {
-                    ctrl_port = p as u16;
+                    ctrl_port = p;
                 }
             }
         }
     }
 
     if data_port == 0 {
-        if let Some(p) = root.get("dataPort").and_then(BplistValue::as_u64) {
-            data_port = p as u16;
+        if let Some(p) = parse_optional_port_u16(root, "dataPort", "Phase 2 Audio SETUP")? {
+            data_port = p;
         }
     }
     if ctrl_port == 0 {
-        if let Some(p) = root.get("controlPort").and_then(BplistValue::as_u64) {
-            ctrl_port = p as u16;
+        if let Some(p) = parse_optional_port_u16(root, "controlPort", "Phase 2 Audio SETUP")? {
+            ctrl_port = p;
         }
     }
 
@@ -1232,25 +1295,25 @@ fn extract_video_data_port(plist: &BplistValue) -> Result<u16, CoreError> {
         })
         .unwrap_or(root);
 
-    let mut port = stream_dict
-        .get("dataPort")
-        .and_then(BplistValue::as_u64)
-        .unwrap_or(0) as u16;
+    let mut port =
+        parse_optional_port_u16(stream_dict, "dataPort", "Phase 3 Video SETUP")?.unwrap_or(0);
     if port == 0 {
-        if let Some(p) = stream_dict
+        if let Some(rtp) = stream_dict
             .get("streamConnections")
             .and_then(BplistValue::as_dict)
             .and_then(|c| c.get("streamConnectionTypeRTP"))
             .and_then(BplistValue::as_dict)
-            .and_then(|r| r.get("streamConnectionKeyPort"))
-            .and_then(BplistValue::as_u64)
         {
-            port = p as u16;
+            if let Some(p) =
+                parse_optional_port_u16(rtp, "streamConnectionKeyPort", "Phase 3 Video SETUP")?
+            {
+                port = p;
+            }
         }
     }
     if port == 0 {
-        if let Some(p) = root.get("dataPort").and_then(BplistValue::as_u64) {
-            port = p as u16;
+        if let Some(p) = parse_optional_port_u16(root, "dataPort", "Phase 3 Video SETUP")? {
+            port = p;
         }
     }
     if port == 0 {
@@ -1280,116 +1343,138 @@ fn next_distinct_positive_u64(prev: u64) -> Result<u64, CoreError> {
     Ok(next)
 }
 
-/// Connects to the receiver's `eventPort`, wraps with HAP `Events-Salt` encryption when a shared
-/// secret is present, updates `TimingClock::timeline_id` on `updateTimingPeerInfo`, and replies
-/// `RTSP/1.0 200 OK`.
+/// Validates an inbound RTSP event `CSeq` header value before echoing it in `RTSP/1.0 200 OK`.
+///
+/// Requires `1..=10` ASCII digits (defaulting to `"1"` only when the header is absent) so
+/// CR/LF response splitting or arbitrary header injection is impossible.
+fn validate_event_cseq(raw: Option<&str>) -> Result<String, CoreError> {
+    match raw {
+        None => Ok("1".to_string()),
+        Some(v) => {
+            let trimmed = v.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 10
+                || !trimmed.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(CoreError::ProtocolParse(
+                    "invalid RTSP EventTcp CSeq header value (expected 1..=10 ASCII digits)"
+                        .to_string(),
+                ));
+            }
+            Ok(trimmed.to_string())
+        }
+    }
+}
+
+/// Connects to the receiver's `eventPort`, unconditionally wraps with HAP `Events-Salt`
+/// encryption (requiring `shared_secret.len() >= 32` — never falling back to plaintext),
+/// updates `TimingClock::timeline_id` on `updateTimingPeerInfo`, and replies `RTSP/1.0 200 OK`.
 fn serve_event_channel(
     event_addr: SocketAddr,
     shared_secret: &[u8],
     clock: Arc<TimingClock>,
     stop_flag: Arc<AtomicBool>,
 ) {
+    if shared_secret.len() < 32 {
+        return;
+    }
     let Ok(raw) = TcpStream::connect_timeout(&event_addr, Duration::from_secs(3)) else {
         return;
     };
     let _ = raw.set_read_timeout(Some(Duration::from_millis(250)));
     let _ = raw.set_write_timeout(Some(Duration::from_secs(2)));
 
-    if shared_secret.len() >= 32 {
-        if let Ok(mut hap) = HapStream::from_event_secret(raw, shared_secret) {
-            run_event_read_loop(&mut hap, &clock, &stop_flag);
-        }
-    } else {
-        let mut plain = raw;
-        run_event_read_loop(&mut plain, &clock, &stop_flag);
+    if let Ok(mut hap) = HapStream::from_event_secret(raw, shared_secret) {
+        run_event_read_loop(&mut hap, &clock, &stop_flag);
     }
 }
+
+const MAX_EVENT_PARTIAL_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_EVENT_DECODER_BUFFER: usize = MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES + 4;
 
 fn run_event_read_loop<S: Read + Write>(
     stream: &mut S,
     clock: &Arc<TimingClock>,
     stop_flag: &Arc<AtomicBool>,
 ) {
+    let mut decoder = HttpByteDecoder::new();
+    let mut chunk = [0u8; 4096];
+    let mut partial_deadline: Option<Instant> = None;
+
     while !stop_flag.load(Ordering::Acquire) {
-        let mut header_bytes = Vec::with_capacity(256);
-        let mut one = [0u8; 1];
+        if let Some(dl) = partial_deadline {
+            if Instant::now() >= dl {
+                return;
+            }
+        }
 
-        let mut got_header = false;
-        while !stop_flag.load(Ordering::Acquire) {
-            match stream.read(&mut one) {
-                Ok(0) => return,
-                Ok(_) => {
-                    header_bytes.push(one[0]);
-                    if header_bytes.len() >= 4
-                        && &header_bytes[header_bytes.len() - 4..] == b"\r\n\r\n"
-                    {
-                        got_header = true;
-                        break;
-                    }
-                    if header_bytes.len() > 32 * 1024 {
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => {
+                if decoder.remaining().len().saturating_add(n) > MAX_EVENT_DECODER_BUFFER {
+                    return;
+                }
+                decoder.feed(&chunk[..n]);
+                if partial_deadline.is_none() {
+                    partial_deadline = Some(Instant::now() + MAX_EVENT_PARTIAL_TIMEOUT);
+                }
+
+                loop {
+                    let msg = match decoder.next_message() {
+                        Ok(Some(msg)) => msg,
+                        Ok(None) => break,
+                        Err(_) => return,
+                    };
+
+                    let Ok(cseq) = validate_event_cseq(msg.header("cseq")) else {
                         return;
-                    }
-                }
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    continue;
-                }
-                Err(_) => return,
-            }
-        }
-        if !got_header {
-            return;
-        }
+                    };
 
-        let hdr_str = String::from_utf8_lossy(&header_bytes[..header_bytes.len() - 4]);
-        let mut cseq = "1".to_string();
-        let mut content_len = 0usize;
-        for line in hdr_str.split("\r\n").skip(1) {
-            if let Some((k, v)) = line.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("cseq") {
-                    cseq = v.trim().to_string();
-                } else if k.trim().eq_ignore_ascii_case("content-length") {
-                    content_len = v.trim().parse::<usize>().unwrap_or(0);
-                }
-            }
-        }
-
-        let mut body = vec![0u8; content_len.min(4 * 1024 * 1024)];
-        if !body.is_empty() && stream.read_exact(&mut body).is_err() {
-            return;
-        }
-
-        if !body.is_empty() && !clock.is_sender_master() {
-            if let Ok(plist) = parse_bplist(&body) {
-                if let Some(root) = plist.as_dict() {
-                    if root.get("type").and_then(BplistValue::as_str)
-                        == Some("updateTimingPeerInfo")
-                    {
-                        let cid = root
-                            .get("value")
-                            .and_then(BplistValue::as_dict)
-                            .and_then(|val| val.get("ClockID"))
-                            .and_then(BplistValue::as_u64)
-                            .or_else(|| root.get("ClockID").and_then(BplistValue::as_u64));
-                        if let Some(clock_id) = cid {
-                            if clock_id != 0 {
-                                clock.set_timeline_id(clock_id);
+                    if !msg.body.is_empty() && !clock.is_sender_master() {
+                        if let Ok(plist) = parse_bplist(&msg.body) {
+                            if let Some(root) = plist.as_dict() {
+                                if root.get("type").and_then(BplistValue::as_str)
+                                    == Some("updateTimingPeerInfo")
+                                {
+                                    let cid = root
+                                        .get("value")
+                                        .and_then(BplistValue::as_dict)
+                                        .and_then(|val| val.get("ClockID"))
+                                        .and_then(BplistValue::as_u64)
+                                        .or_else(|| {
+                                            root.get("ClockID").and_then(BplistValue::as_u64)
+                                        });
+                                    if let Some(clock_id) = cid {
+                                        if clock_id != 0 {
+                                            clock.set_timeline_id(clock_id);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
+
+                    let reply = format!(
+                        "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nServer: AirTunes/320.20\r\nContent-Length: 0\r\n\r\n"
+                    );
+                    if stream.write_all(reply.as_bytes()).is_err() {
+                        return;
+                    }
+                    let _ = stream.flush();
+                }
+
+                if decoder.remaining().is_empty() {
+                    partial_deadline = None;
                 }
             }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => return,
         }
-
-        let reply = format!(
-            "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nServer: AirTunes/320.20\r\nContent-Length: 0\r\n\r\n"
-        );
-        if stream.write_all(reply.as_bytes()).is_err() {
-            return;
-        }
-        let _ = stream.flush();
     }
 }
 
@@ -1398,7 +1483,7 @@ fn run_event_read_loop<S: Read + Write>(
 // ============================================================================
 
 /// Socketless Phase 2 Realtime Audio (`type = 96`) stream parameters negotiated by [`RtspSignalingMachine`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SansIoAudioParams {
     pub data_port: u16,
     pub control_port: u16,
@@ -1407,8 +1492,26 @@ pub struct SansIoAudioParams {
     pub audio_format: RealtimeAudioFormat,
 }
 
+impl fmt::Debug for SansIoAudioParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SansIoAudioParams")
+            .field("data_port", &self.data_port)
+            .field("control_port", &self.control_port)
+            .field("local_control_port", &self.local_control_port)
+            .field("audio_key", &"[REDACTED]")
+            .field("audio_format", &self.audio_format)
+            .finish()
+    }
+}
+
+impl Drop for SansIoAudioParams {
+    fn drop(&mut self) {
+        self.audio_key.zeroize();
+    }
+}
+
 /// Phase state of [`RtspSignalingMachine`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RtspSignalingState {
     Init,
     OptionsSent,
@@ -1439,6 +1542,50 @@ pub enum RtspSignalingState {
     Closed,
 }
 
+impl fmt::Debug for RtspSignalingState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Init => f.write_str("Init"),
+            Self::OptionsSent => f.write_str("OptionsSent"),
+            Self::WaitingTimingUdpBind { is_fallback } => f
+                .debug_struct("WaitingTimingUdpBind")
+                .field("is_fallback", is_fallback)
+                .finish(),
+            Self::SetupControlSent { protocol_ptp } => f
+                .debug_struct("SetupControlSent")
+                .field("protocol_ptp", protocol_ptp)
+                .finish(),
+            Self::WaitingAudioControlUdpBind => f.write_str("WaitingAudioControlUdpBind"),
+            Self::SetupAudioSent {
+                audio_format,
+                used_feature_59,
+                local_ctrl_port,
+                ..
+            } => f
+                .debug_struct("SetupAudioSent")
+                .field("audio_format", audio_format)
+                .field("used_feature_59", used_feature_59)
+                .field("local_ctrl_port", local_ctrl_port)
+                .field("audio_key", &"[REDACTED]")
+                .finish(),
+            Self::SetupVideoSent { is_cipher_reprobe } => f
+                .debug_struct("SetupVideoSent")
+                .field("is_cipher_reprobe", is_cipher_reprobe)
+                .finish(),
+            Self::RecordSent => f.write_str("RecordSent"),
+            Self::SetParamVol1Sent => f.write_str("SetParamVol1Sent"),
+            Self::SetParamVol2Sent => f.write_str("SetParamVol2Sent"),
+            Self::Streaming { next_feedback_ns } => f
+                .debug_struct("Streaming")
+                .field("next_feedback_ns", next_feedback_ns)
+                .finish(),
+            Self::TeardownStreamsSent => f.write_str("TeardownStreamsSent"),
+            Self::TeardownSessionSent => f.write_str("TeardownSessionSent"),
+            Self::Closed => f.write_str("Closed"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingRtspKind {
     Standard,
@@ -1452,7 +1599,7 @@ enum PendingRtspKind {
 pub struct RtspSignalingMachine {
     hap_control: HapCodec,
     http_control: HttpByteDecoder,
-    hap_event: Option<HapCodec>,
+    hap_event: HapCodec,
     http_event: HttpByteDecoder,
     cseq: u32,
     dacp_id: String,
@@ -1494,12 +1641,23 @@ pub struct RtspSignalingMachine {
     in_session_options_enabled: bool,
     options_probe_count: u64,
     ntp_timing_responses_sent: u64,
+    ntp_resp_window_start_ns: Option<TimestampNs>,
+    ntp_resp_in_window: u32,
     keep_alive_send_stats_as_body: bool,
     feedback_video_frames: u64,
     feedback_audio_packets: u64,
     last_now_ns: Option<TimestampNs>,
     step_deadline_ns: Option<TimestampNs>,
     pending_req_tx: VecDeque<(u32, Option<TimestampNs>, PendingRtspKind)>,
+}
+
+impl Drop for RtspSignalingMachine {
+    fn drop(&mut self) {
+        self.shared_secret.zeroize();
+        if let RtspSignalingState::SetupAudioSent { audio_key, .. } = &mut self.state {
+            audio_key.zeroize();
+        }
+    }
 }
 
 impl RtspSignalingMachine {
@@ -1515,6 +1673,13 @@ impl RtspSignalingMachine {
         clock: Arc<TimingClock>,
         rng: &mut dyn RngSource,
     ) -> Result<Self, CoreError> {
+        if shared_secret.len() < 32 {
+            return Err(CoreError::Crypto(format!(
+                "RTSP signaling shared_secret too short: {} bytes (minimum 32)",
+                shared_secret.len()
+            )));
+        }
+
         let mut dacp_bytes = [0u8; 8];
         rng.fill_bytes(&mut dacp_bytes)?;
         let dacp_id = encode_hex(&dacp_bytes).to_ascii_uppercase();
@@ -1527,11 +1692,7 @@ impl RtspSignalingMachine {
         let video_conn_id = random_positive_u64_with_rng(rng)?;
         let session_uuid = generate_uuid_v4_with_rng(rng)?;
 
-        let hap_event = if shared_secret.len() >= 32 {
-            Some(HapCodec::from_event_secret(&shared_secret)?)
-        } else {
-            None
-        };
+        let hap_event = HapCodec::from_event_secret(&shared_secret)?;
 
         let timing_preference = if supports_ptp {
             TimingProtocolPreference::PtpWithNtpFallback
@@ -1585,6 +1746,8 @@ impl RtspSignalingMachine {
             in_session_options_enabled: true,
             options_probe_count: 0,
             ntp_timing_responses_sent: 0,
+            ntp_resp_window_start_ns: None,
+            ntp_resp_in_window: 0,
             keep_alive_send_stats_as_body: false,
             feedback_video_frames: 0,
             feedback_audio_packets: 0,
@@ -2096,7 +2259,7 @@ impl RtspSignalingMachine {
         rng: &mut dyn RngSource,
     ) -> Result<(), CoreError> {
         self.record_now_ns(now_ns);
-        self.hap_control.feed_ciphertext(data);
+        self.hap_control.try_feed_ciphertext(data)?;
         while let Some(plaintext) = self.hap_control.poll_plaintext()? {
             self.http_control.feed(&plaintext);
             while let Some(msg) = self.http_control.next_message()? {
@@ -2334,13 +2497,13 @@ impl RtspSignalingMachine {
                 if !resp.body.is_empty() {
                     let parsed = parse_bplist(&resp.body)?;
                     if let Some(dict) = parsed.as_dict() {
-                        if let Some(ep) = dict.get("eventPort").and_then(BplistValue::as_u64) {
-                            self.event_port = ep as u16;
+                        if let Some(ep) =
+                            parse_optional_port_u16(dict, "eventPort", "Phase 1 Control SETUP")?
+                        {
+                            self.event_port = ep;
                         }
-                        if let Some(tp) = dict
-                            .get("timingPort")
-                            .and_then(BplistValue::as_u64)
-                            .and_then(|v| u16::try_from(v).ok())
+                        if let Some(tp) =
+                            parse_optional_port_u16(dict, "timingPort", "Phase 1 Control SETUP")?
                         {
                             self.remote_timing_port = tp;
                         }
@@ -2592,7 +2755,7 @@ impl RtspSignalingMachine {
                     self.next_options_probe_ns = None;
                     self.clear_handshake_deadline();
                     self.state = RtspSignalingState::Streaming {
-                        next_feedback_ns: now_ns + FEEDBACK_INTERVAL_NS,
+                        next_feedback_ns: now_ns.saturating_add(FEEDBACK_INTERVAL_NS),
                     };
                 } else if !self.skip_record {
                     let uri = format!("rtsp://{}/{}", self.target_host_port, self.rtsp_session_id);
@@ -2649,7 +2812,7 @@ impl RtspSignalingMachine {
                 self.next_options_probe_ns = None;
                 self.clear_handshake_deadline();
                 self.state = RtspSignalingState::Streaming {
-                    next_feedback_ns: now_ns + FEEDBACK_INTERVAL_NS,
+                    next_feedback_ns: now_ns.saturating_add(FEEDBACK_INTERVAL_NS),
                 };
             }
             RtspSignalingState::Streaming { .. } => {
@@ -2746,20 +2909,24 @@ impl RtspSignalingMachine {
     }
 
     fn on_event_tcp_bytes(&mut self, data: &[u8]) -> Result<(), CoreError> {
-        if let Some(hap_ev) = self.hap_event.as_mut() {
-            hap_ev.feed_ciphertext(data);
-            while let Some(plaintext) = hap_ev.poll_plaintext()? {
-                self.http_event.feed(&plaintext);
+        self.hap_event.try_feed_ciphertext(data)?;
+        while let Some(plaintext) = self.hap_event.poll_plaintext()? {
+            if self
+                .http_event
+                .remaining()
+                .len()
+                .saturating_add(plaintext.len())
+                > MAX_EVENT_DECODER_BUFFER
+            {
+                return Err(CoreError::ProtocolParse(
+                    "RTSP EventTcp plaintext buffer exceeded limit".to_string(),
+                ));
             }
-        } else {
-            self.http_event.feed(data);
+            self.http_event.feed(&plaintext);
         }
 
         while let Some(msg) = self.http_event.next_message()? {
-            let cseq = msg
-                .header("cseq")
-                .map(str::to_string)
-                .unwrap_or_else(|| "1".to_string());
+            let cseq = validate_event_cseq(msg.header("cseq"))?;
 
             if !msg.body.is_empty()
                 && self.negotiated_protocol_ptp
@@ -2790,11 +2957,7 @@ impl RtspSignalingMachine {
             let reply = format!(
                 "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nServer: AirTunes/320.20\r\nContent-Length: 0\r\n\r\n"
             );
-            let out_bytes = if let Some(hap_ev) = self.hap_event.as_mut() {
-                hap_ev.encrypt_bytes(reply.as_bytes())?
-            } else {
-                reply.into_bytes()
-            };
+            let out_bytes = self.hap_event.encrypt_bytes(reply.as_bytes())?;
             self.out_queue.push_back(ProtocolOutput::SendTcp {
                 channel: ChannelId::EventTcp,
                 bytes: out_bytes,
@@ -2869,21 +3032,34 @@ impl SansIoProtocol for RtspSignalingMachine {
                 if data.len() >= 2 && matches!(data[1], NTP_TIMING_RESP_PAYLOAD_TYPE | 0x53) {
                     // Inbound `0xD3` reply to our outbound `0xD2` conntrack hole-punch:
                     // safely ignore without bumping `last_ntp` or `ntp_timing_responses_sent`.
-                } else if data.len() >= NTP_TIMING_PACKET_LEN && matches!(data[1], 0xD2 | 0x52) {
-                    let rx_ntp = self.clock.now_ntp_compact_at(now_ns);
-                    let tx_ntp = self
-                        .clock
-                        .now_ntp_compact_at(now_ns)
-                        .max(rx_ntp.saturating_add(1));
-                    if let Some(reply) = pack_ntp_timing_response(data, rx_ntp, tx_ntp) {
-                        if src_port > 0 {
-                            self.ntp_timing_responses_sent =
-                                self.ntp_timing_responses_sent.saturating_add(1);
-                            self.out_queue.push_back(ProtocolOutput::SendUdp {
-                                channel: ChannelId::TimingUdp,
-                                port: src_port,
-                                bytes: reply.to_vec(),
-                            });
+                } else if data.len() == NTP_TIMING_PACKET_LEN
+                    && (data[0] & 0xC0) == 0x80
+                    && matches!(data[1], 0xD2 | 0x52)
+                {
+                    let reset_window = self
+                        .ntp_resp_window_start_ns
+                        .is_none_or(|start| now_ns.saturating_sub(start) >= 1_000_000_000);
+                    if reset_window {
+                        self.ntp_resp_window_start_ns = Some(now_ns);
+                        self.ntp_resp_in_window = 0;
+                    }
+                    if self.ntp_resp_in_window < MAX_NTP_RESPONSES_PER_SEC {
+                        let rx_ntp = self.clock.now_ntp_compact_at(now_ns);
+                        let tx_ntp = self
+                            .clock
+                            .now_ntp_compact_at(now_ns)
+                            .max(rx_ntp.saturating_add(1));
+                        if let Some(reply) = pack_ntp_timing_response(data, rx_ntp, tx_ntp) {
+                            if src_port > 0 {
+                                self.ntp_resp_in_window = self.ntp_resp_in_window.saturating_add(1);
+                                self.ntp_timing_responses_sent =
+                                    self.ntp_timing_responses_sent.saturating_add(1);
+                                self.out_queue.push_back(ProtocolOutput::SendUdp {
+                                    channel: ChannelId::TimingUdp,
+                                    port: src_port,
+                                    bytes: reply.to_vec(),
+                                });
+                            }
                         }
                     }
                 }
@@ -4210,5 +4386,196 @@ mod tests {
         assert_eq!(mgr.timing_fallback_reason(), None);
         srv.join().expect("join sync srv");
         drop(mgr);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_rtsp_security_hardening_short_secret_ports_event_cseq_and_redacted_debug() {
+        use crate::airplay2::hap::derive_hap_event_keys;
+        use crate::sans_io::DeterministicRng;
+        use std::io::Cursor;
+
+        let clock = Arc::new(TimingClock::new(0, 0));
+        let mut rng = DeterministicRng::new(0x5EC0_0001);
+
+        // 1. Short shared_secret (< 32 bytes) rejected in both RtspSessionManager and RtspSignalingMachine.
+        for short_len in [0usize, 16, 31] {
+            let hap = HapCodec::new(&[1u8; 32], &[2u8; 32]);
+            assert!(matches!(
+                RtspSignalingMachine::new(
+                    hap,
+                    vec![0xAA; short_len],
+                    "02:AA:BB:CC:DD:01",
+                    "127.0.0.1:7000",
+                    false,
+                    None,
+                    Arc::clone(&clock),
+                    &mut rng,
+                ),
+                Err(CoreError::Crypto(_))
+            ));
+            let res_mgr = RtspSessionManager::new(
+                Cursor::new(Vec::<u8>::new()),
+                "02:AA:BB:CC:DD:01",
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                7000,
+                vec![0xAA; short_len],
+            );
+            assert!(matches!(res_mgr, Err(CoreError::Crypto(_))));
+        }
+
+        // 2. Out-of-range u64 ports (> u16::MAX) rejected instead of truncating via `as u16`.
+        let bad_audio_plist = BplistValue::Dict(BTreeMap::from([(
+            "streams".to_string(),
+            BplistValue::Array(vec![BplistValue::Dict(BTreeMap::from([
+                ("type".to_string(), BplistValue::UInt(96)),
+                ("dataPort".to_string(), BplistValue::UInt(70_000)),
+                ("controlPort".to_string(), BplistValue::UInt(5000)),
+            ]))]),
+        )]));
+        assert!(matches!(
+            extract_audio_ports_from_bplist(&bad_audio_plist),
+            Err(CoreError::ProtocolParse(_))
+        ));
+        let bad_video_plist = BplistValue::Dict(BTreeMap::from([(
+            "streams".to_string(),
+            BplistValue::Array(vec![BplistValue::Dict(BTreeMap::from([
+                ("type".to_string(), BplistValue::UInt(110)),
+                ("dataPort".to_string(), BplistValue::UInt(65_536)),
+            ]))]),
+        )]));
+        assert!(matches!(
+            extract_video_data_port(&bad_video_plist),
+            Err(CoreError::ProtocolParse(_))
+        ));
+
+        // 3. run_event_read_loop rejects Transfer-Encoding, duplicate Content-Length, oversized
+        //    Content-Length (>4 MiB), and non-numeric / CRLF-injected CSeq without writing any reply.
+        struct MemRw {
+            rx: Cursor<Vec<u8>>,
+            tx: Vec<u8>,
+        }
+        impl Read for MemRw {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.rx.read(buf)
+            }
+        }
+        impl Write for MemRw {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.tx.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        for bad_event in [
+            b"POST /event RTSP/1.0\r\nCSeq: 1\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
+            b"POST /event RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n"
+                .as_slice(),
+            b"POST /event RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 9999999\r\n\r\n".as_slice(),
+            b"POST /event RTSP/1.0\r\nCSeq: 1 evil\r\nContent-Length: 0\r\n\r\n".as_slice(),
+            b"POST /event RTSP/1.0\r\nCSeq: 12345678901\r\nContent-Length: 0\r\n\r\n".as_slice(),
+        ] {
+            let mut io = MemRw {
+                rx: Cursor::new(bad_event.to_vec()),
+                tx: Vec::new(),
+            };
+            run_event_read_loop(&mut io, &clock, &stop);
+            assert!(
+                io.tx.is_empty(),
+                "malicious event request must produce no reply, got: {:?}",
+                String::from_utf8_lossy(&io.tx)
+            );
+        }
+
+        // 4. RtspSignalingMachine EventTcp enforces unconditional HAP encryption and strict numeric CSeq.
+        let secret = vec![0x77u8; 32];
+        let hap_ctrl = HapCodec::from_control_secret(&secret).expect("hap ctrl");
+        let mut rtsp = RtspSignalingMachine::new(
+            hap_ctrl,
+            secret.clone(),
+            "02:AA:BB:CC:DD:01",
+            "127.0.0.1:7000",
+            true,
+            None,
+            Arc::clone(&clock),
+            &mut rng,
+        )
+        .expect("new rtsp");
+        // Plaintext bytes on EventTcp must fail HAP decryption (no plaintext fallback!).
+        assert!(rtsp
+            .on_event_tcp_bytes(b"POST /event RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n")
+            .is_err());
+
+        // HAP-encrypted EventTcp message with non-numeric CSeq must fail validation.
+        let (ev_cli_w, ev_cli_r) = derive_hap_event_keys(&secret).expect("event keys");
+        let mut srv_ev_hap = HapCodec::new(&ev_cli_r, &ev_cli_w);
+        let enc_bad_cseq = srv_ev_hap
+            .encrypt_bytes(b"POST /event RTSP/1.0\r\nCSeq: abc\r\nContent-Length: 0\r\n\r\n")
+            .expect("enc bad cseq");
+        let hap_ctrl2 = HapCodec::from_control_secret(&secret).expect("hap ctrl 2");
+        let mut rtsp2 = RtspSignalingMachine::new(
+            hap_ctrl2,
+            secret,
+            "02:AA:BB:CC:DD:01",
+            "127.0.0.1:7000",
+            true,
+            None,
+            clock,
+            &mut rng,
+        )
+        .expect("new rtsp 2");
+        assert!(matches!(
+            rtsp2.on_event_tcp_bytes(&enc_bad_cseq),
+            Err(CoreError::ProtocolParse(_))
+        ));
+
+        // 5. Redacted Debug on AudioSessionParams, VideoSessionParams, SansIoAudioParams,
+        //    and RtspSignalingState::SetupAudioSent.
+        let ap = AudioSessionParams {
+            data_port: 5000,
+            control_port: 5001,
+            local_control_port: 5002,
+            audio_key: [0xDE; 32],
+            audio_format: RealtimeAudioFormat::Alac48kHz16BitStereo,
+            local_control_socket: None,
+        };
+        let ap_dbg = format!("{ap:?}");
+        assert!(ap_dbg.contains("[REDACTED]") && !ap_dbg.contains("222"));
+
+        let vp = VideoSessionParams {
+            data_port: 7100,
+            stream_conn_id: 42,
+            session_key: [0xAD; 32],
+            session_iv: [0xBE; 16],
+        };
+        let vp_dbg = format!("{vp:?}");
+        assert!(
+            vp_dbg.contains("[REDACTED]") && !vp_dbg.contains("173") && !vp_dbg.contains("190")
+        );
+
+        let sap = SansIoAudioParams {
+            data_port: 5000,
+            control_port: 5001,
+            local_control_port: 5002,
+            audio_key: [0xEF; 32],
+            audio_format: RealtimeAudioFormat::Alac48kHz16BitStereo,
+        };
+        let sap_dbg = format!("{sap:?}");
+        assert!(sap_dbg.contains("[REDACTED]") && !sap_dbg.contains("239"));
+
+        let state_dbg = format!(
+            "{:?}",
+            RtspSignalingState::SetupAudioSent {
+                audio_format: RealtimeAudioFormat::Alac48kHz16BitStereo,
+                used_feature_59: true,
+                local_ctrl_port: 5002,
+                audio_key: [0xCE; 32],
+            }
+        );
+        assert!(state_dbg.contains("[REDACTED]") && !state_dbg.contains("206"));
     }
 }

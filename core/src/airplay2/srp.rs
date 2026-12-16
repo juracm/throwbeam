@@ -5,11 +5,12 @@
 //! state machine and JSON credential vault persistence.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -17,6 +18,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::airplay2::hap::{derive_hap_control_keys, hkdf_sha512_32};
 use crate::airplay2::http::{parse_http_headers_and_content_length, HttpByteDecoder, HttpMessage};
@@ -127,6 +129,27 @@ pub struct SrpClient {
     expected_m2: Option<[u8; 64]>,
 }
 
+impl fmt::Debug for SrpClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SrpClient")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("a", &"[REDACTED]")
+            .field("has_session_key", &self.session_key.is_some())
+            .field("has_expected_m2", &self.expected_m2.is_some())
+            .finish()
+    }
+}
+
+impl Drop for SrpClient {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        self.a = BigUint::from(0u8);
+        self.session_key.zeroize();
+        self.expected_m2.zeroize();
+    }
+}
+
 impl SrpClient {
     /// Initializes a new SRP-6a client with a fresh 256-bit cryptographic random ephemeral `a`.
     pub fn new(pin: &str) -> Result<Self, CoreError> {
@@ -137,7 +160,9 @@ impl SrpClient {
     pub fn with_rng(pin: &str, rng: &mut dyn RngSource) -> Result<Self, CoreError> {
         let mut priv_bytes = [0u8; 32];
         rng.fill_bytes(&mut priv_bytes)?;
-        Self::with_private_key(pin, &priv_bytes)
+        let res = Self::with_private_key(pin, &priv_bytes);
+        priv_bytes.zeroize();
+        res
     }
 
     /// Initializes an SRP-6a client with explicit ephemeral private bytes (useful for deterministic tests).
@@ -166,16 +191,35 @@ impl SrpClient {
         biguint_to_pad384(&self.pub_a)
     }
 
-    /// Processes server `salt` (16 bytes) and server public key `B` (384 bytes), returning
-    /// the 64-byte client proof `M1` using the Apple HomeKit unpadded-`g` hash convention.
+    /// Processes server `salt` (1..=64 bytes, normally 16 bytes) and server public key `B`
+    /// (1..=384 bytes, strictly `0 < B < N`), returning the 64-byte client proof `M1` using
+    /// the Apple HomeKit unpadded-`g` hash convention.
     pub fn step(&mut self, salt: &[u8], server_b_bytes: &[u8]) -> Result<[u8; 64], CoreError> {
+        if salt.is_empty() || salt.len() > 64 {
+            return Err(CoreError::PairingFailed(format!(
+                "invalid SRP salt length: {} bytes (expected 1..=64)",
+                salt.len()
+            )));
+        }
+        if server_b_bytes.is_empty() || server_b_bytes.len() > 384 {
+            return Err(CoreError::PairingFailed(format!(
+                "invalid SRP server public key B length: {} bytes (expected 1..=384)",
+                server_b_bytes.len()
+            )));
+        }
+
         let server_b = BigUint::from_bytes_be(server_b_bytes);
-        let b_mod_n = &server_b % &self.n;
-        if b_mod_n == BigUint::from(0u8) {
+        if server_b >= self.n {
+            return Err(CoreError::PairingFailed(
+                "invalid SRP server public key: B >= N".to_string(),
+            ));
+        }
+        if server_b == BigUint::from(0u8) {
             return Err(CoreError::PairingFailed(
                 "invalid SRP server public key: B mod N == 0".to_string(),
             ));
         }
+        let b_mod_n = &server_b;
 
         let pad_a = biguint_to_pad384(&self.pub_a);
         let pad_b = biguint_to_pad384(&server_b);
@@ -211,10 +255,10 @@ impl SrpClient {
 
         // base = (B - k*v) mod N using unsigned BigUint arithmetic
         let kv = (&k * &v) % &self.n;
-        let base = if b_mod_n >= kv {
-            &b_mod_n - &kv
+        let base = if *b_mod_n >= kv {
+            b_mod_n - &kv
         } else {
-            &b_mod_n + &self.n - &kv
+            b_mod_n + &self.n - &kv
         };
         if base == BigUint::from(0u8) {
             return Err(CoreError::PairingFailed(
@@ -227,10 +271,11 @@ impl SrpClient {
 
         // S = base^exp mod N
         let shared_s = base.modpow(&exp, &self.n);
-        let pad_s = biguint_to_pad384(&shared_s);
+        let mut pad_s = biguint_to_pad384(&shared_s);
 
         // K = SHA512(pad384(S))
         let k_digest = Sha512::digest(pad_s);
+        pad_s.zeroize();
         let mut session_k = [0u8; 64];
         session_k.copy_from_slice(&k_digest);
 
@@ -290,7 +335,7 @@ impl SrpClient {
 }
 
 /// Persisted long-term Ed25519 pairing credentials for an AirPlay 2 receiver.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCredential {
     pub device_id: String,
     pub device_name: String,
@@ -302,6 +347,26 @@ pub struct DeviceCredential {
     /// 32-byte Ed25519 receiver long-term public key (64 lowercase hex chars).
     pub device_ltpk_hex: String,
     pub paired_at_unix: u64,
+}
+
+impl fmt::Debug for DeviceCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceCredential")
+            .field("device_id", &self.device_id)
+            .field("device_name", &self.device_name)
+            .field("client_uuid", &self.client_uuid)
+            .field("client_ltsk_hex", &"[REDACTED]")
+            .field("client_ltpk_hex", &self.client_ltpk_hex)
+            .field("device_ltpk_hex", &self.device_ltpk_hex)
+            .field("paired_at_unix", &self.paired_at_unix)
+            .finish()
+    }
+}
+
+impl Drop for DeviceCredential {
+    fn drop(&mut self) {
+        self.client_ltsk_hex.zeroize();
+    }
 }
 
 /// JSON credential vault persisting paired receiver credentials (`0600` on Unix).
@@ -350,17 +415,36 @@ impl CredentialVault {
         })
     }
 
-    /// Atomically saves the credential vault to disk with owner-only (`0600`) permissions on Unix.
+    /// Atomically saves the credential vault to disk with owner-only (`0600` file, `0700` parent
+    /// directory on Unix) permissions using exclusive temp-file creation (`O_CREAT | O_EXCL`).
     pub fn save(&self, path: &Path) -> Result<(), CoreError> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+                let parent_existed = parent.exists();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                    fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(parent)?;
+                    if !parent_existed
+                        || parent.file_name() == Some(std::ffi::OsStr::new("throwbeam"))
+                    {
+                        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = parent_existed;
+                    fs::create_dir_all(parent)?;
+                }
             }
         }
-        let json = serde_json::to_string_pretty(self)
+        let mut json = serde_json::to_string_pretty(self)
             .map_err(|e| CoreError::ProtocolParse(format!("failed to serialize vault: {e}")))?;
 
         let file_name = path.file_name().ok_or_else(|| {
@@ -369,20 +453,49 @@ impl CredentialVault {
                 path.display()
             ))
         })?;
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut tmp_name = file_name.to_os_string();
-        tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
-        let tmp_path = path.with_file_name(tmp_name);
 
-        {
+        let mut created: Option<(PathBuf, fs::File)> = None;
+        for _ in 0..16 {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let mut nonce = [0u8; 8];
+            let _ = getrandom::getrandom(&mut nonce);
+            let mut tmp_name = file_name.to_os_string();
+            tmp_name.push(format!(
+                ".{}.{}.{}.tmp",
+                std::process::id(),
+                seq,
+                encode_hex(&nonce)
+            ));
+            let candidate = path.with_file_name(tmp_name);
+
             let mut opts = fs::OpenOptions::new();
-            opts.create(true).truncate(true).write(true);
+            opts.create_new(true).write(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600);
             }
-            let mut file = opts.open(&tmp_path)?;
+            match opts.open(&candidate) {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    json.zeroize();
+                    return Err(CoreError::from(e));
+                }
+            }
+        }
+        let Some((tmp_path, mut file)) = created else {
+            json.zeroize();
+            return Err(CoreError::from(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to create unique temporary credential vault file",
+            )));
+        };
+
+        let write_res: Result<(), std::io::Error> = (|| {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -390,8 +503,18 @@ impl CredentialVault {
             }
             file.write_all(json.as_bytes())?;
             file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        json.zeroize();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CoreError::from(e));
         }
-        fs::rename(&tmp_path, path)?;
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CoreError::from(e));
+        }
 
         Ok(())
     }
@@ -417,7 +540,7 @@ impl CredentialVault {
 }
 
 /// Pair-Setup authentication mode.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum PairSetupMode {
     /// Triggers `POST /pair-pin-start` so the TV displays a 4-digit PIN, keeps the TCP socket open
     /// while the caller supplies the PIN, and executes full `M1`–`M6` with `Tag 0x12` ScreenCapture ACL.
@@ -427,6 +550,24 @@ pub enum PairSetupMode {
     /// HomeKit transient pairing (`TLVFlags = 0x00000010`, `PIN = "3939"`, `M1`–`M4` only),
     /// upgrading the same TCP socket directly to HAP ChaCha20-Poly1305 without persistent credentials.
     TransientPin3939,
+}
+
+impl fmt::Debug for PairSetupMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InteractiveOnScreenPin => f.write_str("InteractiveOnScreenPin"),
+            Self::ExplicitPin(_) => f.debug_tuple("ExplicitPin").field(&"[REDACTED]").finish(),
+            Self::TransientPin3939 => f.write_str("TransientPin3939"),
+        }
+    }
+}
+
+impl Drop for PairSetupMode {
+    fn drop(&mut self) {
+        if let Self::ExplicitPin(pin) = self {
+            pin.zeroize();
+        }
+    }
 }
 
 /// Outcome of a HomeKit HAP Pair-Setup exchange.
@@ -445,6 +586,21 @@ pub enum PairSetupOutcome {
         read_key: [u8; 32],
         stream: TcpStream,
     },
+}
+
+#[allow(deprecated)]
+impl fmt::Debug for PairSetupOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Paired(cred) => f.debug_tuple("Paired").field(cred).finish(),
+            Self::TransientSession { .. } => f
+                .debug_struct("TransientSession")
+                .field("shared_secret", &"[REDACTED]")
+                .field("write_key", &"[REDACTED]")
+                .field("read_key", &"[REDACTED]")
+                .finish(),
+        }
+    }
 }
 
 /// HomeKit HAP Pair-Setup client supporting transient (`"3939"`) and full `M1`–`M6` PIN pairing.
@@ -509,6 +665,7 @@ impl PairSetupClient {
         ]);
         let m2_tlv = post_tlv_over_stream(stream, host_header, "/pair-setup", &m1_body)?;
         check_tlv_error("Pair-Setup M2 (transient)", &m2_tlv)?;
+        require_tlv_state("Pair-Setup M2 (transient)", &m2_tlv, 2)?;
 
         let salt = m2_tlv.get(&TLV_SALT).ok_or_else(|| {
             CoreError::PairingFailed("Pair-Setup M2 missing salt (0x02)".to_string())
@@ -526,6 +683,7 @@ impl PairSetupClient {
         ]);
         let m4_tlv = post_tlv_over_stream(stream, host_header, "/pair-setup", &m3_body)?;
         check_tlv_error("Pair-Setup M4 (transient)", &m4_tlv)?;
+        require_tlv_state("Pair-Setup M4 (transient)", &m4_tlv, 4)?;
 
         let server_m2 = m4_tlv.get(&TLV_PROOF).ok_or_else(|| {
             CoreError::PairingFailed("Pair-Setup M4 missing server proof (0x04)".to_string())
@@ -625,7 +783,7 @@ impl PairSetupClient {
         for attempt in 0..3 {
             m2_tlv = post_tlv_over_stream(stream, host_header, "/pair-setup", &m1_body)?;
             if let Some(err_bytes) = m2_tlv.get(&TLV_ERROR) {
-                if err_bytes.first().copied() == Some(TLV_ERR_BACKOFF) && attempt < 2 {
+                if err_bytes.as_slice() == [TLV_ERR_BACKOFF] && attempt < 2 {
                     std::thread::sleep(Duration::from_millis(1500));
                     continue;
                 }
@@ -633,6 +791,7 @@ impl PairSetupClient {
             check_tlv_error("Pair-Setup M2", &m2_tlv)?;
             break;
         }
+        require_tlv_state("Pair-Setup M2", &m2_tlv, 2)?;
 
         let salt = m2_tlv.get(&TLV_SALT).ok_or_else(|| {
             CoreError::PairingFailed("Pair-Setup M2 missing salt (0x02)".to_string())
@@ -651,6 +810,7 @@ impl PairSetupClient {
         ]);
         let m4_tlv = post_tlv_over_stream(stream, host_header, "/pair-setup", &m3_body)?;
         check_tlv_error("Pair-Setup M4 (check 4-digit PIN)", &m4_tlv)?;
+        require_tlv_state("Pair-Setup M4", &m4_tlv, 4)?;
 
         let server_m2 = m4_tlv.get(&TLV_PROOF).ok_or_else(|| {
             CoreError::PairingFailed("Pair-Setup M4 missing server proof (0x04)".to_string())
@@ -666,32 +826,32 @@ impl PairSetupClient {
         })?;
 
         // Derive M5/M6 keys from 64-byte SRP K via HKDF-SHA-512
-        let encrypt_key = hkdf_sha512_32(
+        let encrypt_key = Zeroizing::new(hkdf_sha512_32(
             session_k,
             b"Pair-Setup-Encrypt-Salt",
             b"Pair-Setup-Encrypt-Info",
-        )?;
-        let controller_sign_key = hkdf_sha512_32(
+        )?);
+        let controller_sign_key = Zeroizing::new(hkdf_sha512_32(
             session_k,
             b"Pair-Setup-Controller-Sign-Salt",
             b"Pair-Setup-Controller-Sign-Info",
-        )?;
-        let accessory_sign_key = hkdf_sha512_32(
+        )?);
+        let accessory_sign_key = Zeroizing::new(hkdf_sha512_32(
             session_k,
             b"Pair-Setup-Accessory-Sign-Salt",
             b"Pair-Setup-Accessory-Sign-Info",
-        )?;
+        )?);
 
         // Generate fresh long-term Ed25519 identity keypair + client UUID
-        let mut seed = [0u8; 32];
-        getrandom::getrandom(&mut seed)
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::getrandom(&mut *seed)
             .map_err(|e| CoreError::Crypto(format!("CSPRNG failed for Ed25519 seed: {e}")))?;
         let signing_key = SigningKey::from_bytes(&seed);
         let client_pub = signing_key.verifying_key().to_bytes();
         let client_uuid = generate_uuid_v4()?;
 
-        let mut sig_data = Vec::with_capacity(32 + client_uuid.len() + 32);
-        sig_data.extend_from_slice(&controller_sign_key);
+        let mut sig_data = Zeroizing::new(Vec::with_capacity(32 + client_uuid.len() + 32));
+        sig_data.extend_from_slice(&*controller_sign_key);
         sig_data.extend_from_slice(client_uuid.as_bytes());
         sig_data.extend_from_slice(&client_pub);
         let client_sig = signing_key.sign(&sig_data);
@@ -706,7 +866,7 @@ impl PairSetupClient {
         }
         let m5_sub_tlv = encode_tlv8(&m5_items);
 
-        let aead = ChaCha20Poly1305::new(Key::from_slice(&encrypt_key));
+        let aead = ChaCha20Poly1305::new(Key::from_slice(&*encrypt_key));
         let m5_nonce = *b"\x00\x00\x00\x00PS-Msg05";
         let m5_encrypted = aead
             .encrypt(
@@ -724,6 +884,7 @@ impl PairSetupClient {
         ]);
         let m6_tlv = post_tlv_over_stream(stream, host_header, "/pair-setup", &m5_body)?;
         check_tlv_error("Pair-Setup M6 (ACL or signature rejected)", &m6_tlv)?;
+        require_tlv_state("Pair-Setup M6", &m6_tlv, 6)?;
 
         let m6_enc = m6_tlv.get(&TLV_ENCRYPTED_DATA).ok_or_else(|| {
             CoreError::PairingFailed("Pair-Setup M6 missing encrypted payload (0x05)".to_string())
@@ -770,9 +931,10 @@ impl PairSetupClient {
         })?;
         let signature = Signature::from_bytes(&acc_sig_arr);
 
-        let mut expected_sig_data =
-            Vec::with_capacity(32 + accessory_id_bytes.len() + accessory_pub_bytes.len());
-        expected_sig_data.extend_from_slice(&accessory_sign_key);
+        let mut expected_sig_data = Zeroizing::new(Vec::with_capacity(
+            32 + accessory_id_bytes.len() + accessory_pub_bytes.len(),
+        ));
+        expected_sig_data.extend_from_slice(&*accessory_sign_key);
         expected_sig_data.extend_from_slice(accessory_id_bytes);
         expected_sig_data.extend_from_slice(accessory_pub_bytes);
 
@@ -792,11 +954,13 @@ impl PairSetupClient {
             .unwrap_or_default()
             .as_secs();
 
+        let client_ltsk_hex = encode_hex(&*seed);
+
         Ok(DeviceCredential {
             device_id: accessory_id.clone(),
             device_name: accessory_id,
             client_uuid,
-            client_ltsk_hex: encode_hex(&seed),
+            client_ltsk_hex,
             client_ltpk_hex: encode_hex(&client_pub),
             device_ltpk_hex: encode_hex(&acc_pub_arr),
             paired_at_unix: now_unix,
@@ -804,42 +968,63 @@ impl PairSetupClient {
     }
 }
 
-/// Checks a decoded TLV8 map for `TLV_ERROR` (`0x07`) and returns an actionable error if present.
+/// Validates that `TLV_STATE` (`0x06`) is present and equals the exact 1-byte value `[expected]`.
+pub(crate) fn require_tlv_state(
+    stage: &str,
+    tlv: &BTreeMap<u8, Vec<u8>>,
+    expected: u8,
+) -> Result<(), CoreError> {
+    match tlv.get(&TLV_STATE).map(Vec::as_slice) {
+        Some([state]) if *state == expected => Ok(()),
+        Some(other) => Err(CoreError::PairingFailed(format!(
+            "{stage} unexpected TLV_STATE {other:?} (expected [{expected}])"
+        ))),
+        None => Err(CoreError::PairingFailed(format!(
+            "{stage} missing required TLV_STATE (expected {expected})"
+        ))),
+    }
+}
+
+/// Checks a decoded TLV8 map for `TLV_ERROR` (`0x07`) and returns an actionable error if present,
+/// rejecting empty or malformed error payloads as well.
 pub fn check_tlv_error(stage: &str, tlv: &BTreeMap<u8, Vec<u8>>) -> Result<(), CoreError> {
     if let Some(err_bytes) = tlv.get(&TLV_ERROR) {
-        if let Some(&code) = err_bytes.first() {
-            let hint = match code {
-                TLV_ERR_AUTHENTICATION => {
-                    if stage.contains("Pair-Verify") {
-                        " (stored pairing credentials were rejected by receiver; re-pair with an on-screen PIN)"
-                    } else if stage.contains("transient") {
-                        " (receiver requires an on-screen PIN instead of transient PIN 3939)"
-                    } else {
-                        " (verify the 4-digit PIN displayed on the receiver)"
-                    }
-                }
-                TLV_ERR_BACKOFF => {
-                    " (receiver requested pairing cooldown; wait a moment and retry)"
-                }
-                TLV_ERR_MAX_PEERS => {
-                    " (receiver pairing table is full; clear paired devices in TV AirPlay settings)"
-                }
-                TLV_ERR_MAX_TRIES => {
-                    " (too many incorrect PIN attempts; restart pairing on the receiver)"
-                }
-                TLV_ERR_UNAVAILABLE => {
-                    " (pairing mode unavailable on receiver; check TV AirPlay access settings)"
-                }
-                TLV_ERR_BUSY => {
-                    " (receiver is busy with another pairing or AirPlay session; retry shortly)"
-                }
-                _ => "",
-            };
+        if err_bytes.len() != 1 {
             return Err(CoreError::PairingFailed(format!(
-                "{stage} rejected with TLV error {}: 0x{code:02x}{hint}",
-                describe_tlv_error(code)
+                "{stage} rejected with malformed TLV_ERROR payload ({} bytes)",
+                err_bytes.len()
             )));
         }
+        let code = err_bytes[0];
+        let hint = match code {
+            TLV_ERR_AUTHENTICATION => {
+                if stage.contains("Pair-Verify") {
+                    " (stored pairing credentials were rejected by receiver; re-pair with an on-screen PIN)"
+                } else if stage.contains("transient") {
+                    " (receiver requires an on-screen PIN instead of transient PIN 3939)"
+                } else {
+                    " (verify the 4-digit PIN displayed on the receiver)"
+                }
+            }
+            TLV_ERR_BACKOFF => " (receiver requested pairing cooldown; wait a moment and retry)",
+            TLV_ERR_MAX_PEERS => {
+                " (receiver pairing table is full; clear paired devices in TV AirPlay settings)"
+            }
+            TLV_ERR_MAX_TRIES => {
+                " (too many incorrect PIN attempts; restart pairing on the receiver)"
+            }
+            TLV_ERR_UNAVAILABLE => {
+                " (pairing mode unavailable on receiver; check TV AirPlay access settings)"
+            }
+            TLV_ERR_BUSY => {
+                " (receiver is busy with another pairing or AirPlay session; retry shortly)"
+            }
+            _ => "",
+        };
+        return Err(CoreError::PairingFailed(format!(
+            "{stage} rejected with TLV error {}: 0x{code:02x}{hint}",
+            describe_tlv_error(code)
+        )));
     }
     Ok(())
 }
@@ -972,14 +1157,35 @@ pub fn post_tlv_over_stream<S: Read + Write>(
 /// Parsed HTTP/RTSP status code, lowercased header map, and body bytes.
 pub type RawHttpResponse = (u16, BTreeMap<String, String>, Vec<u8>);
 
+/// Default total deadline for reading a complete synchronous HTTP/RTSP response (`15 s`),
+/// preventing Slowloris trickle stalls across multiple per-read timeouts.
+const HTTP_RESPONSE_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Initial body allocation cap (`16 KiB`) for incremental body growth in [`read_http_response_exact`].
+const HTTP_BODY_INITIAL_CAP: usize = 16 * 1024;
+
 /// Reads an HTTP/1.1 or RTSP/1.0 response reading headers byte-by-byte until `\r\n\r\n`
-/// and then reading exact `Content-Length` bytes so the underlying socket stays aligned
-/// to the very next byte (critical for in-place upgrade to HAP ChaCha20-Poly1305 framing).
+/// and then reading exact `Content-Length` bytes incrementally so the underlying socket stays
+/// aligned to the very next byte (critical for in-place upgrade to HAP ChaCha20-Poly1305 framing)
+/// without eager `4 MiB` pre-allocation or unbounded Slowloris hangs.
 pub fn read_http_response_exact<S: Read>(stream: &mut S) -> Result<RawHttpResponse, CoreError> {
+    read_http_response_exact_with_timeout(stream, HTTP_RESPONSE_TOTAL_TIMEOUT)
+}
+
+pub(crate) fn read_http_response_exact_with_timeout<S: Read>(
+    stream: &mut S,
+    total_timeout: Duration,
+) -> Result<RawHttpResponse, CoreError> {
+    let deadline = Instant::now() + total_timeout;
     let mut header_bytes = Vec::with_capacity(512);
     let mut one = [0u8; 1];
 
     loop {
+        if Instant::now() >= deadline {
+            return Err(CoreError::Network(
+                "HTTP/RTSP response headers exceeded total read deadline".to_string(),
+            ));
+        }
         let n = stream.read(&mut one)?;
         if n == 0 {
             return Err(CoreError::Network(
@@ -1000,19 +1206,53 @@ pub fn read_http_response_exact<S: Read>(stream: &mut S) -> Result<RawHttpRespon
     let header_str = String::from_utf8_lossy(&header_bytes[..header_bytes.len() - 4]);
     let mut lines = header_str.split("\r\n");
     let status_line = lines.next().unwrap_or("");
-    let mut parts = status_line.split_whitespace();
-    let _proto = parts.next().unwrap_or("");
-    let status_code = parts
-        .next()
-        .ok_or_else(|| CoreError::ProtocolParse(format!("malformed status line '{status_line}'")))?
+    if status_line.is_empty()
+        || status_line.contains('\r')
+        || status_line.contains('\n')
+        || status_line.starts_with(' ')
+        || status_line.contains('\t')
+    {
+        return Err(CoreError::ProtocolParse(format!(
+            "malformed HTTP/RTSP status line '{status_line}'"
+        )));
+    }
+    let mut parts = status_line.split(' ');
+    let proto = parts.next().unwrap_or("");
+    if !proto.starts_with("HTTP/") && !proto.starts_with("RTSP/") {
+        return Err(CoreError::ProtocolParse(format!(
+            "unexpected HTTP/RTSP response protocol prefix in '{status_line}'"
+        )));
+    }
+    let code_str = parts.next().ok_or_else(|| {
+        CoreError::ProtocolParse(format!("malformed status line '{status_line}'"))
+    })?;
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CoreError::ProtocolParse(format!(
+            "invalid 3-digit status code '{code_str}'"
+        )));
+    }
+    let status_code = code_str
         .parse::<u16>()
         .map_err(|e| CoreError::ProtocolParse(format!("invalid status code: {e}")))?;
 
     let (headers, content_length) = parse_http_headers_and_content_length(lines)?;
 
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        stream.read_exact(&mut body)?;
+    let mut body = Vec::with_capacity(content_length.min(HTTP_BODY_INITIAL_CAP));
+    let mut chunk = [0u8; 8 * 1024];
+    while body.len() < content_length {
+        if Instant::now() >= deadline {
+            return Err(CoreError::Network(
+                "HTTP/RTSP response body exceeded total read deadline".to_string(),
+            ));
+        }
+        let want = (content_length - body.len()).min(chunk.len());
+        let n = stream.read(&mut chunk[..want])?;
+        if n == 0 {
+            return Err(CoreError::Network(
+                "unexpected EOF while reading HTTP/RTSP response body".to_string(),
+            ));
+        }
+        body.extend_from_slice(&chunk[..n]);
     }
 
     Ok((status_code, headers, body))
@@ -1020,13 +1260,18 @@ pub fn read_http_response_exact<S: Read>(stream: &mut S) -> Result<RawHttpRespon
 
 /// Decodes a 32-byte Ed25519 seed (or 64-byte Go-style seed||pub key) from hex into a `SigningKey`.
 pub fn signing_key_from_hex(hex_str: &str) -> Result<SigningKey, CoreError> {
-    if let Ok(seed32) = decode_hex_exact::<32>(hex_str) {
-        return Ok(SigningKey::from_bytes(&seed32));
+    if let Ok(mut seed32) = decode_hex_exact::<32>(hex_str) {
+        let key = SigningKey::from_bytes(&seed32);
+        seed32.zeroize();
+        return Ok(key);
     }
-    if let Ok(key64) = decode_hex_exact::<64>(hex_str) {
+    if let Ok(mut key64) = decode_hex_exact::<64>(hex_str) {
         let mut seed32 = [0u8; 32];
         seed32.copy_from_slice(&key64[..32]);
-        return Ok(SigningKey::from_bytes(&seed32));
+        key64.zeroize();
+        let key = SigningKey::from_bytes(&seed32);
+        seed32.zeroize();
+        return Ok(key);
     }
     Err(CoreError::PairingFailed(
         "invalid client Ed25519 private key hex (expected 32-byte seed or 64-byte key)".to_string(),
@@ -1056,7 +1301,7 @@ pub enum PairSetupMachineState {
 }
 
 /// Terminal outcome emitted by [`PairSetupMachine`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum PairSetupMachineOutcome {
     /// Full `M1`–`M6` pairing completed with long-term Ed25519 credentials.
     Paired(DeviceCredential),
@@ -1070,6 +1315,23 @@ pub enum PairSetupMachineOutcome {
     },
 }
 
+impl fmt::Debug for PairSetupMachineOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Paired(cred) => f.debug_tuple("Paired").field(cred).finish(),
+            Self::Transient {
+                trailing_rx_bytes, ..
+            } => f
+                .debug_struct("Transient")
+                .field("shared_secret", &"[REDACTED]")
+                .field("write_key", &"[REDACTED]")
+                .field("read_key", &"[REDACTED]")
+                .field("trailing_rx_bytes_len", &trailing_rx_bytes.len())
+                .finish(),
+        }
+    }
+}
+
 /// Events emitted by [`PairSetupMachine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairSetupEvent {
@@ -1081,6 +1343,22 @@ struct PendingM5Identity {
     seed: [u8; 32],
     client_pub: [u8; 32],
     client_uuid: String,
+}
+
+impl fmt::Debug for PendingM5Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingM5Identity")
+            .field("seed", &"[REDACTED]")
+            .field("client_pub", &encode_hex(&self.client_pub))
+            .field("client_uuid", &self.client_uuid)
+            .finish()
+    }
+}
+
+impl Drop for PendingM5Identity {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
 }
 
 /// Pure `sans-I/O` HomeKit HAP `Pair-Setup` (`M1`–`M6` & transient `3939`) state machine.
@@ -1146,13 +1424,15 @@ impl PairSetupMachine {
                 self.state = PairSetupMachineState::WaitingPinStartHttp;
             }
             PairSetupMode::ExplicitPin(pin) => {
-                let pin_trimmed = pin.trim().to_string();
+                let mut pin_trimmed = pin.trim().to_string();
                 if pin_trimmed.is_empty() {
                     return Err(CoreError::InvalidArgument(
                         "pairing PIN cannot be empty".to_string(),
                     ));
                 }
-                self.begin_m1(&pin_trimmed, false, rng)?;
+                let res = self.begin_m1(&pin_trimmed, false, rng);
+                pin_trimmed.zeroize();
+                res?;
             }
             PairSetupMode::TransientPin3939 => {
                 self.begin_m1(TRANSIENT_PAIRING_PIN, true, rng)?;
@@ -1303,7 +1583,7 @@ impl PairSetupMachine {
                 }
                 let m2_tlv = decode_tlv8(&msg.body)?;
                 if let Some(err_bytes) = m2_tlv.get(&TLV_ERROR) {
-                    if err_bytes.first().copied() == Some(TLV_ERR_BACKOFF) && attempt < 2 {
+                    if err_bytes.as_slice() == [TLV_ERR_BACKOFF] && attempt < 2 {
                         let backoff_ns = parse_tlv_retry_delay_ns(&m2_tlv);
                         self.state = PairSetupMachineState::BackoffUntil {
                             deadline_ns: now_ns.saturating_add(backoff_ns),
@@ -1313,6 +1593,7 @@ impl PairSetupMachine {
                     }
                 }
                 check_tlv_error(stage, &m2_tlv)?;
+                require_tlv_state(stage, &m2_tlv, 2)?;
 
                 let salt = m2_tlv.get(&TLV_SALT).ok_or_else(|| {
                     CoreError::PairingFailed("Pair-Setup M2 missing salt (0x02)".to_string())
@@ -1354,6 +1635,7 @@ impl PairSetupMachine {
                 }
                 let m4_tlv = decode_tlv8(&msg.body)?;
                 check_tlv_error(stage, &m4_tlv)?;
+                require_tlv_state(stage, &m4_tlv, 4)?;
 
                 let server_m2 = m4_tlv.get(&TLV_PROOF).ok_or_else(|| {
                     CoreError::PairingFailed(
@@ -1387,12 +1669,12 @@ impl PairSetupMachine {
                     return Ok(true);
                 }
 
-                let encrypt_key = hkdf_sha512_32(
+                let mut encrypt_key = hkdf_sha512_32(
                     session_k,
                     b"Pair-Setup-Encrypt-Salt",
                     b"Pair-Setup-Encrypt-Info",
                 )?;
-                let controller_sign_key = hkdf_sha512_32(
+                let mut controller_sign_key = hkdf_sha512_32(
                     session_k,
                     b"Pair-Setup-Controller-Sign-Salt",
                     b"Pair-Setup-Controller-Sign-Info",
@@ -1406,9 +1688,11 @@ impl PairSetupMachine {
 
                 let mut sig_data = Vec::with_capacity(32 + client_uuid.len() + 32);
                 sig_data.extend_from_slice(&controller_sign_key);
+                controller_sign_key.zeroize();
                 sig_data.extend_from_slice(client_uuid.as_bytes());
                 sig_data.extend_from_slice(&client_pub);
                 let client_sig = signing_key.sign(&sig_data);
+                sig_data.zeroize();
 
                 // Interactive /pair-pin-start on tvOS 27.2 rejects Tag 0x12 (TLV_ACL) with 0x07.
                 let include_acl = match self.mode {
@@ -1427,6 +1711,7 @@ impl PairSetupMachine {
                 let m5_sub_tlv = encode_tlv8(&m5_items);
 
                 let aead = ChaCha20Poly1305::new(Key::from_slice(&encrypt_key));
+                encrypt_key.zeroize();
                 let m5_nonce = *b"\x00\x00\x00\x00PS-Msg05";
                 let m5_encrypted = aead
                     .encrypt(
@@ -1437,6 +1722,7 @@ impl PairSetupMachine {
                         },
                     )
                     .map_err(|_| {
+                        seed.zeroize();
                         CoreError::Crypto("Pair-Setup M5 AEAD encryption failed".to_string())
                     })?;
 
@@ -1454,6 +1740,7 @@ impl PairSetupMachine {
                     client_pub,
                     client_uuid,
                 });
+                seed.zeroize();
                 self.state = PairSetupMachineState::WaitingM6;
                 Ok(false)
             }
@@ -1465,6 +1752,7 @@ impl PairSetupMachine {
                 }
                 let m6_tlv = decode_tlv8(&msg.body)?;
                 check_tlv_error("Pair-Setup M6 (ACL or signature rejected)", &m6_tlv)?;
+                require_tlv_state("Pair-Setup M6", &m6_tlv, 6)?;
 
                 let srp = self.srp.as_ref().ok_or_else(|| {
                     CoreError::PairingFailed("missing SRP state in M6".to_string())
@@ -1472,23 +1760,23 @@ impl PairSetupMachine {
                 let session_k = srp.session_key().ok_or_else(|| {
                     CoreError::PairingFailed("SRP session key unavailable in M6".to_string())
                 })?;
-                let encrypt_key = hkdf_sha512_32(
+                let encrypt_key = Zeroizing::new(hkdf_sha512_32(
                     session_k,
                     b"Pair-Setup-Encrypt-Salt",
                     b"Pair-Setup-Encrypt-Info",
-                )?;
-                let accessory_sign_key = hkdf_sha512_32(
+                )?);
+                let accessory_sign_key = Zeroizing::new(hkdf_sha512_32(
                     session_k,
                     b"Pair-Setup-Accessory-Sign-Salt",
                     b"Pair-Setup-Accessory-Sign-Info",
-                )?;
+                )?);
 
                 let m6_enc = m6_tlv.get(&TLV_ENCRYPTED_DATA).ok_or_else(|| {
                     CoreError::PairingFailed(
                         "Pair-Setup M6 missing encrypted payload (0x05)".to_string(),
                     )
                 })?;
-                let aead = ChaCha20Poly1305::new(Key::from_slice(&encrypt_key));
+                let aead = ChaCha20Poly1305::new(Key::from_slice(&*encrypt_key));
                 let m6_nonce = *b"\x00\x00\x00\x00PS-Msg06";
                 let m6_plain = aead
                     .decrypt(
@@ -1537,9 +1825,10 @@ impl PairSetupMachine {
                 })?;
                 let signature = Signature::from_bytes(&acc_sig_arr);
 
-                let mut expected_sig_data =
-                    Vec::with_capacity(32 + accessory_id_bytes.len() + accessory_pub_bytes.len());
-                expected_sig_data.extend_from_slice(&accessory_sign_key);
+                let mut expected_sig_data = Zeroizing::new(Vec::with_capacity(
+                    32 + accessory_id_bytes.len() + accessory_pub_bytes.len(),
+                ));
+                expected_sig_data.extend_from_slice(&*accessory_sign_key);
                 expected_sig_data.extend_from_slice(accessory_id_bytes);
                 expected_sig_data.extend_from_slice(accessory_pub_bytes);
 
@@ -1561,7 +1850,7 @@ impl PairSetupMachine {
                 let cred = DeviceCredential {
                     device_id: accessory_id.clone(),
                     device_name: accessory_id,
-                    client_uuid: pending.client_uuid,
+                    client_uuid: pending.client_uuid.clone(),
                     client_ltsk_hex: encode_hex(&pending.seed),
                     client_ltpk_hex: encode_hex(&pending.client_pub),
                     device_ltpk_hex: encode_hex(&acc_pub_arr),
@@ -2282,5 +2571,218 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).expect("clean up test dir");
+    }
+
+    #[test]
+    fn test_srp_bounds_empty_tlv_error_strict_tlv_state_and_redacted_debug() {
+        // 1. SRP rejects empty/oversized salt, empty/oversized B, B == 0, and B >= N.
+        let mut srp = SrpClient::with_private_key("4829", &[0x21u8; 32]).expect("srp");
+        let valid_b = [0x01u8; 384];
+        assert!(matches!(
+            srp.step(&[], &valid_b),
+            Err(CoreError::PairingFailed(_))
+        ));
+        assert!(matches!(
+            srp.step(&[0x11u8; 65], &valid_b),
+            Err(CoreError::PairingFailed(_))
+        ));
+        assert!(matches!(
+            srp.step(&[0x11u8; 16], &[]),
+            Err(CoreError::PairingFailed(_))
+        ));
+        assert!(matches!(
+            srp.step(&[0x11u8; 16], &[0x01u8; 385]),
+            Err(CoreError::PairingFailed(_))
+        ));
+        assert!(matches!(
+            srp.step(&[0x11u8; 16], &[0u8; 384]),
+            Err(CoreError::PairingFailed(_))
+        ));
+        assert!(matches!(
+            srp.step(&[0x11u8; 16], &RFC5054_3072_PRIME_BYTES),
+            Err(CoreError::PairingFailed(_))
+        ));
+        let n_plus_one = (&srp_modulus_n() + BigUint::from(1u8)).to_bytes_be();
+        assert!(matches!(
+            srp.step(&[0x11u8; 16], &n_plus_one),
+            Err(CoreError::PairingFailed(_))
+        ));
+
+        // 2. check_tlv_error rejects empty TLV_ERROR (0x07 0x00) and multi-byte TLV_ERROR.
+        let mut empty_err = BTreeMap::new();
+        empty_err.insert(TLV_ERROR, Vec::new());
+        assert!(matches!(
+            check_tlv_error("M2", &empty_err),
+            Err(CoreError::PairingFailed(_))
+        ));
+        let mut two_byte_err = BTreeMap::new();
+        two_byte_err.insert(TLV_ERROR, vec![0x02, 0x00]);
+        assert!(matches!(
+            check_tlv_error("M2", &two_byte_err),
+            Err(CoreError::PairingFailed(_))
+        ));
+
+        // 3. PairSetupMachine & require_tlv_state enforce exact 1-byte TLV_STATE in M2/M4/M6.
+        for expected in [2u8, 4, 6] {
+            let empty_map = BTreeMap::new();
+            assert!(matches!(
+                require_tlv_state("stage", &empty_map, expected),
+                Err(CoreError::PairingFailed(_))
+            ));
+            let wrong_map = BTreeMap::from([(TLV_STATE, vec![expected + 1])]);
+            assert!(matches!(
+                require_tlv_state("stage", &wrong_map, expected),
+                Err(CoreError::PairingFailed(_))
+            ));
+            let multi_map = BTreeMap::from([(TLV_STATE, vec![expected, 0])]);
+            assert!(matches!(
+                require_tlv_state("stage", &multi_map, expected),
+                Err(CoreError::PairingFailed(_))
+            ));
+            let ok_map = BTreeMap::from([(TLV_STATE, vec![expected])]);
+            require_tlv_state("stage", &ok_map, expected).expect("exact 1-byte TLV_STATE ok");
+        }
+        let mut rng = DeterministicRng::new(0xAAAA_BBBB_CCCC_DDDD);
+        let mut m2_bad =
+            PairSetupMachine::new("192.0.2.10:7000", PairSetupMode::TransientPin3939, false, 0);
+        m2_bad.start(0, &mut rng).expect("start");
+        let _ = m2_bad.poll_tx();
+        let bad_m2_http = http_tlv_ok(&encode_tlv8(&[
+            TlvItem::new(TLV_STATE, vec![2, 0]),
+            TlvItem::new(TLV_SALT, vec![0x11; 16]),
+            TlvItem::new(TLV_PUBLIC_KEY, vec![0x22; 384]),
+        ]));
+        assert!(matches!(
+            m2_bad.handle_rx(1_000, &bad_m2_http, &mut rng),
+            Err(CoreError::PairingFailed(_))
+        ));
+
+        // 4. Redacted Debug across DeviceCredential, SrpClient, PendingM5Identity,
+        //    PairSetupMode, PairSetupMachineOutcome.
+        let cred = DeviceCredential {
+            device_id: "02:AA:BB:CC:DD:EE".to_string(),
+            device_name: "Test TV".to_string(),
+            client_uuid: "11111111-2222-4333-8444-555555555555".to_string(),
+            client_ltsk_hex: "deadbeef".repeat(8),
+            client_ltpk_hex: "aa".repeat(32),
+            device_ltpk_hex: "bb".repeat(32),
+            paired_at_unix: 1,
+        };
+        let cred_dbg = format!("{cred:?}");
+        assert!(cred_dbg.contains("[REDACTED]"));
+        assert!(!cred_dbg.contains("deadbeef"));
+
+        let srp_dbg = format!("{srp:?}");
+        assert!(srp_dbg.contains("[REDACTED]"));
+        assert!(!srp_dbg.contains("4829"));
+
+        let pending = PendingM5Identity {
+            seed: [0xD4; 32],
+            client_pub: [0x01; 32],
+            client_uuid: "uuid".to_string(),
+        };
+        let pending_dbg = format!("{pending:?}");
+        assert!(pending_dbg.contains("[REDACTED]"));
+        assert!(!pending_dbg.contains("212")); // 0xD4
+
+        let mode_dbg = format!("{:?}", PairSetupMode::ExplicitPin("7391".to_string()));
+        assert!(mode_dbg.contains("[REDACTED]"));
+        assert!(!mode_dbg.contains("7391"));
+
+        let transient_dbg = format!(
+            "{:?}",
+            PairSetupMachineOutcome::Transient {
+                shared_secret: vec![0xE5; 64],
+                write_key: [0xF6; 32],
+                read_key: [0xC7; 32],
+                trailing_rx_bytes: Vec::new(),
+            }
+        );
+        assert!(transient_dbg.contains("[REDACTED]"));
+        assert!(!transient_dbg.contains("229")); // 0xE5
+        assert!(!transient_dbg.contains("246")); // 0xF6
+    }
+
+    #[test]
+    fn test_read_http_response_exact_enforces_deadline_prefix_and_incremental_body() {
+        use std::io::Cursor;
+
+        // 1. Rejects non-HTTP/RTSP protocol prefix
+        let mut garbage = Cursor::new(b"GARBAGE 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec());
+        assert!(matches!(
+            read_http_response_exact(&mut garbage),
+            Err(CoreError::ProtocolParse(_))
+        ));
+
+        // 2. Rejects truncated huge Content-Length without eager 4 MiB allocation
+        let mut truncated =
+            Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\n\r\nshort".to_vec());
+        assert!(matches!(
+            read_http_response_exact(&mut truncated),
+            Err(CoreError::Network(_))
+        ));
+
+        // 3. Total Instant deadline aborts Slowloris 1-byte trickle
+        struct SlowlorisReader {
+            data: Vec<u8>,
+            pos: usize,
+        }
+        impl Read for SlowlorisReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(8));
+                if self.pos >= self.data.len() || buf.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.data[self.pos];
+                self.pos += 1;
+                Ok(1)
+            }
+        }
+        let mut slow = SlowlorisReader {
+            data: b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            pos: 0,
+        };
+        let err = read_http_response_exact_with_timeout(&mut slow, Duration::from_millis(25))
+            .expect_err("slowloris trickle must hit total deadline");
+        assert!(err.to_string().contains("deadline"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_credential_vault_creates_0700_parent_dir_and_uses_exclusive_tmp() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "throwbeam-vault-0700-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let nested_dir = base.join("throwbeam");
+        let vault_path = nested_dir.join("credentials.json");
+
+        let vault = CredentialVault::default();
+        vault.save(&vault_path).expect("save in fresh nested dir");
+
+        let dir_mode = fs::metadata(&nested_dir)
+            .expect("dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode, 0o700,
+            "newly created vault parent dir must be 0o700"
+        );
+
+        let file_mode = fs::metadata(&vault_path)
+            .expect("file metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "vault file must be 0o600");
+
+        fs::remove_dir_all(&base).expect("clean up nested test dir");
     }
 }

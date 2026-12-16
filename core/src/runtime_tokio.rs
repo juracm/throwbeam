@@ -13,6 +13,7 @@ use tokio::net::{lookup_host, TcpStream, UdpSocket};
 use tokio::time::{timeout, timeout_at, Instant};
 
 use crate::airplay2::http::HttpByteDecoder;
+use crate::airplay2::ntp::ips_match;
 use crate::airplay2::AirPlay2Session;
 use crate::discovery::{
     build_get_info_request, build_mdns_ptr_query, open_mdns_udp_socket,
@@ -867,29 +868,33 @@ impl<P: SansIoProtocol, R: RngSource> TokioAirPlay2Client<P, R> {
                 )?;
             }
             StepWake::TimingUdpRecv(Ok((n, src))) => {
-                self.last_timing_peer = Some(src);
-                self.protocol.handle_input(
-                    wake_ns,
-                    ProtocolInput::UdpDatagram {
-                        channel: ChannelId::TimingUdp,
-                        src_port: src.port(),
-                        data: &self.rx_timing_udp_buf[..n],
-                    },
-                    &mut self.rng,
-                )?;
+                if ips_match(src.ip(), self.target_ip) {
+                    self.last_timing_peer = Some(src);
+                    self.protocol.handle_input(
+                        wake_ns,
+                        ProtocolInput::UdpDatagram {
+                            channel: ChannelId::TimingUdp,
+                            src_port: src.port(),
+                            data: &self.rx_timing_udp_buf[..n],
+                        },
+                        &mut self.rng,
+                    )?;
+                }
             }
             StepWake::TimingUdpRecv(Err(_)) => {}
             StepWake::AudioControlUdpRecv(Ok((n, src))) => {
-                self.last_audio_ctrl_peer = Some(src);
-                self.protocol.handle_input(
-                    wake_ns,
-                    ProtocolInput::UdpDatagram {
-                        channel: ChannelId::AudioControlUdp,
-                        src_port: src.port(),
-                        data: &self.rx_udp_buf[..n],
-                    },
-                    &mut self.rng,
-                )?;
+                if ips_match(src.ip(), self.target_ip) {
+                    self.last_audio_ctrl_peer = Some(src);
+                    self.protocol.handle_input(
+                        wake_ns,
+                        ProtocolInput::UdpDatagram {
+                            channel: ChannelId::AudioControlUdp,
+                            src_port: src.port(),
+                            data: &self.rx_udp_buf[..n],
+                        },
+                        &mut self.rng,
+                    )?;
+                }
             }
             StepWake::AudioControlUdpRecv(Err(_)) => {}
         }
@@ -1116,29 +1121,33 @@ impl<P: SansIoProtocol, R: RngSource> TokioAirPlay2Client<P, R> {
                 }
             }
             InnerWake::TimingUdpRecv(Ok((n, src))) => {
-                self.last_timing_peer = Some(src);
-                self.protocol.handle_input(
-                    wake_ns,
-                    ProtocolInput::UdpDatagram {
-                        channel: ChannelId::TimingUdp,
-                        src_port: src.port(),
-                        data: &self.rx_timing_udp_buf[..n],
-                    },
-                    &mut self.rng,
-                )?;
+                if ips_match(src.ip(), self.target_ip) {
+                    self.last_timing_peer = Some(src);
+                    self.protocol.handle_input(
+                        wake_ns,
+                        ProtocolInput::UdpDatagram {
+                            channel: ChannelId::TimingUdp,
+                            src_port: src.port(),
+                            data: &self.rx_timing_udp_buf[..n],
+                        },
+                        &mut self.rng,
+                    )?;
+                }
             }
             InnerWake::TimingUdpRecv(Err(_)) => {}
             InnerWake::AudioControlUdpRecv(Ok((n, src))) => {
-                self.last_audio_ctrl_peer = Some(src);
-                self.protocol.handle_input(
-                    wake_ns,
-                    ProtocolInput::UdpDatagram {
-                        channel: ChannelId::AudioControlUdp,
-                        src_port: src.port(),
-                        data: &self.rx_udp_buf[..n],
-                    },
-                    &mut self.rng,
-                )?;
+                if ips_match(src.ip(), self.target_ip) {
+                    self.last_audio_ctrl_peer = Some(src);
+                    self.protocol.handle_input(
+                        wake_ns,
+                        ProtocolInput::UdpDatagram {
+                            channel: ChannelId::AudioControlUdp,
+                            src_port: src.port(),
+                            data: &self.rx_udp_buf[..n],
+                        },
+                        &mut self.rng,
+                    )?;
+                }
             }
             InnerWake::AudioControlUdpRecv(Err(_)) => {}
         }
@@ -1400,7 +1409,11 @@ impl<P: SansIoProtocol, R: RngSource> TokioAirPlay2Client<P, R> {
             ChannelId::AudioControlUdp => {
                 let dest = self
                     .last_audio_ctrl_peer
-                    .filter(|p| p.port() == port && p.is_ipv6() == self.target_ip.is_ipv6())
+                    .filter(|p| {
+                        p.port() == port
+                            && p.is_ipv6() == self.target_ip.is_ipv6()
+                            && ips_match(p.ip(), self.target_ip)
+                    })
                     .unwrap_or_else(|| SocketAddr::new(self.target_ip, port));
                 if self.audio_control_udp.is_none() {
                     self.audio_control_udp = Some(self.bind_qos_udp_socket().await?);
@@ -1413,7 +1426,11 @@ impl<P: SansIoProtocol, R: RngSource> TokioAirPlay2Client<P, R> {
             ChannelId::TimingUdp => {
                 let dest = self
                     .last_timing_peer
-                    .filter(|p| p.port() == port && p.is_ipv6() == self.target_ip.is_ipv6())
+                    .filter(|p| {
+                        p.port() == port
+                            && p.is_ipv6() == self.target_ip.is_ipv6()
+                            && ips_match(p.ip(), self.target_ip)
+                    })
                     .unwrap_or_else(|| SocketAddr::new(self.target_ip, port));
                 if self.timing_udp.is_none() {
                     self.timing_udp = Some(self.bind_qos_udp_socket().await?);
@@ -2781,5 +2798,169 @@ mod tests {
             budget.next_deadline(t_near_end, true),
             (t_near_end + Duration::from_secs(1), false)
         );
+    }
+
+    #[tokio::test]
+    async fn test_tokio_client_drops_spoofed_udp_and_validates_target_ip_in_send_udp() {
+        use std::net::Ipv6Addr;
+
+        struct UdpCaptureProtocol {
+            bound_timing_port: Option<u16>,
+            bound_audio_ctrl_port: Option<u16>,
+            received: Vec<(ChannelId, u16, Vec<u8>)>,
+            out: VecDeque<ProtocolOutput>,
+        }
+
+        impl UdpCaptureProtocol {
+            fn new() -> Self {
+                let mut out = VecDeque::new();
+                out.push_back(ProtocolOutput::BindUdp {
+                    channel: ChannelId::TimingUdp,
+                });
+                out.push_back(ProtocolOutput::BindUdp {
+                    channel: ChannelId::AudioControlUdp,
+                });
+                Self {
+                    bound_timing_port: None,
+                    bound_audio_ctrl_port: None,
+                    received: Vec::new(),
+                    out,
+                }
+            }
+        }
+
+        impl SansIoProtocol for UdpCaptureProtocol {
+            fn handle_input(
+                &mut self,
+                _now_ns: TimestampNs,
+                input: ProtocolInput<'_>,
+                _rng: &mut dyn RngSource,
+            ) -> Result<(), CoreError> {
+                match input {
+                    ProtocolInput::UdpBound {
+                        channel: ChannelId::TimingUdp,
+                        local_port,
+                    } => self.bound_timing_port = Some(local_port),
+                    ProtocolInput::UdpBound {
+                        channel: ChannelId::AudioControlUdp,
+                        local_port,
+                    } => self.bound_audio_ctrl_port = Some(local_port),
+                    ProtocolInput::UdpDatagram {
+                        channel,
+                        src_port,
+                        data,
+                    } => {
+                        self.received.push((channel, src_port, data.to_vec()));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+
+            fn poll_output(&mut self) -> Option<ProtocolOutput> {
+                self.out.pop_front()
+            }
+
+            fn poll_timeout(&self) -> Option<TimestampNs> {
+                None
+            }
+
+            fn handle_timeout(
+                &mut self,
+                _now_ns: TimestampNs,
+                _rng: &mut dyn RngSource,
+            ) -> Result<(), CoreError> {
+                Ok(())
+            }
+        }
+
+        // Verify IPv4-mapped IPv6 canonicalization cleanly matches equivalent IPv4 and rejects others.
+        let target_v4 = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+        let mapped_match = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xFFFF, 0x7F00, 0x0002));
+        let mapped_spoof = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xFFFF, 0x7F00, 0x0001));
+        assert!(ips_match(mapped_match, target_v4));
+        assert!(!ips_match(mapped_spoof, target_v4));
+
+        let mut client = TokioAirPlay2Client::new(target_v4, UdpCaptureProtocol::new());
+        let _ = client.flush_outputs().await.expect("bind udp sockets");
+        let timing_port = client.protocol().bound_timing_port.expect("timing port");
+        let audio_ctrl_port = client
+            .protocol()
+            .bound_audio_ctrl_port
+            .expect("audio ctrl port");
+
+        let spoof_sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind spoof");
+        let auth_sock = UdpSocket::bind("127.0.0.2:0").await.expect("bind auth");
+        let auth_port = auth_sock.local_addr().expect("auth addr").port();
+
+        // Send spoofed datagrams from 127.0.0.1 to both TimingUdp and AudioControlUdp
+        spoof_sock
+            .send_to(
+                b"spoof-timing",
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), timing_port),
+            )
+            .await
+            .expect("send spoof timing");
+        spoof_sock
+            .send_to(
+                b"spoof-ctrl",
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), audio_ctrl_port),
+            )
+            .await
+            .expect("send spoof ctrl");
+
+        // Drive two steps; spoofed packets must be dropped before updating peers or calling protocol
+        client.step().await.expect("step 1");
+        client.step().await.expect("step 2");
+        assert!(
+            client.last_timing_peer.is_none(),
+            "spoofed TimingUdp packet must not hijack last_timing_peer"
+        );
+        assert!(
+            client.last_audio_ctrl_peer.is_none(),
+            "spoofed AudioControlUdp packet must not hijack last_audio_ctrl_peer"
+        );
+        assert!(
+            client.protocol().received.is_empty(),
+            "spoofed UDP packets must never reach protocol.handle_input"
+        );
+
+        // Send legitimate datagrams from authorized target_ip (127.0.0.2)
+        auth_sock
+            .send_to(b"legit-timing", SocketAddr::new(target_v4, timing_port))
+            .await
+            .expect("send legit timing");
+        auth_sock
+            .send_to(b"legit-ctrl", SocketAddr::new(target_v4, audio_ctrl_port))
+            .await
+            .expect("send legit ctrl");
+        client.step().await.expect("step 3");
+        client.step().await.expect("step 4");
+        assert_eq!(
+            client.last_timing_peer,
+            Some(SocketAddr::new(target_v4, auth_port))
+        );
+        assert_eq!(
+            client.last_audio_ctrl_peer,
+            Some(SocketAddr::new(target_v4, auth_port))
+        );
+        assert_eq!(client.protocol().received.len(), 2);
+
+        // Even if last_*_peer were somehow poisoned to a foreign IP, send_udp_bytes must refuse it
+        // and send only to self.target_ip.
+        let spoof_port = spoof_sock.local_addr().expect("spoof addr").port();
+        client.last_audio_ctrl_peer =
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), auth_port));
+        client
+            .send_udp_bytes(ChannelId::AudioControlUdp, auth_port, b"safe-reply")
+            .await
+            .expect("send_udp_bytes");
+        let mut rx = [0u8; 32];
+        let (n, _) = timeout(Duration::from_millis(500), auth_sock.recv_from(&mut rx))
+            .await
+            .expect("authorized target must receive send_udp_bytes")
+            .expect("recv");
+        assert_eq!(&rx[..n], b"safe-reply");
+        let _ = spoof_port;
     }
 }

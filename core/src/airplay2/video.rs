@@ -15,6 +15,7 @@ use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use sha2::{Digest, Sha512};
+use zeroize::Zeroize;
 
 use crate::airplay2::hap::hkdf_sha512_32;
 use crate::airplay2::ptp::TimingClock;
@@ -235,15 +236,17 @@ impl VideoEncryptor {
         match mode {
             MirrorCipherMode::HapDataStreamChaCha => {
                 let salt = format!("DataStream-Salt{conn_id_str}");
-                let chacha_key = hkdf_sha512_32(
+                let mut chacha_key = hkdf_sha512_32(
                     shared_secret,
                     salt.as_bytes(),
                     b"DataStream-Output-Encryption-Key",
                 )?;
+                let aead = ChaCha20Poly1305::new(Key::from_slice(&chacha_key));
+                chacha_key.zeroize();
                 Ok(Self {
                     mode,
                     state: VideoCipherState::ChaCha {
-                        aead: ChaCha20Poly1305::new(Key::from_slice(&chacha_key)),
+                        aead,
                         frame_nonce: 0,
                     },
                 })
@@ -251,7 +254,7 @@ impl VideoEncryptor {
             MirrorCipherMode::Aes128CtrStreamKey16
             | MirrorCipherMode::Aes128CtrStreamKey32
             | MirrorCipherMode::Aes128CtrEaZero16 => {
-                let key_material: Vec<u8> = match mode {
+                let mut key_material: Vec<u8> = match mode {
                     MirrorCipherMode::Aes128CtrStreamKey16 => shared_secret[..16].to_vec(),
                     MirrorCipherMode::Aes128CtrStreamKey32 => shared_secret.to_vec(),
                     MirrorCipherMode::Aes128CtrEaZero16 => {
@@ -274,6 +277,7 @@ impl VideoEncryptor {
                 ivh.update(conn_id_str.as_bytes());
                 ivh.update(&key_material);
                 let iv_digest = ivh.finalize();
+                key_material.zeroize();
 
                 let mut aes_key = [0u8; 16];
                 let mut aes_iv = [0u8; 16];
@@ -281,6 +285,8 @@ impl VideoEncryptor {
                 aes_iv.copy_from_slice(&iv_digest[..16]);
 
                 let ctr = Box::new(Aes128Ctr::new(&aes_key.into(), &aes_iv.into()));
+                aes_key.zeroize();
+                aes_iv.zeroize();
                 Ok(Self {
                     mode,
                     state: VideoCipherState::AesCtr {
@@ -1047,13 +1053,17 @@ pub const VIDEO_CIPHER_PROBE_TIMEOUT_NS: TimestampNs = 120_000_000;
 /// an orphaned `CodecData` call from stamping a much-later `IDR` seconds in the past.
 pub const CODEC_DATA_PAIRING_WINDOW_NS: TimestampNs = 500_000_000;
 
-/// Hardware-verified priority order for `streamType = 110` video cipher probing.
-pub const CIPHER_PROBE_ORDER: [MirrorCipherMode; 5] = [
+/// Hardware-verified priority order for `streamType = 110` encrypted video cipher probing.
+///
+/// [`MirrorCipherMode::Unencrypted`] is intentionally excluded so an active LAN MitM injecting
+/// forged TCP `RST`s on `videoDataPort` can never silently downgrade screen mirroring to plaintext.
+/// Plaintext video is permitted only when explicitly requested via
+/// `preferred_video_cipher = Some(MirrorCipherMode::Unencrypted)`.
+pub const CIPHER_PROBE_ORDER: [MirrorCipherMode; 4] = [
     MirrorCipherMode::HapDataStreamChaCha,
     MirrorCipherMode::Aes128CtrStreamKey16,
     MirrorCipherMode::Aes128CtrEaZero16,
     MirrorCipherMode::Aes128CtrStreamKey32,
-    MirrorCipherMode::Unencrypted,
 ];
 
 /// State of the `sans-I/O` [`VideoChannelMachine`].
@@ -1113,6 +1123,12 @@ pub struct VideoChannelMachine {
     out_queue: VecDeque<ProtocolOutput>,
     reprobe_requested: bool,
     ready_notified: bool,
+}
+
+impl Drop for VideoChannelMachine {
+    fn drop(&mut self) {
+        self.shared_secret.zeroize();
+    }
 }
 
 impl VideoChannelMachine {
@@ -2985,6 +3001,103 @@ mod tests {
         assert!(
             !is_valid_avcc_access_unit(&single_ab_p),
             "single-NALU 3-byte Annex-B P-slice of exact colliding length must be rejected by forbidden_zero_bit"
+        );
+    }
+
+    #[test]
+    fn test_video_cipher_probe_never_downgrades_to_plaintext_on_mitm_rsts() {
+        use crate::sans_io::DeterministicRng;
+
+        assert_eq!(CIPHER_PROBE_ORDER.len(), 4);
+        assert!(
+            !CIPHER_PROBE_ORDER.contains(&MirrorCipherMode::Unencrypted),
+            "CIPHER_PROBE_ORDER must never contain MirrorCipherMode::Unencrypted"
+        );
+
+        let clock = Arc::new(TimingClock::new(0, 0));
+        let mut rng = DeterministicRng::new(0x5EED_B10C);
+        let mut machine = VideoChannelMachine::new(
+            Arc::clone(&clock),
+            vec![0xAB; 32],
+            None, // Default auto-probe
+            1280,
+            720,
+        );
+
+        let mut attempted = Vec::new();
+        for attempt_idx in 0..4usize {
+            let now_ns = (attempt_idx as u64 + 1) * 1_000_000_000;
+            machine
+                .begin_attempt(7100 + attempt_idx as u16, 100 + attempt_idx as u64)
+                .expect("begin encrypted probe attempt");
+            let mode = machine.active_cipher().expect("active cipher");
+            assert_ne!(
+                mode,
+                MirrorCipherMode::Unencrypted,
+                "default video probe must never select Unencrypted"
+            );
+            attempted.push(mode);
+
+            machine
+                .handle_input(
+                    now_ns,
+                    ProtocolInput::TcpConnected {
+                        channel: ChannelId::VideoTcp,
+                        local_ip: None,
+                    },
+                    &mut rng,
+                )
+                .expect("connected");
+            while machine.poll_output().is_some() {}
+
+            let rst_res = machine.handle_input(
+                now_ns + 5_000_000,
+                ProtocolInput::TcpClosed {
+                    channel: ChannelId::VideoTcp,
+                },
+                &mut rng,
+            );
+            if attempt_idx < 3 {
+                rst_res.expect("probe advances to next encrypted cipher");
+                assert!(machine.take_reprobe_requested());
+                assert_ne!(machine.active_cipher(), Some(MirrorCipherMode::Unencrypted));
+            } else {
+                assert!(
+                    matches!(rst_res, Err(CoreError::Network(_))),
+                    "exhausting all 4 encrypted modes must fail instead of falling back to plaintext"
+                );
+                assert_eq!(machine.state(), VideoChannelState::Closed);
+                assert!(!machine.take_reprobe_requested());
+            }
+        }
+        assert_eq!(attempted.as_slice(), &CIPHER_PROBE_ORDER);
+
+        // Explicit diagnostic opt-in (`Some(MirrorCipherMode::Unencrypted)`) still works.
+        let mut explicit_plain = VideoChannelMachine::new(
+            clock,
+            vec![0xAB; 32],
+            Some(MirrorCipherMode::Unencrypted),
+            1280,
+            720,
+        );
+        explicit_plain
+            .begin_attempt(7200, 999)
+            .expect("explicit unencrypted begin");
+        explicit_plain
+            .handle_input(
+                10_000_000,
+                ProtocolInput::TcpConnected {
+                    channel: ChannelId::VideoTcp,
+                    local_ip: None,
+                },
+                &mut rng,
+            )
+            .expect("explicit unencrypted ready");
+        assert_eq!(
+            explicit_plain.state(),
+            VideoChannelState::Ready {
+                mode: MirrorCipherMode::Unencrypted
+            }
         );
     }
 }

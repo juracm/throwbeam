@@ -25,6 +25,10 @@ use crate::sans_io::{TimestampNs, TimingMode, TimingProtocolPreference};
 
 /// Default periodic outbound NTP `0xD2` timing probe interval (`3.0 s` in nanoseconds).
 pub const NTP_TIMING_PROBE_INTERVAL_NS: TimestampNs = 3_000_000_000;
+/// Maximum queued outbound UDP datagrams buffered in [`NtpTimingMachine`].
+pub const MAX_NTP_OUT_QUEUE: usize = 64;
+/// Maximum inbound `0xD2`/`0x52` NTP timing responses emitted per second per responder.
+pub const MAX_NTP_RESPONSES_PER_SEC: u32 = 32;
 
 /// Active AirPlay 2 clock synchronization transport protocol for UI, CLI, and diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -166,10 +170,16 @@ impl NtpTimingPacket {
 
     /// Decodes a 32-byte AirPlay 2 NTP timing request (`0xD2`/`0x52`) or response (`0xD3`/`0x53`).
     pub fn unpack(data: &[u8]) -> Result<Self, CoreError> {
-        if data.len() < NTP_TIMING_PACKET_LEN {
+        if data.len() != NTP_TIMING_PACKET_LEN {
             return Err(CoreError::ProtocolParse(format!(
-                "NTP timing packet too short: {} bytes (expected {NTP_TIMING_PACKET_LEN})",
+                "invalid NTP timing packet length: {} bytes (expected exact {NTP_TIMING_PACKET_LEN})",
                 data.len()
+            )));
+        }
+        if (data[0] & 0xC0) != 0x80 {
+            return Err(CoreError::ProtocolParse(format!(
+                "invalid NTP timing RTP version byte 0x{:02x} (expected version 2)",
+                data[0]
             )));
         }
         let pt = data[1];
@@ -264,6 +274,8 @@ pub struct NtpTimingMachine {
     last_sent_t1: Option<u64>,
     last_sample: Option<NtpClockSample>,
     min_rtt_ns: Option<u64>,
+    resp_window_start_ns: Option<TimestampNs>,
+    resp_in_window: u32,
     out_queue: VecDeque<(u16, Vec<u8>)>,
 }
 
@@ -283,6 +295,8 @@ impl NtpTimingMachine {
             last_sent_t1: None,
             last_sample: None,
             min_rtt_ns: None,
+            resp_window_start_ns: None,
+            resp_in_window: 0,
             out_queue: VecDeque::new(),
         }
     }
@@ -314,7 +328,7 @@ impl NtpTimingMachine {
 
     /// Queues a single outbound `0xD2` timing request to `target_port`.
     pub fn queue_probe(&mut self, now_ns: TimestampNs, target_port: u16) {
-        if target_port == 0 {
+        if target_port == 0 || self.out_queue.len() >= MAX_NTP_OUT_QUEUE {
             return;
         }
         let seq = self.next_sequence;
@@ -328,7 +342,8 @@ impl NtpTimingMachine {
 
     /// Processes an inbound UDP datagram received on `TimingUdp`.
     ///
-    /// - On `0xD2`/`0x52` request: queues a strictly monotonic `0xD3` reply to `src_port`.
+    /// - On `0xD2`/`0x52` request: queues a strictly monotonic `0xD3` reply to `src_port`
+    ///   (subject to [`MAX_NTP_RESPONSES_PER_SEC`] and [`MAX_NTP_OUT_QUEUE`]).
     /// - On `0xD3`/`0x53` response: computes and records the RFC 5905 [`NtpClockSample`].
     pub fn handle_datagram(
         &mut self,
@@ -339,6 +354,18 @@ impl NtpTimingMachine {
         let parsed = NtpTimingPacket::unpack(data)?;
         if parsed.is_request() {
             self.requests_received = self.requests_received.saturating_add(1);
+            let reset_window = self
+                .resp_window_start_ns
+                .is_none_or(|start| now_ns.saturating_sub(start) >= 1_000_000_000);
+            if reset_window {
+                self.resp_window_start_ns = Some(now_ns);
+                self.resp_in_window = 0;
+            }
+            if self.resp_in_window >= MAX_NTP_RESPONSES_PER_SEC
+                || self.out_queue.len() >= MAX_NTP_OUT_QUEUE
+            {
+                return Ok(None);
+            }
             let rx_ntp = self.clock.now_ntp_compact_at(now_ns);
             let tx_ntp = self
                 .clock
@@ -351,6 +378,7 @@ impl NtpTimingMachine {
                     self.remote_timing_port
                 };
                 if target > 0 {
+                    self.resp_in_window = self.resp_in_window.saturating_add(1);
                     self.responses_sent = self.responses_sent.saturating_add(1);
                     self.out_queue.push_back((target, reply.to_vec()));
                 }
@@ -435,7 +463,7 @@ impl NtpTimingMachine {
 }
 
 #[inline]
-fn canonical_ip(ip: IpAddr) -> IpAddr {
+pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => {
             let segs = v6.segments();
@@ -452,7 +480,7 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
 }
 
 #[inline]
-fn ips_match(a: IpAddr, b: IpAddr) -> bool {
+pub(crate) fn ips_match(a: IpAddr, b: IpAddr) -> bool {
     canonical_ip(a) == canonical_ip(b)
 }
 
@@ -550,6 +578,8 @@ impl NtpTimingUdpLoop {
                 let probe_interval = Duration::from_nanos(NTP_TIMING_PROBE_INTERVAL_NS);
                 let mut next_probe = Instant::now() + probe_interval;
                 let mut seq = PTP_SYNC_FIRST_SEQ_WORD;
+                let mut resp_window_start = Instant::now();
+                let mut resp_in_window: u32 = 0;
 
                 while !stop_bg.load(Ordering::Acquire) {
                     if Instant::now() >= next_probe {
@@ -573,8 +603,25 @@ impl NtpTimingUdpLoop {
                     }
 
                     match socket.recv_from(&mut buf) {
-                        Ok((n, src)) if n >= NTP_TIMING_PACKET_LEN => {
+                        Ok((n, src)) if n == NTP_TIMING_PACKET_LEN && (buf[0] & 0xC0) == 0x80 => {
+                            let expected_remote =
+                                *remote_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            let remote_ip_ok =
+                                expected_remote.is_none_or(|r| ips_match(src.ip(), r.ip()));
+                            if !remote_ip_ok {
+                                continue;
+                            }
                             if matches!(buf[1], NTP_TIMING_REQ_PAYLOAD_TYPE | 0x52) {
+                                let now_inst = Instant::now();
+                                if now_inst.saturating_duration_since(resp_window_start)
+                                    >= Duration::from_secs(1)
+                                {
+                                    resp_window_start = now_inst;
+                                    resp_in_window = 0;
+                                }
+                                if resp_in_window >= MAX_NTP_RESPONSES_PER_SEC {
+                                    continue;
+                                }
                                 let rx_ntp = clock_bg.now_ntp_compact();
                                 let tx_ntp =
                                     clock_bg.now_ntp_compact().max(rx_ntp.saturating_add(1));
@@ -582,17 +629,13 @@ impl NtpTimingUdpLoop {
                                     pack_ntp_timing_response(&buf[..n], rx_ntp, tx_ntp)
                                 {
                                     if socket.send_to(&reply, src).is_ok() {
+                                        resp_in_window = resp_in_window.saturating_add(1);
                                         resp_sent_bg.fetch_add(1, Ordering::AcqRel);
                                     }
                                 }
                             } else if matches!(buf[1], NTP_TIMING_RESP_PAYLOAD_TYPE | 0x53) {
                                 if let Ok(pkt) = NtpTimingPacket::unpack(&buf[..n]) {
-                                    let expected_remote =
-                                        *remote_bg.lock().unwrap_or_else(|e| e.into_inner());
-                                    let remote_ip_ok =
-                                        expected_remote.is_none_or(|r| ips_match(src.ip(), r.ip()));
-                                    let matched_probe = if remote_ip_ok
-                                        && pkt.receive_ntp > 0
+                                    let matched_probe = if pkt.receive_ntp > 0
                                         && pkt.transmit_ntp > 0
                                     {
                                         let mut guard =
@@ -1055,5 +1098,107 @@ mod tests {
             elapsed >= Duration::from_millis(25),
             "socket returned in {elapsed:?}; O_NONBLOCK was not cleared by start_with_socket"
         );
+    }
+
+    #[test]
+    fn test_ntp_packet_strict_length_version_and_machine_rate_and_queue_caps() {
+        let valid = NtpTimingPacket::pack_request(7, 0xE800_0001_0000_0000);
+        assert!(NtpTimingPacket::unpack(&valid).is_ok());
+
+        // Reject trailing bytes (len != 32)
+        let mut oversized = valid.to_vec();
+        oversized.push(0xAA);
+        assert!(matches!(
+            NtpTimingPacket::unpack(&oversized),
+            Err(CoreError::ProtocolParse(_))
+        ));
+
+        // Reject non-RTP-v2 version bits ((data[0] & 0xC0) != 0x80)
+        for bad_v in [0x00u8, 0x40, 0xC0] {
+            let mut bad = valid;
+            bad[0] = bad_v;
+            assert!(
+                matches!(
+                    NtpTimingPacket::unpack(&bad),
+                    Err(CoreError::ProtocolParse(_))
+                ),
+                "version byte 0x{bad_v:02x} must be rejected"
+            );
+        }
+
+        // Per-second rate cap on inbound 0xD2 requests in NtpTimingMachine
+        let clock = Arc::new(TimingClock::new(0, 0));
+        clock.set_sender_master(true);
+        let mut m = NtpTimingMachine::new(Arc::clone(&clock), 55_000);
+        for i in 0..80u64 {
+            m.handle_datagram(1_000_000_000 + i * 1_000_000, 55_000, &valid)
+                .expect("handle valid 0xD2");
+        }
+        assert_eq!(m.requests_received(), 80);
+        assert_eq!(
+            m.responses_sent(),
+            u64::from(MAX_NTP_RESPONSES_PER_SEC),
+            "single-second 0xD2 flood must cap responses at MAX_NTP_RESPONSES_PER_SEC"
+        );
+
+        // Queue cap across multiple seconds without draining poll_datagram()
+        for sec in 2..8u64 {
+            for i in 0..40u64 {
+                m.handle_datagram(sec * 1_000_000_000 + i * 1_000_000, 55_000, &valid)
+                    .expect("handle 0xD2 across seconds");
+            }
+        }
+        let mut drained = 0usize;
+        while m.poll_datagram().is_some() {
+            drained += 1;
+        }
+        assert_eq!(
+            drained, MAX_NTP_OUT_QUEUE,
+            "NtpTimingMachine::out_queue must never exceed MAX_NTP_OUT_QUEUE (64)"
+        );
+    }
+
+    #[test]
+    fn test_ntp_udp_loop_drops_spoofed_peer_requests_and_rate_limits() {
+        let clock = Arc::new(TimingClock::new(0, 0));
+        clock.set_sender_master(true);
+
+        let authorized_peer = UdpSocket::bind("127.0.0.2:0").expect("bind 127.0.0.2");
+        let auth_addr = authorized_peer.local_addr().expect("auth addr");
+        authorized_peer
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .expect("timeout");
+
+        let spoofed_peer = UdpSocket::bind("127.0.0.1:0").expect("bind 127.0.0.1");
+        spoofed_peer
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .expect("timeout");
+
+        let mut loop_hdl =
+            NtpTimingUdpLoop::bind_and_start(false, Some(auth_addr), Arc::clone(&clock))
+                .expect("start ntp udp loop");
+        let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), loop_hdl.local_port());
+        let req = NtpTimingPacket::pack_request(7, 0xE800_0010_0000_0000);
+
+        // Spoofed 127.0.0.1 request must be dropped silently
+        spoofed_peer.send_to(&req, target).expect("send spoofed");
+        let mut rx = [0u8; 64];
+        assert!(
+            spoofed_peer.recv_from(&mut rx).is_err(),
+            "spoofed peer must never receive an 0xD3 reply"
+        );
+        assert_eq!(loop_hdl.responses_sent(), 0);
+
+        // Flood from authorized 127.0.0.2 must be rate-limited at MAX_NTP_RESPONSES_PER_SEC
+        for _ in 0..60 {
+            let _ = authorized_peer.send_to(&req, target);
+        }
+        let mut received = 0usize;
+        while authorized_peer.recv_from(&mut rx).is_ok() {
+            received += 1;
+        }
+        assert!(received >= 1 && received <= MAX_NTP_RESPONSES_PER_SEC as usize);
+        assert!(loop_hdl.responses_sent() <= u64::from(MAX_NTP_RESPONSES_PER_SEC));
+        loop_hdl.stop();
     }
 }
