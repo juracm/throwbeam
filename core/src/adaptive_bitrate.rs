@@ -527,7 +527,7 @@ impl AdaptiveBitrateController {
             .rtt_us
             .unwrap_or(0)
             .max(sample.transport.avg_write_latency_us);
-        if eff_latency_us > 0 {
+        if eff_latency_us > 0 && eff_latency_us < self.config.moderate_latency_us {
             self.baseline_rtt_us = Some(eff_latency_us);
         }
     }
@@ -736,8 +736,8 @@ impl AdaptiveBitrateController {
         let spike_detected = self.baseline_rtt_us.is_some_and(|base| {
             base > 0
                 && eff_latency_us >= self.config.mild_latency_us
-                && eff_latency_us.saturating_mul(1_000)
-                    >= base.saturating_mul(u64::from(self.config.rtt_spike_permille))
+                && u128::from(eff_latency_us).saturating_mul(1_000)
+                    >= u128::from(base).saturating_mul(u128::from(self.config.rtt_spike_permille))
         });
 
         let level = if eff_latency_us >= self.config.severe_latency_us {
@@ -759,9 +759,19 @@ impl AdaptiveBitrateController {
             }
             Some(base) => {
                 if eff_latency_us <= base {
-                    self.baseline_rtt_us = Some((base.saturating_mul(3) + eff_latency_us) / 4);
+                    let updated = (u128::from(base)
+                        .saturating_mul(3)
+                        .saturating_add(u128::from(eff_latency_us))
+                        / 4)
+                    .min(u128::from(u64::MAX)) as u64;
+                    self.baseline_rtt_us = Some(updated);
                 } else if eff_latency_us < self.config.moderate_latency_us && !spike_detected {
-                    self.baseline_rtt_us = Some((base.saturating_mul(15) + eff_latency_us) / 16);
+                    let updated = (u128::from(base)
+                        .saturating_mul(15)
+                        .saturating_add(u128::from(eff_latency_us))
+                        / 16)
+                        .min(u128::from(u64::MAX)) as u64;
+                    self.baseline_rtt_us = Some(updated);
                 }
             }
         }
@@ -770,6 +780,11 @@ impl AdaptiveBitrateController {
     }
 
     fn classify_loss(&self, sample: &AdaptiveBitrateSample) -> CongestionLevel {
+        // Minimum packet denominator used for loss-ratio classification so high-frequency polling
+        // (e.g. 4 Hz ~31 audio packets/tick) or stream resume cannot amplify 1-2 NACKs into a
+        // false Severe ratio.
+        const MIN_LOSS_RATIO_DENOMINATOR_PKTS: u64 = 50;
+
         let delta_audio_pkts = sample
             .transport
             .audio_packets_sent
@@ -786,15 +801,24 @@ impl AdaptiveBitrateController {
         if delta_loss == 0 {
             return CongestionLevel::None;
         }
+        // An isolated single audio NACK is always a hold-band (Mild) event regardless of polling
+        // cadence or low packet count, never triggering Moderate/Severe bitrate drops.
+        if delta_loss == 1 {
+            return CongestionLevel::Mild;
+        }
 
         if delta_audio_pkts > 0 {
+            let effective_pkts = delta_audio_pkts.max(MIN_LOSS_RATIO_DENOMINATOR_PKTS);
             let loss_permille = delta_loss
                 .saturating_mul(1_000)
-                .checked_div(delta_audio_pkts)
+                .checked_div(effective_pkts)
                 .unwrap_or(0);
-            if loss_permille >= u64::from(self.config.severe_loss_permille) || delta_loss >= 8 {
+            if (delta_loss >= 3 && loss_permille >= u64::from(self.config.severe_loss_permille))
+                || delta_loss >= 8
+            {
                 CongestionLevel::Severe
-            } else if loss_permille >= u64::from(self.config.moderate_loss_permille)
+            } else if (delta_loss >= 2
+                && loss_permille >= u64::from(self.config.moderate_loss_permille))
                 || delta_loss >= 3
             {
                 CongestionLevel::Moderate
@@ -803,10 +827,8 @@ impl AdaptiveBitrateController {
             }
         } else if delta_loss >= 5 {
             CongestionLevel::Severe
-        } else if delta_loss >= 2 {
-            CongestionLevel::Moderate
         } else {
-            CongestionLevel::Mild
+            CongestionLevel::Moderate
         }
     }
 
@@ -824,7 +846,8 @@ impl AdaptiveBitrateController {
 
         let queue_level = if sample.send_queue_capacity > 0 {
             let pct = (u64::from(sample.send_queue_depth).saturating_mul(100)
-                / u64::from(sample.send_queue_capacity)) as u32;
+                / u64::from(sample.send_queue_capacity))
+            .min(100) as u32;
             if pct >= self.config.severe_queue_pct {
                 CongestionLevel::Severe
             } else if pct >= self.config.moderate_queue_pct {
@@ -1340,5 +1363,129 @@ mod tests {
         next.transport.audio_packets_sent += 125;
         assert_eq!(mid_stream.observe(101 * SEC, &next), None);
         assert_eq!(mid_stream.congestion_level(), CongestionLevel::None);
+    }
+
+    #[test]
+    fn test_single_isolated_nack_at_4hz_and_low_packet_counts_stays_mild() {
+        const TICK_4HZ: u64 = 250_000_000;
+
+        // Across low packet counts (resume/startup) and 4 Hz polling (~31 pkts @ 44.1 kHz),
+        // an isolated single NACK (delta_loss == 1) must ALWAYS classify as Mild and never drop bitrate.
+        for delta_pkts in [0u64, 1, 5, 10, 20, 31, 34, 49, 50, 125] {
+            let mut abr = AdaptiveBitrateController::new(StreamQualityPreset::Auto);
+            let initial = abr.current_bitrate_bps();
+            let base = healthy_sample(1);
+            assert_eq!(abr.observe(TICK_4HZ, &base), None);
+
+            let mut one_nack = base;
+            one_nack.transport.audio_packets_sent += delta_pkts;
+            one_nack.transport.audio_nacks_received += 1;
+            assert_eq!(
+                abr.observe(2 * TICK_4HZ, &one_nack),
+                None,
+                "single NACK with delta_audio_pkts={delta_pkts} must not step down"
+            );
+            assert_eq!(
+                abr.congestion_level(),
+                CongestionLevel::Mild,
+                "single NACK with delta_audio_pkts={delta_pkts} must classify as Mild"
+            );
+            assert_eq!(abr.current_bitrate_bps(), initial);
+            assert_eq!(abr.adjustments_count(), 0);
+        }
+
+        // At 4 Hz polling (31 pkts/tick): 2 NACKs classify as Moderate (absorbed by hysteresis on a
+        // single tick, never Severe), while >= 3 NACKs (60 permille over 50-pkt floor) classify as Severe.
+        let mut abr = AdaptiveBitrateController::new(StreamQualityPreset::Auto);
+        let initial = abr.current_bitrate_bps();
+        let mut sample = healthy_sample(1);
+        assert_eq!(abr.observe(TICK_4HZ, &sample), None);
+
+        sample.transport.audio_packets_sent += 31;
+        sample.transport.audio_nacks_received += 2;
+        assert_eq!(
+            abr.observe(2 * TICK_4HZ, &sample),
+            None,
+            "isolated 2-NACK tick at 4 Hz must be Moderate (held by 2-sample hysteresis), not Severe"
+        );
+        assert_eq!(abr.congestion_level(), CongestionLevel::Moderate);
+        assert_eq!(abr.current_bitrate_bps(), initial);
+
+        // Next 4 Hz tick with 3 NACKs meets delta_loss >= 3 & >= severe_loss_permille -> Severe drop
+        sample.transport.audio_packets_sent += 31;
+        sample.transport.audio_nacks_received += 3;
+        let dropped = abr
+            .observe(3 * TICK_4HZ, &sample)
+            .expect("3 NACKs in one 4 Hz tick must trigger Severe step-down");
+        assert!(dropped < initial);
+        assert_eq!(abr.congestion_level(), CongestionLevel::Severe);
+    }
+
+    #[test]
+    fn test_sync_baseline_corrupted_rtt_saturating_ewma_and_queue_pct_clamp() {
+        // 1. sync_baseline must ignore corrupted/congested RTT >= moderate_latency_us so it cannot
+        //    poison baseline_rtt_us or cause overflow in subsequent classify_latency calls.
+        let mut abr = AdaptiveBitrateController::new(StreamQualityPreset::Auto);
+        let mut corrupted = healthy_sample(1);
+        corrupted.rtt_us = Some(u64::MAX);
+        corrupted.transport.avg_write_latency_us = u64::MAX;
+        abr.sync_baseline(SEC, &corrupted);
+        assert_eq!(
+            abr.baseline_rtt_us, None,
+            "sync_baseline must not seed baseline_rtt_us from RTT >= moderate_latency_us"
+        );
+
+        // Subsequent healthy RTT seeds a clean baseline and huge RTT still classifies Severe safely.
+        let mut ok = healthy_sample(2);
+        ok.rtt_us = Some(10_000);
+        ok.transport.avg_write_latency_us = 10_000;
+        assert_eq!(abr.observe(2 * SEC, &ok), None);
+        assert_eq!(abr.baseline_rtt_us, Some(10_000));
+
+        let mut huge = healthy_sample(4);
+        huge.rtt_us = Some(u64::MAX);
+        let dropped = abr
+            .observe(4 * SEC, &huge)
+            .expect("huge corrupted RTT must trigger Severe without panic");
+        assert!(dropped < StreamQualityPreset::Auto.initial_bitrate_bps());
+        assert_eq!(abr.congestion_level(), CongestionLevel::Severe);
+        assert_eq!(abr.baseline_rtt_us, Some(10_000));
+
+        // 2. Even under extreme config where moderate_latency_us == u64::MAX, EWMA arithmetic
+        //    in classify_latency must stay fully saturating with zero debug overflow panic.
+        let extreme_cfg = AdaptiveBitrateConfig {
+            mild_latency_us: u64::MAX - 2,
+            moderate_latency_us: u64::MAX,
+            severe_latency_us: u64::MAX,
+            ..Default::default()
+        };
+        let mut extreme_abr =
+            AdaptiveBitrateController::with_config(StreamQualityPreset::Auto, extreme_cfg);
+        let mut near_max = healthy_sample(1);
+        near_max.rtt_us = Some(u64::MAX - 10);
+        near_max.transport.avg_write_latency_us = u64::MAX - 10;
+        extreme_abr.sync_baseline(SEC, &near_max);
+        assert_eq!(extreme_abr.baseline_rtt_us, Some(u64::MAX - 10));
+
+        // Exercises both EWMA branches (eff <= base and base < eff < moderate_latency_us) near u64::MAX
+        near_max.rtt_us = Some(u64::MAX - 20);
+        near_max.transport.avg_write_latency_us = u64::MAX - 20;
+        let _ = extreme_abr.observe(2 * SEC, &near_max);
+        near_max.rtt_us = Some(u64::MAX - 5);
+        near_max.transport.avg_write_latency_us = u64::MAX - 5;
+        let _ = extreme_abr.observe(3 * SEC, &near_max);
+        assert!(extreme_abr.baseline_rtt_us.is_some());
+
+        // 3. Queue occupancy > 100% (specifically depth = 42_949_673, cap = 1 where depth*100
+        //    would wrap past u32::MAX to 4 if cast without `.min(100)`) must clamp to 100% -> Severe.
+        let mut q_abr = AdaptiveBitrateController::new(StreamQualityPreset::Auto);
+        let mut overflow_q = healthy_sample(1);
+        overflow_q.send_queue_depth = 42_949_673;
+        overflow_q.send_queue_capacity = 1;
+        let q_drop = q_abr
+            .observe(SEC, &overflow_q)
+            .expect("over-capacity queue must clamp to 100% and classify Severe");
+        assert!(q_drop < StreamQualityPreset::Auto.initial_bitrate_bps());
+        assert_eq!(q_abr.congestion_level(), CongestionLevel::Severe);
     }
 }

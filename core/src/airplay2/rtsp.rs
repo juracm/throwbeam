@@ -624,12 +624,14 @@ impl<S: Read + Write> RtspSessionManager<S> {
                     .map(str::trim);
                 let has_ptp_peer_info = dict.contains_key("timingPeerInfo");
                 let has_ptp_peer_list = dict.contains_key("timingPeerList");
-                let receiver_forced_ntp = use_ptp
-                    && self.timing_preference == TimingProtocolPreference::PtpWithNtpFallback
-                    && (resp_timing_proto.is_some_and(|s| s.eq_ignore_ascii_case("ntp"))
-                        || (self.remote_timing_port > 0
-                            && !has_ptp_peer_info
-                            && !has_ptp_peer_list));
+                let receiver_forced_ntp = is_receiver_forced_ntp_downgrade(
+                    use_ptp,
+                    self.timing_preference,
+                    resp_timing_proto,
+                    self.remote_timing_port,
+                    has_ptp_peer_info,
+                    has_ptp_peer_list,
+                );
                 if receiver_forced_ntp {
                     use_ptp = false;
                     self.negotiated_protocol_ptp = false;
@@ -2352,13 +2354,14 @@ impl RtspSignalingMachine {
                             .map(str::trim);
                         let has_ptp_peer_info = dict.contains_key("timingPeerInfo");
                         let has_ptp_peer_list = dict.contains_key("timingPeerList");
-                        let receiver_forced_ntp = effective_ptp
-                            && self.timing_preference
-                                == TimingProtocolPreference::PtpWithNtpFallback
-                            && (resp_timing_proto.is_some_and(|s| s.eq_ignore_ascii_case("ntp"))
-                                || (self.remote_timing_port > 0
-                                    && !has_ptp_peer_info
-                                    && !has_ptp_peer_list));
+                        let receiver_forced_ntp = is_receiver_forced_ntp_downgrade(
+                            effective_ptp,
+                            self.timing_preference,
+                            resp_timing_proto,
+                            self.remote_timing_port,
+                            has_ptp_peer_info,
+                            has_ptp_peer_list,
+                        );
                         if receiver_forced_ntp {
                             effective_ptp = false;
                             self.timing_fallback_reason =
@@ -3088,6 +3091,24 @@ fn next_distinct_positive_u64_with_rng(
         }
     }
     Ok(next)
+}
+
+#[inline]
+fn is_receiver_forced_ntp_downgrade(
+    requested_ptp: bool,
+    timing_preference: TimingProtocolPreference,
+    resp_timing_proto: Option<&str>,
+    remote_timing_port: u16,
+    has_ptp_peer_info: bool,
+    has_ptp_peer_list: bool,
+) -> bool {
+    requested_ptp
+        && timing_preference == TimingProtocolPreference::PtpWithNtpFallback
+        && (resp_timing_proto.is_some_and(|s| s.eq_ignore_ascii_case("ntp"))
+            || (resp_timing_proto.is_none_or(|s| !s.eq_ignore_ascii_case("ptp"))
+                && remote_timing_port > 0
+                && !has_ptp_peer_info
+                && !has_ptp_peer_list))
 }
 
 fn encode_control_setup_plist(
@@ -3994,6 +4015,200 @@ mod tests {
         assert!(punch_buf[4..24].iter().all(|&b| b == 0));
 
         srv.join().expect("join srv");
+        drop(mgr);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_explicit_ptp_response_with_timing_port_and_deferred_clock_id_stays_ptp() {
+        use crate::airplay2::hap::derive_hap_control_keys;
+        use std::net::TcpListener;
+
+        // 1. Direct predicate matrix
+        assert!(!is_receiver_forced_ntp_downgrade(
+            true,
+            TimingProtocolPreference::PtpWithNtpFallback,
+            Some("PTP"),
+            53_500,
+            false,
+            false
+        ));
+        assert!(!is_receiver_forced_ntp_downgrade(
+            true,
+            TimingProtocolPreference::PtpWithNtpFallback,
+            Some("ptp"),
+            53_500,
+            false,
+            false
+        ));
+        assert!(is_receiver_forced_ntp_downgrade(
+            true,
+            TimingProtocolPreference::PtpWithNtpFallback,
+            Some("NTP"),
+            0,
+            false,
+            false
+        ));
+        assert!(is_receiver_forced_ntp_downgrade(
+            true,
+            TimingProtocolPreference::PtpWithNtpFallback,
+            None,
+            53_500,
+            false,
+            false
+        ));
+
+        // 2. Sans-I/O RtspSignalingMachine: explicit "timingProtocol": "PTP" + timingPort > 0
+        //    without timingPeerInfo/timingPeerList (deferred ClockID) must NOT downgrade to NTP.
+        let secret = [0x4Cu8; 32];
+        let (c2s, s2c) = derive_hap_control_keys(&secret).expect("keys");
+        let client_hap = HapCodec::new(&c2s, &s2c);
+        let mut srv_hap = HapCodec::new(&s2c, &c2s);
+        let mut srv_http = HttpByteDecoder::new();
+        let clock = Arc::new(TimingClock::new(0, 0));
+        let mut rng = crate::sans_io::DeterministicRng::new(7);
+
+        let mut rtsp = RtspSignalingMachine::new(
+            client_hap,
+            secret.to_vec(),
+            "02:AA:BB:CC:DD:77",
+            "192.0.2.50:7000",
+            true,
+            Some([192, 0, 2, 70]),
+            Arc::clone(&clock),
+            &mut rng,
+        )
+        .expect("new rtsp");
+        rtsp.set_timing_preference(TimingProtocolPreference::PtpWithNtpFallback);
+        rtsp.start_at(0).expect("start");
+
+        // Drain OPTIONS * and reply 200 OK
+        fn read_next_cseq(
+            rtsp: &mut RtspSignalingMachine,
+            srv_hap: &mut HapCodec,
+            srv_http: &mut HttpByteDecoder,
+        ) -> u32 {
+            while let Some(out) = rtsp.poll_output() {
+                if let ProtocolOutput::SendTcp {
+                    channel: ChannelId::ControlTcp,
+                    bytes,
+                } = out
+                {
+                    srv_hap.feed_ciphertext(&bytes);
+                    while let Some(plain) = srv_hap.poll_plaintext().expect("dec") {
+                        srv_http.feed(&plain);
+                    }
+                    if let Some(msg) = srv_http.next_message().expect("http") {
+                        return msg.header("cseq").expect("cseq").parse().expect("u32");
+                    }
+                }
+            }
+            panic!("expected ControlTcp request");
+        }
+
+        let cseq_opt = read_next_cseq(&mut rtsp, &mut srv_hap, &mut srv_http);
+        let opt_ok = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq_opt}\r\nContent-Length: 0\r\n\r\n");
+        let opt_enc = srv_hap.encrypt_bytes(opt_ok.as_bytes()).expect("enc opt");
+        rtsp.handle_input(
+            2_000_000,
+            ProtocolInput::TcpBytes {
+                channel: ChannelId::ControlTcp,
+                data: &opt_enc,
+            },
+            &mut rng,
+        )
+        .expect("feed opt ok");
+
+        // Phase 1 Control SETUP: reply explicitly with timingProtocol="PTP" + timingPort=53500
+        // and omit timingPeerInfo/timingPeerList (ClockID deferred to EventTcp).
+        let cseq_p1 = read_next_cseq(&mut rtsp, &mut srv_hap, &mut srv_http);
+        let p1_body = encode_bplist(&BplistValue::Dict(BTreeMap::from([
+            ("eventPort".to_string(), BplistValue::UInt(50001)),
+            (
+                "timingProtocol".to_string(),
+                BplistValue::String("PTP".to_string()),
+            ),
+            ("timingPort".to_string(), BplistValue::UInt(53_500)),
+        ])));
+        let mut p1_raw = format!(
+            "RTSP/1.0 200 OK\r\nCSeq: {cseq_p1}\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+            p1_body.len()
+        )
+        .into_bytes();
+        p1_raw.extend_from_slice(&p1_body);
+        let p1_enc = srv_hap.encrypt_bytes(&p1_raw).expect("enc p1");
+        rtsp.handle_input(
+            5_000_000,
+            ProtocolInput::TcpBytes {
+                channel: ChannelId::ControlTcp,
+                data: &p1_enc,
+            },
+            &mut rng,
+        )
+        .expect("feed p1 ok");
+
+        assert!(
+            rtsp.ptp_negotiation_info().0,
+            "explicit timingProtocol=PTP with timingPort>0 and deferred ClockID must stay PTP"
+        );
+        assert_eq!(rtsp.active_timing_protocol(), Some(TimingProtocol::Ptp));
+        assert_eq!(rtsp.timing_fallback_reason(), None);
+        assert!(!clock.is_sender_master());
+
+        // 3. Sync RtspSessionManager: identical Phase 1 reply must also stay PTP.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind sync listener");
+        let tcp_port = listener.local_addr().expect("addr").port();
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut dec = HttpByteDecoder::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut buf).expect("read opt");
+                dec.feed(&buf[..n]);
+                if dec.next_message().expect("opt").is_some() {
+                    sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n")
+                        .expect("opt ok");
+                    break;
+                }
+            }
+            loop {
+                let n = sock.read(&mut buf).expect("read p1");
+                dec.feed(&buf[..n]);
+                if dec.next_message().expect("p1").is_some() {
+                    let body = encode_bplist(&BplistValue::Dict(BTreeMap::from([
+                        (
+                            "timingProtocol".to_string(),
+                            BplistValue::String("PTP".to_string()),
+                        ),
+                        ("timingPort".to_string(), BplistValue::UInt(53_500)),
+                    ])));
+                    let hdr = format!(
+                        "RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    sock.write_all(hdr.as_bytes()).expect("write hdr");
+                    sock.write_all(&body).expect("write body");
+                    break;
+                }
+            }
+        });
+        let cli = TcpStream::connect(("127.0.0.1", tcp_port)).expect("connect");
+        let mut mgr = RtspSessionManager::new(
+            cli,
+            "02:AA:BB:CC:DD:78",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            tcp_port,
+            vec![0x33; 32],
+        )
+        .expect("new mgr");
+        mgr.set_timing_preference(TimingProtocolPreference::PtpWithNtpFallback);
+        mgr.options().expect("options");
+        mgr.setup_control(Some(Ipv4Addr::LOCALHOST))
+            .expect("setup_control");
+        assert!(mgr.negotiated_protocol_ptp());
+        assert_eq!(mgr.active_timing_protocol(), Some(TimingProtocol::Ptp));
+        assert_eq!(mgr.timing_fallback_reason(), None);
+        srv.join().expect("join sync srv");
         drop(mgr);
     }
 }

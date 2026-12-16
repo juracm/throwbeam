@@ -219,7 +219,8 @@ pub struct NtpClockSample {
 
 #[inline]
 fn signed_ntp_compact_diff_ns(lhs: u64, rhs: u64) -> i128 {
-    let diff = (lhs as i128) - (rhs as i128);
+    // RFC 5905 modular signed 64-bit Q32.32 difference across Era 0 -> Era 1 (2036) rollover.
+    let diff = i128::from(lhs.wrapping_sub(rhs) as i64);
     // Q32.32 fixed point -> nanoseconds: diff * 10^9 / 2^32.
     (diff * 1_000_000_000i128) / (1i128 << 32)
 }
@@ -260,6 +261,7 @@ pub struct NtpTimingMachine {
     responses_sent: u64,
     probes_sent: u64,
     responses_received: u64,
+    last_sent_t1: Option<u64>,
     last_sample: Option<NtpClockSample>,
     min_rtt_ns: Option<u64>,
     out_queue: VecDeque<(u16, Vec<u8>)>,
@@ -278,6 +280,7 @@ impl NtpTimingMachine {
             responses_sent: 0,
             probes_sent: 0,
             responses_received: 0,
+            last_sent_t1: None,
             last_sample: None,
             min_rtt_ns: None,
             out_queue: VecDeque::new(),
@@ -318,6 +321,7 @@ impl NtpTimingMachine {
         self.next_sequence = self.next_sequence.wrapping_add(1);
         let t1 = self.clock.now_ntp_compact_at(now_ns);
         let pkt = NtpTimingPacket::pack_request(seq, t1);
+        self.last_sent_t1 = Some(t1);
         self.probes_sent = self.probes_sent.saturating_add(1);
         self.out_queue.push_back((target_port, pkt.to_vec()));
     }
@@ -354,23 +358,26 @@ impl NtpTimingMachine {
             return Ok(None);
         }
 
-        if parsed.is_response() {
+        if parsed.is_response()
+            && self.last_sent_t1 == Some(parsed.originate_ntp)
+            && parsed.receive_ntp > 0
+            && parsed.transmit_ntp > 0
+        {
+            self.last_sent_t1 = None;
             self.responses_received = self.responses_received.saturating_add(1);
-            if parsed.originate_ntp > 0 && parsed.receive_ntp > 0 && parsed.transmit_ntp > 0 {
-                let t4 = self.clock.now_ntp_compact_at(now_ns);
-                let sample = compute_ntp_sample(
-                    parsed.originate_ntp,
-                    parsed.receive_ntp,
-                    parsed.transmit_ntp,
-                    t4,
-                );
-                self.last_sample = Some(sample);
-                self.min_rtt_ns = Some(
-                    self.min_rtt_ns
-                        .map_or(sample.rtt_ns, |prev| prev.min(sample.rtt_ns)),
-                );
-                return Ok(Some(sample));
-            }
+            let t4 = self.clock.now_ntp_compact_at(now_ns);
+            let sample = compute_ntp_sample(
+                parsed.originate_ntp,
+                parsed.receive_ntp,
+                parsed.transmit_ntp,
+                t4,
+            );
+            self.last_sample = Some(sample);
+            self.min_rtt_ns = Some(
+                self.min_rtt_ns
+                    .map_or(sample.rtt_ns, |prev| prev.min(sample.rtt_ns)),
+            );
+            return Ok(Some(sample));
         }
 
         Ok(None)
@@ -428,6 +435,28 @@ impl NtpTimingMachine {
 }
 
 #[inline]
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            if segs[0..5] == [0, 0, 0, 0, 0] && segs[5] == 0xFFFF {
+                let [a, b] = segs[6].to_be_bytes();
+                let [c, d] = segs[7].to_be_bytes();
+                IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+            } else {
+                IpAddr::V6(v6)
+            }
+        }
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+#[inline]
+fn ips_match(a: IpAddr, b: IpAddr) -> bool {
+    canonical_ip(a) == canonical_ip(b)
+}
+
+#[inline]
 fn loopback_wakeup_addr(bound: SocketAddr) -> SocketAddr {
     let ip = match bound.ip() {
         IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -461,6 +490,7 @@ pub struct NtpTimingUdpLoop {
     socket: Option<UdpSocket>,
     clock: Arc<TimingClock>,
     remote_addr: Arc<Mutex<Option<SocketAddr>>>,
+    last_sent_probe: Arc<Mutex<Option<(IpAddr, u64)>>>,
     last_sample: Arc<Mutex<Option<NtpClockSample>>>,
     wake_addr: Option<SocketAddr>,
     stop_flag: Arc<AtomicBool>,
@@ -491,6 +521,7 @@ impl NtpTimingUdpLoop {
         let bound_addr = socket.local_addr()?;
         let local_port = bound_addr.port();
         let wake_addr = Some(loopback_wakeup_addr(bound_addr));
+        socket.set_nonblocking(false)?;
         socket.set_write_timeout(Some(Duration::from_millis(200)))?;
         socket.set_read_timeout(Some(Duration::from_millis(50)))?;
         let tx_socket = socket.try_clone()?;
@@ -500,6 +531,7 @@ impl NtpTimingUdpLoop {
         let probes_sent = Arc::new(AtomicU64::new(0));
         let responses_received = Arc::new(AtomicU64::new(0));
         let remote_addr = Arc::new(Mutex::new(remote_timing_addr));
+        let last_sent_probe: Arc<Mutex<Option<(IpAddr, u64)>>> = Arc::new(Mutex::new(None));
         let last_sample = Arc::new(Mutex::new(None));
 
         let stop_bg = Arc::clone(&stop_flag);
@@ -507,6 +539,7 @@ impl NtpTimingUdpLoop {
         let probes_sent_bg = Arc::clone(&probes_sent);
         let resp_recv_bg = Arc::clone(&responses_received);
         let remote_bg = Arc::clone(&remote_addr);
+        let last_probe_bg = Arc::clone(&last_sent_probe);
         let sample_bg = Arc::clone(&last_sample);
         let clock_bg = Arc::clone(&clock);
 
@@ -522,10 +555,18 @@ impl NtpTimingUdpLoop {
                     if Instant::now() >= next_probe {
                         if let Some(target) = *remote_bg.lock().unwrap_or_else(|e| e.into_inner()) {
                             seq = seq.wrapping_add(1);
-                            let pkt =
-                                NtpTimingPacket::pack_request(seq, clock_bg.now_ntp_compact());
+                            let t1 = clock_bg.now_ntp_compact();
+                            let pkt = NtpTimingPacket::pack_request(seq, t1);
+                            *last_probe_bg.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some((target.ip(), t1));
                             if socket.send_to(&pkt, target).is_ok() {
                                 probes_sent_bg.fetch_add(1, Ordering::AcqRel);
+                            } else {
+                                let mut guard =
+                                    last_probe_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                if *guard == Some((target.ip(), t1)) {
+                                    *guard = None;
+                                }
                             }
                         }
                         next_probe = Instant::now() + probe_interval;
@@ -546,11 +587,31 @@ impl NtpTimingUdpLoop {
                                 }
                             } else if matches!(buf[1], NTP_TIMING_RESP_PAYLOAD_TYPE | 0x53) {
                                 if let Ok(pkt) = NtpTimingPacket::unpack(&buf[..n]) {
-                                    resp_recv_bg.fetch_add(1, Ordering::AcqRel);
-                                    if pkt.originate_ntp > 0
+                                    let expected_remote =
+                                        *remote_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                    let remote_ip_ok =
+                                        expected_remote.is_none_or(|r| ips_match(src.ip(), r.ip()));
+                                    let matched_probe = if remote_ip_ok
                                         && pkt.receive_ntp > 0
                                         && pkt.transmit_ntp > 0
                                     {
+                                        let mut guard =
+                                            last_probe_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                        match *guard {
+                                            Some((probe_ip, expected_t1))
+                                                if ips_match(src.ip(), probe_ip)
+                                                    && pkt.originate_ntp == expected_t1 =>
+                                            {
+                                                *guard = None;
+                                                true
+                                            }
+                                            _ => false,
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if matched_probe {
+                                        resp_recv_bg.fetch_add(1, Ordering::AcqRel);
                                         let t4 = clock_bg.now_ntp_compact();
                                         let sample = compute_ntp_sample(
                                             pkt.originate_ntp,
@@ -581,6 +642,7 @@ impl NtpTimingUdpLoop {
             socket: Some(tx_socket),
             clock,
             remote_addr,
+            last_sent_probe,
             last_sample,
             wake_addr,
             stop_flag,
@@ -610,9 +672,22 @@ impl NtpTimingUdpLoop {
                 "NTP timing loop socket is closed".to_string(),
             ));
         };
-        let pkt =
-            NtpTimingPacket::pack_request(PTP_SYNC_FIRST_SEQ_WORD, self.clock.now_ntp_compact());
-        socket.send_to(&pkt, remote_addr)?;
+        let t1 = self.clock.now_ntp_compact();
+        let pkt = NtpTimingPacket::pack_request(PTP_SYNC_FIRST_SEQ_WORD, t1);
+        *self
+            .last_sent_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((remote_addr.ip(), t1));
+        if let Err(e) = socket.send_to(&pkt, remote_addr) {
+            let mut guard = self
+                .last_sent_probe
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard == Some((remote_addr.ip(), t1)) {
+                *guard = None;
+            }
+            return Err(CoreError::from(e));
+        }
         self.probes_sent.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
@@ -787,5 +862,198 @@ mod tests {
         assert_eq!(loop_hdl.responses_sent(), 1);
 
         loop_hdl.stop();
+    }
+
+    #[test]
+    fn test_ntp_rfc5905_2036_era_rollover_modular_diff() {
+        // Era 0 -> Era 1 (year 2036) Q32.32 rollover:
+        // T1 is 5 ms before 2^64 wrap; peer clock is +10 ms ahead (already wrapped into Era 1),
+        // with 2 ms uplink, 1 ms processing, 2 ms downlink (RTT = 4 ms).
+        let t1 = 0u64.wrapping_sub(compact_timestamp_from_ns(5_000_000));
+        let t2 = t1.wrapping_add(compact_timestamp_from_ns(12_000_000));
+        let t3 = t2.wrapping_add(compact_timestamp_from_ns(1_000_000));
+        let t4 = t1.wrapping_add(compact_timestamp_from_ns(5_000_000));
+        assert!(t1 > t2 && t2 < t3 && t4 < t1);
+
+        let sample_ahead = compute_ntp_sample(t1, t2, t3, t4);
+        assert!(
+            sample_ahead.rtt_ns.abs_diff(4_000_000) <= 10,
+            "2036 rollover RTT must be ~4 ms, got {} ns",
+            sample_ahead.rtt_ns
+        );
+        assert!(
+            (sample_ahead.offset_ns - 10_000_000).abs() <= 10,
+            "2036 rollover offset must be ~+10 ms, got {} ns",
+            sample_ahead.offset_ns
+        );
+
+        // Reverse direction: local clock already in Era 1 (+5 ms past wrap), peer clock is -10 ms
+        // behind (still in Era 0 before wrap), same 4 ms RTT.
+        let t1_b = compact_timestamp_from_ns(5_000_000);
+        let t2_b = t1_b.wrapping_sub(compact_timestamp_from_ns(8_000_000));
+        let t3_b = t2_b.wrapping_add(compact_timestamp_from_ns(1_000_000));
+        let t4_b = t1_b.wrapping_add(compact_timestamp_from_ns(5_000_000));
+        assert!(t2_b > t1_b && t3_b > t4_b);
+
+        let sample_behind = compute_ntp_sample(t1_b, t2_b, t3_b, t4_b);
+        assert!(
+            sample_behind.rtt_ns.abs_diff(4_000_000) <= 10,
+            "2036 negative-offset rollover RTT must be ~4 ms, got {} ns",
+            sample_behind.rtt_ns
+        );
+        assert!(
+            (sample_behind.offset_ns - (-10_000_000)).abs() <= 10,
+            "2036 negative-offset rollover must be ~-10 ms, got {} ns",
+            sample_behind.offset_ns
+        );
+    }
+
+    #[test]
+    fn test_ntp_timing_machine_rejects_unsolicited_mismatched_and_replayed_0xd3() {
+        let clock = Arc::new(TimingClock::new(0, 0));
+        clock.set_sender_master(true);
+        let mut machine = NtpTimingMachine::new(Arc::clone(&clock), 53_500);
+
+        // 1. Unsolicited 0xD3 before any probe was sent must be ignored.
+        let fake_req = NtpTimingPacket::pack_request(1, 0xE800_0001_0000_0000);
+        let fake_resp =
+            pack_ntp_timing_response(&fake_req, 0xE800_0001_0100_0000, 0xE800_0001_0200_0000)
+                .expect("pack fake 0xD3");
+        assert!(machine
+            .handle_datagram(1_000_000_000, 53_500, &fake_resp)
+            .expect("unsolicited ok")
+            .is_none());
+        assert_eq!(machine.responses_received(), 0);
+        assert!(machine.last_sample().is_none());
+
+        // 2. Send a real probe; a 0xD3 with wrong originate_ntp must be rejected without consuming T1.
+        machine.start(2_000_000_000);
+        let (_, probe_bytes) = machine.poll_datagram().expect("probe");
+        let probe = NtpTimingPacket::unpack(&probe_bytes).expect("unpack");
+        let wrong_req = NtpTimingPacket::pack_request(probe.sequence, probe.transmit_ntp ^ 0xFF);
+        let wrong_resp = pack_ntp_timing_response(
+            &wrong_req,
+            probe
+                .transmit_ntp
+                .wrapping_add(compact_timestamp_from_ns(2_000_000)),
+            probe
+                .transmit_ntp
+                .wrapping_add(compact_timestamp_from_ns(3_000_000)),
+        )
+        .expect("pack wrong 0xD3");
+        assert!(machine
+            .handle_datagram(2_004_000_000, 53_500, &wrong_resp)
+            .expect("wrong t1 ok")
+            .is_none());
+        assert_eq!(machine.responses_received(), 0);
+        assert!(machine.last_sample().is_none());
+
+        // 3. Real matching 0xD3 is accepted.
+        let t2 = probe
+            .transmit_ntp
+            .wrapping_add(compact_timestamp_from_ns(2_000_000));
+        let t3 = t2.wrapping_add(compact_timestamp_from_ns(1_000_000));
+        let good_resp = pack_ntp_timing_response(&probe_bytes, t2, t3).expect("pack good 0xD3");
+        let sample = machine
+            .handle_datagram(2_005_000_000, 53_500, &good_resp)
+            .expect("good 0xD3 ok")
+            .expect("accepted sample");
+        assert!(sample.rtt_ns.abs_diff(4_000_000) <= 100);
+        assert_eq!(machine.responses_received(), 1);
+
+        // 4. Replaying the same 0xD3 later must NOT overwrite last_sample or inflate responses_received.
+        assert!(machine
+            .handle_datagram(5_005_000_000, 53_500, &good_resp)
+            .expect("replay ok")
+            .is_none());
+        assert_eq!(machine.responses_received(), 1);
+        assert_eq!(machine.last_sample(), Some(sample));
+    }
+
+    #[test]
+    fn test_ntp_udp_loop_enforces_blocking_socket_and_validates_0xd3_ip_and_t1() {
+        // 1. Non-blocking socket passed to start_with_socket MUST be switched to blocking so the
+        //    recv loop honors its 50 ms read timeout instead of 100% CPU busy-spinning.
+        let clock = Arc::new(TimingClock::new(0, 0));
+        clock.set_sender_master(true);
+        let raw_sock = UdpSocket::bind("127.0.0.1:0").expect("bind raw sock");
+        raw_sock
+            .set_nonblocking(true)
+            .expect("mark nonblocking before start_with_socket");
+        let verify_sock = raw_sock.try_clone().expect("clone sock");
+
+        let peer = UdpSocket::bind("127.0.0.1:0").expect("bind real peer");
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("peer timeout");
+        let peer_addr = peer.local_addr().expect("peer addr");
+
+        let mut loop_hdl =
+            NtpTimingUdpLoop::start_with_socket(raw_sock, Some(peer_addr), Arc::clone(&clock))
+                .expect("start_with_socket");
+        let loop_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, loop_hdl.local_port()));
+
+        // Send a probe to peer and capture the actual transmitted T1.
+        loop_hdl.send_probe(peer_addr).expect("send_probe");
+        let mut rx_req = [0u8; 64];
+        let (req_len, _) = peer.recv_from(&mut rx_req).expect("peer recv 0xD2");
+        let req_pkt = NtpTimingPacket::unpack(&rx_req[..req_len]).expect("unpack 0xD2");
+        assert!(req_pkt.is_request());
+
+        let t2 = req_pkt
+            .transmit_ntp
+            .wrapping_add(compact_timestamp_from_ns(2_000_000));
+        let t3 = t2.wrapping_add(compact_timestamp_from_ns(1_000_000));
+
+        // 2. Spoofed 0xD3 from a different IP (127.0.0.2) even with matching T1 MUST be rejected.
+        let spoof_sock = UdpSocket::bind("127.0.0.2:0").expect("bind spoof ip");
+        let valid_payload =
+            pack_ntp_timing_response(&rx_req[..req_len], t2, t3).expect("pack valid payload");
+        spoof_sock
+            .send_to(&valid_payload, loop_addr)
+            .expect("send spoofed ip 0xD3");
+
+        // 3. Mismatched originate_ntp from the legitimate peer IP MUST also be rejected.
+        let wrong_req = NtpTimingPacket::pack_request(req_pkt.sequence, req_pkt.transmit_ntp ^ 1);
+        let wrong_t1_resp =
+            pack_ntp_timing_response(&wrong_req, t2, t3).expect("pack wrong T1 0xD3");
+        peer.send_to(&wrong_t1_resp, loop_addr)
+            .expect("send wrong T1 0xD3");
+
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            loop_hdl.responses_received(),
+            0,
+            "spoofed-IP and wrong-T1 0xD3 replies must be rejected"
+        );
+        assert!(loop_hdl.last_sample().is_none());
+
+        // 4. Legitimate 0xD3 from expected peer IP with matching T1 MUST be accepted.
+        peer.send_to(&valid_payload, loop_addr)
+            .expect("send valid 0xD3");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while loop_hdl.responses_received() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(loop_hdl.responses_received(), 1);
+        assert!(loop_hdl.last_sample().is_some());
+
+        // Stop the loop, then verify the underlying open file description is genuinely blocking
+        // with its 50 ms read timeout (would return < 1 ms if O_NONBLOCK were still set).
+        loop_hdl.stop();
+        let mut drain_buf = [0u8; 32];
+        let started = Instant::now();
+        let err = verify_sock
+            .recv_from(&mut drain_buf)
+            .expect_err("idle blocking socket must time out");
+        let elapsed = started.elapsed();
+        assert!(
+            err.kind() == std::io::ErrorKind::WouldBlock
+                || err.kind() == std::io::ErrorKind::TimedOut,
+            "unexpected error kind: {err:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(25),
+            "socket returned in {elapsed:?}; O_NONBLOCK was not cleared by start_with_socket"
+        );
     }
 }
