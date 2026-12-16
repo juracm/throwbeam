@@ -13,15 +13,15 @@
 use std::cell::Cell;
 use std::env;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pipewire as pw;
 use pw::types::ObjectType;
@@ -42,8 +42,11 @@ pub const PTP_GENERAL_UDP_PORT: u16 = 320;
 pub const MDNS_UDP_PORT: u16 = 5353;
 
 const AVAHI_DBUS_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const PIPEWIRE_AUDIO_LOOP_TIMEOUT: Duration = Duration::from_millis(600);
 const PIPEWIRE_AUDIO_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 const PACTL_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_CMD_STDOUT_BYTES: usize = 512 * 1024;
+const CMD_POLL_SLICE: Duration = Duration::from_millis(10);
 
 /// Privacy-safe diagnostic report shared by `throwbeam-cli doctor [--bundle] [--json]`
 /// and the `throwbeam-gui` Engine Inspector **Copy Report** button.
@@ -146,7 +149,8 @@ pub struct TimingDiagnostics {
     pub unprivileged_port_start: Option<u16>,
     /// Effective `THROWBEAM_TIMING_PROTOCOL` preference label.
     pub configured_preference: String,
-    /// Effective host timing strategy (`"ptp_available"`, `"ntp_fallback"`, or `"ntp_only"`).
+    /// Effective host timing strategy (`"ptp_available"`, `"ntp_fallback"`, `"ntp_only"`,
+    /// or `"ptp_only_unavailable"`).
     pub effective_mode: String,
     /// True when ThrowBeam will automatically use unprivileged NTP timing fallback.
     pub ntp_fallback_active: bool,
@@ -358,46 +362,64 @@ pub fn classify_timing_diagnostics(
         port_319 == UdpPortProbeStatus::Bindable && port_320 == UdpPortProbeStatus::Bindable;
     let configured_preference = timing_preference_label(preference).to_string();
 
-    let (effective_mode, ntp_fallback_active, mut summary) = if ptp_ports_available {
-        if preference == TimingProtocolPreference::NtpOnly {
-            (
+    let (effective_mode, ntp_fallback_active, summary) = if ptp_ports_available {
+        match preference {
+            TimingProtocolPreference::NtpOnly => (
                 "ntp_only".to_string(),
                 true,
                 "Configured for NTP-only timing (local PTP UDP 319/320 ports bindable)".to_string(),
-            )
-        } else {
-            (
+            ),
+            TimingProtocolPreference::PtpOnly => (
+                "ptp_available".to_string(),
+                false,
+                "Local PTP UDP 319/320 ports bindable (configured for PTP-only timing; automatic NTP fallback disabled)"
+                    .to_string(),
+            ),
+            TimingProtocolPreference::NtpWithPtpFallback
+            | TimingProtocolPreference::PtpWithNtpFallback => (
                 "ptp_available".to_string(),
                 false,
                 "Local PTP UDP 319/320 ports bindable (automatic NTP fallback remains ready if receiver requires NTP)"
                     .to_string(),
-            )
+            ),
         }
     } else {
-        let reason = if port_319 == UdpPortProbeStatus::BusyInUse
+        let port_cause = if port_319 == UdpPortProbeStatus::BusyInUse
             || port_320 == UdpPortProbeStatus::BusyInUse
         {
-            "PTP UDP 319/320 busy (in use by another local timing service); ThrowBeam will automatically use unprivileged NTP timing fallback"
-                .to_string()
+            "PTP UDP 319/320 busy (in use by another local timing service)".to_string()
         } else if port_319 == UdpPortProbeStatus::RestrictedPrivileged
             || port_320 == UdpPortProbeStatus::RestrictedPrivileged
         {
             let threshold = unprivileged_port_start.unwrap_or(1024);
-            format!(
-                "PTP UDP 319/320 restricted (privileged ports < {threshold}); ThrowBeam will automatically use unprivileged NTP timing fallback"
-            )
+            format!("PTP UDP 319/320 restricted (privileged ports < {threshold})")
         } else {
-            "PTP UDP 319/320 unavailable; ThrowBeam will automatically use unprivileged NTP timing fallback"
-                .to_string()
+            "PTP UDP 319/320 unavailable".to_string()
         };
-        ("ntp_fallback".to_string(), true, reason)
-    };
 
-    if !ptp_ports_available && preference == TimingProtocolPreference::PtpOnly {
-        summary.push_str(
-            " (note: THROWBEAM_TIMING_PROTOCOL=ptp-only overrides automatic NTP fallback)",
-        );
-    }
+        match preference {
+            TimingProtocolPreference::PtpOnly => (
+                "ptp_only_unavailable".to_string(),
+                false,
+                format!(
+                    "{port_cause}; automatic NTP fallback disabled by THROWBEAM_TIMING_PROTOCOL=ptp-only"
+                ),
+            ),
+            TimingProtocolPreference::NtpOnly => (
+                "ntp_only".to_string(),
+                true,
+                format!("{port_cause}; configured for NTP-only timing"),
+            ),
+            TimingProtocolPreference::NtpWithPtpFallback
+            | TimingProtocolPreference::PtpWithNtpFallback => (
+                "ntp_fallback".to_string(),
+                true,
+                format!(
+                    "{port_cause}; ThrowBeam will automatically use unprivileged NTP timing fallback"
+                ),
+            ),
+        }
+    };
 
     TimingDiagnostics {
         ptp_event_port_319: port_319,
@@ -655,16 +677,11 @@ fn pipewire_socket_path_exists() -> bool {
     false
 }
 
-fn probe_pipewire_audio_monitor_blocking() -> PipeWireAudioProbe {
-    let Ok(mainloop) = pw::main_loop::MainLoopRc::new(None) else {
-        return PipeWireAudioProbe::default();
-    };
-    let Ok(context) = pw::context::ContextRc::new(&mainloop, None) else {
-        return PipeWireAudioProbe::default();
-    };
-    let Ok(core) = context.connect_rc(None) else {
-        return PipeWireAudioProbe::default();
-    };
+fn probe_pipewire_audio_monitor_on_core(
+    mainloop: &pw::main_loop::MainLoopRc,
+    core: &pw::core::CoreRc,
+    timeout: Duration,
+) -> PipeWireAudioProbe {
     let Ok(registry) = core.get_registry() else {
         return PipeWireAudioProbe::default();
     };
@@ -701,18 +718,33 @@ fn probe_pipewire_audio_monitor_blocking() -> PipeWireAudioProbe {
         .register();
 
     let Ok(sync_seq) = core.sync(0) else {
-        return PipeWireAudioProbe {
-            daemon_reachable: true,
-            ..Default::default()
-        };
+        return PipeWireAudioProbe::default();
     };
+
+    let sync_done = Rc::new(Cell::new(false));
+    let ml_timeout = mainloop.downgrade();
+    let timeout_timer = mainloop.loop_().add_timer(move |_| {
+        if let Some(ml) = ml_timeout.upgrade() {
+            ml.quit();
+        }
+    });
+    let armed_timeout = timeout.max(Duration::from_millis(1));
+    if timeout_timer
+        .update_timer(Some(armed_timeout), None)
+        .into_result()
+        .is_err()
+    {
+        return PipeWireAudioProbe::default();
+    }
 
     let ml_done = mainloop.downgrade();
     let ml_err = mainloop.downgrade();
+    let sync_done_cb = Rc::clone(&sync_done);
     let _core_listener = core
         .add_listener_local()
         .done(move |id, seq| {
             if id == pw::core::PW_ID_CORE && seq == sync_seq {
+                sync_done_cb.set(true);
                 if let Some(ml) = ml_done.upgrade() {
                     ml.quit();
                 }
@@ -729,12 +761,34 @@ fn probe_pipewire_audio_monitor_blocking() -> PipeWireAudioProbe {
 
     mainloop.run();
 
+    drop(timeout_timer);
+    drop(_core_listener);
+    drop(_reg_listener);
+    drop(registry);
+
+    if !sync_done.get() {
+        return PipeWireAudioProbe::default();
+    }
+
     PipeWireAudioProbe {
         daemon_reachable: true,
         audio_sink_count: sink_count.get(),
         monitor_port_count: monitor_port_count.get(),
         active_playback_streams: playback_count.get(),
     }
+}
+
+fn probe_pipewire_audio_monitor_blocking() -> PipeWireAudioProbe {
+    let Ok(mainloop) = pw::main_loop::MainLoopRc::new(None) else {
+        return PipeWireAudioProbe::default();
+    };
+    let Ok(context) = pw::context::ContextRc::new(&mainloop, None) else {
+        return PipeWireAudioProbe::default();
+    };
+    let Ok(core) = context.connect_rc(None) else {
+        return PipeWireAudioProbe::default();
+    };
+    probe_pipewire_audio_monitor_on_core(&mainloop, &core, PIPEWIRE_AUDIO_LOOP_TIMEOUT)
 }
 
 fn probe_pipewire_audio_monitor() -> PipeWireAudioProbe {
@@ -782,37 +836,117 @@ fn is_pulseaudio_socket_present() -> bool {
     false
 }
 
+fn set_fd_nonblocking(fd: libc::c_int) -> bool {
+    // SAFETY: `fd` is a valid, open file descriptor owned by the caller; `F_GETFL` takes no extra args.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return false;
+    }
+    // SAFETY: `fd` is a valid, open file descriptor owned by the caller; `F_SETFL` takes one `c_int`.
+    unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0 }
+}
+
+fn drain_nonblocking_stdout(
+    stdout: &mut ChildStdout,
+    out: &mut Vec<u8>,
+    max_chunks: usize,
+) -> bool {
+    let mut buf = [0u8; 4096];
+    for _ in 0..max_chunks {
+        match stdout.read(&mut buf) {
+            Ok(0) => return true,
+            Ok(n) => {
+                if out.len() < MAX_CMD_STDOUT_BYTES {
+                    let take = n.min(MAX_CMD_STDOUT_BYTES - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => return false,
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+fn run_command_stdout_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let mut stdout = child.stdout.take();
+    if let Some(ref s) = stdout {
+        if !set_fd_nonblocking(s.as_raw_fd()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+
+    loop {
+        if let Some(ref mut s) = stdout {
+            if drain_nonblocking_stdout(s, &mut out, 16) {
+                stdout = None;
+            }
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    if let Some(ref mut s) = stdout {
+                        // Child exited; drain any remaining kernel-buffered pipe bytes.
+                        let _ = drain_nonblocking_stdout(s, &mut out, 256);
+                    }
+                    return Some(out);
+                }
+                return None;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+
+        let wait_dur = (deadline - now).min(CMD_POLL_SLICE);
+        if let Some(ref s) = stdout {
+            let wait_ms = wait_dur.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: s.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to one valid, initialized `libc::pollfd` whose FD is owned by `stdout`.
+            let _ = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+        } else {
+            thread::sleep(wait_dur);
+        }
+    }
+}
+
 fn probe_pulseaudio_monitor_source_count() -> u32 {
     if !is_pulseaudio_socket_present() {
         return 0;
     }
-    let (tx, rx) = mpsc::sync_channel::<u32>(1);
-    let Ok(handle) = thread::Builder::new()
-        .name("throwbeam-doctor-pactl".to_string())
-        .spawn(move || {
-            let count = Command::new("pactl")
-                .args(["list", "short", "sources"])
-                .env("LC_ALL", "C")
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| parse_pactl_monitor_sources_count(&String::from_utf8_lossy(&o.stdout)))
-                .unwrap_or(0);
-            let _ = tx.send(count);
-        })
-    else {
-        return 0;
-    };
-
-    match rx.recv_timeout(PACTL_PROBE_TIMEOUT) {
-        Ok(count) => {
-            let _ = handle.join();
-            count
-        }
-        Err(_) => 0,
-    }
+    let mut cmd = Command::new("pactl");
+    cmd.args(["list", "short", "sources"]).env("LC_ALL", "C");
+    run_command_stdout_with_timeout(&mut cmd, PACTL_PROBE_TIMEOUT)
+        .map(|stdout| parse_pactl_monitor_sources_count(&String::from_utf8_lossy(&stdout)))
+        .unwrap_or(0)
 }
 
 /// Probes portal-independent PipeWire/PulseAudio audio monitor availability and primary display
@@ -1475,12 +1609,12 @@ fn read_os_pretty_name() -> String {
 }
 
 /// Automatically scrubs PII, network identifiers, and secrets from diagnostic text:
-/// - `$HOME`, `$USER`, and system hostname (`/etc/hostname`)
+/// - `$HOME`, `$USER`, and system hostname (`/etc/hostname`), case-insensitively for user/host
 /// - Wi-Fi SSIDs & BSSIDs
-/// - MAC addresses (`XX:XX:XX:XX:XX:XX`)
-/// - Private IPv4 LAN addresses (`10.x`, `172.16-31.x`, `192.168.x`, `169.254.x`)
+/// - MAC addresses (`XX:XX:XX:XX:XX:XX`, `XX-XX-XX-XX-XX-XX`, and BlueZ `XX_XX_XX_XX_XX_XX`)
+/// - Private/CGNAT IPv4 LAN addresses (`10.x`, `172.16-31.x`, `192.168.x`, `169.254.x`, `100.64.0.0/10`)
 /// - IPv6 link-local (`fe80::*`) and ULA (`fc00::/7`, including `fd00::/8`)
-/// - `.local` mDNS hostnames
+/// - `.local` mDNS hostnames (including `.local:port`, URL-embedded, and colon-prefixed forms)
 /// - Wireless receiver `deviceID`, `pi`, and `psi` identifiers
 /// - `portal_restore_token` values and `Ed25519` private/public hex keys
 pub fn scrub_sensitive_text(input: &str) -> String {
@@ -1680,10 +1814,196 @@ fn scrub_line_tokens(line: &str, user: Option<&str>, hostname: Option<&str>) -> 
     out
 }
 
+fn is_redacted_placeholder(s: &str) -> bool {
+    s.starts_with("<REDACTED_") && s.ends_with('>') && !s[1..s.len() - 1].contains(['<', '>'])
+}
+
+fn is_subtoken_delim(c: char) -> bool {
+    matches!(c, '/' | '?' | '&' | '#' | '@')
+}
+
+fn is_valid_ipv6_token(s: &str) -> bool {
+    let without_port = strip_bracketed_port_suffix(s);
+    let without_zone = without_port.split('%').next().unwrap_or(without_port);
+    without_zone.contains(':') && without_zone.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
+fn is_colon_prefix_label(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    !bytes.is_empty()
+        && bytes[0].is_ascii_alphabetic()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn scrub_delimited_subtokens(
+    stem: &str,
+    user: Option<&str>,
+    hostname: Option<&str>,
+) -> Option<String> {
+    if !stem.chars().any(is_subtoken_delim) {
+        return None;
+    }
+    let mut out = String::with_capacity(stem.len());
+    let mut chars = stem.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if is_subtoken_delim(ch) {
+            out.push(ch);
+            chars.next();
+            continue;
+        }
+        let mut end = start;
+        while let Some(&(idx, c)) = chars.peek() {
+            if is_subtoken_delim(c) {
+                break;
+            }
+            end = idx + c.len_utf8();
+            chars.next();
+        }
+        out.push_str(&scrub_single_token(&stem[start..end], user, hostname));
+    }
+    Some(out)
+}
+
+fn scrub_colon_prefixed_token(
+    stem: &str,
+    user: Option<&str>,
+    hostname: Option<&str>,
+) -> Option<String> {
+    if is_valid_ipv6_token(stem) {
+        return None;
+    }
+    let (prefix, rest) = stem.split_once(':')?;
+    if rest.is_empty() {
+        return None;
+    }
+    if prefix.is_empty() {
+        // Leading `:` (e.g., remainder after `<REDACTED_HOME>:192.168.1.50`), never `::...` IPv6.
+        if rest.starts_with(':') {
+            return None;
+        }
+        return Some(format!(":{}", scrub_single_token(rest, user, hostname)));
+    }
+    if !is_colon_prefix_label(prefix) {
+        return None;
+    }
+    let scrubbed_prefix = scrub_single_token(prefix, user, hostname);
+    let scrubbed_rest = scrub_single_token(rest, user, hostname);
+    Some(format!("{scrubbed_prefix}:{scrubbed_rest}"))
+}
+
+fn scrub_embedded_macs(s: &str) -> String {
+    if s.len() < 17 {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    let mut matched_any = false;
+
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"<REDACTED_") {
+            if let Some(rel_end) = bytes[i..].iter().position(|&b| b == b'>') {
+                out.push_str(&s[i..=i + rel_end]);
+                i += rel_end + 1;
+                continue;
+            }
+        }
+        if i + 17 <= bytes.len() && s.is_char_boundary(i + 17) {
+            let candidate = &s[i..i + 17];
+            if is_mac_address(candidate) {
+                let sep = bytes[i + 2];
+                let left_ok = i == 0
+                    || (!bytes[i - 1].is_ascii_hexdigit() && (sep == b'_' || bytes[i - 1] != sep));
+                let right_ok = i + 17 == bytes.len()
+                    || (!bytes[i + 17].is_ascii_hexdigit()
+                        && (sep == b'_' || bytes[i + 17] != sep));
+                if left_ok && right_ok {
+                    out.push_str("<REDACTED_MAC>");
+                    i += 17;
+                    matched_any = true;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = s[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    if matched_any {
+        out
+    } else {
+        s.to_string()
+    }
+}
+
+fn scrub_identifiers_and_embedded_macs(
+    core: &str,
+    user: Option<&str>,
+    hostname: Option<&str>,
+) -> String {
+    let mut s = scrub_embedded_macs(core);
+    let user_clean = user.map(str::trim).filter(|u| u.len() >= 2);
+    let host_clean = hostname.map(str::trim).filter(|h| h.len() >= 2);
+
+    // Match the longer identifier first so e.g. `alice-laptop` scrubs to `<REDACTED_HOST>`
+    // rather than `<REDACTED_USER>-laptop`.
+    match (user_clean, host_clean) {
+        (Some(u), Some(h)) if h.len() >= u.len() => {
+            s = replace_identifier_token(&s, h, "<REDACTED_HOST>");
+            s = replace_identifier_token(&s, u, "<REDACTED_USER>");
+        }
+        (Some(u), Some(h)) => {
+            s = replace_identifier_token(&s, u, "<REDACTED_USER>");
+            s = replace_identifier_token(&s, h, "<REDACTED_HOST>");
+        }
+        (Some(u), None) => {
+            s = replace_identifier_token(&s, u, "<REDACTED_USER>");
+        }
+        (None, Some(h)) => {
+            s = replace_identifier_token(&s, h, "<REDACTED_HOST>");
+        }
+        (None, None) => {}
+    }
+    s
+}
+
 fn scrub_single_token(token: &str, user: Option<&str>, hostname: Option<&str>) -> String {
-    // Preserve our own placeholders
-    if token.starts_with("<REDACTED_") && token.ends_with('>') {
+    // Preserve our own placeholders verbatim
+    if is_redacted_placeholder(token) {
         return token.to_string();
+    }
+
+    // If a token embeds one or more `<REDACTED_...>` placeholders alongside surrounding text
+    // (such as `<REDACTED_HOME>/.config` or `rtsp://192.168.1.50:7000<REDACTED_HOME>`), scrub the
+    // surrounding segments independently while preserving every placeholder verbatim.
+    if token.contains("<REDACTED_") {
+        let mut out = String::with_capacity(token.len());
+        let mut rest = token;
+        let mut split_any = false;
+        while let Some(pos) = rest.find("<REDACTED_") {
+            let after_open = &rest[pos..];
+            let Some(rel_close) = after_open.find('>') else {
+                break;
+            };
+            split_any = true;
+            if pos > 0 {
+                out.push_str(&scrub_single_token(&rest[..pos], user, hostname));
+            }
+            out.push_str(&after_open[..=rel_close]);
+            rest = &after_open[rel_close + 1..];
+        }
+        if split_any {
+            if !rest.is_empty() {
+                out.push_str(&scrub_single_token(rest, user, hostname));
+            }
+            return out;
+        }
     }
 
     // Separate leading/trailing punctuation (`'`, `[`, `]`, `<`, `>`, `\`)
@@ -1710,8 +2030,8 @@ fn scrub_single_token(token: &str, user: Option<&str>, hostname: Option<&str>) -
         (core, "")
     };
 
-    let replaced = if is_mdns_local_hostname(core) {
-        "<REDACTED_MDNS_HOST>".to_string()
+    let replaced = if is_mdns_local_hostname(stem) {
+        format!("<REDACTED_MDNS_HOST>{trailing_dot}")
     } else if is_mac_address(stem) {
         format!("<REDACTED_MAC>{trailing_dot}")
     } else if is_private_ipv4_or_hostport(stem) {
@@ -1724,51 +2044,64 @@ fn scrub_single_token(token: &str, user: Option<&str>, hostname: Option<&str>) -
         }
     } else if is_hex_secret_64(stem) {
         format!("<REDACTED_HEX_KEY>{trailing_dot}")
+    } else if let Some(sub_scrubbed) = scrub_delimited_subtokens(stem, user, hostname) {
+        format!("{sub_scrubbed}{trailing_dot}")
+    } else if let Some(colon_scrubbed) = scrub_colon_prefixed_token(stem, user, hostname) {
+        format!("{colon_scrubbed}{trailing_dot}")
     } else {
-        let mut s = core.to_string();
-        if let Some(u) = user.map(str::trim).filter(|u| u.len() >= 2) {
-            s = replace_identifier_token(&s, u, "<REDACTED_USER>");
-        }
-        if let Some(h) = hostname.map(str::trim).filter(|h| h.len() >= 2) {
-            s = replace_identifier_token(&s, h, "<REDACTED_HOST>");
-        }
-        s
+        scrub_identifiers_and_embedded_macs(core, user, hostname)
     };
 
     format!("{lead}{replaced}{tail}")
 }
 
 fn replace_identifier_token(core: &str, needle: &str, replacement: &str) -> String {
-    if core == needle {
+    if needle.is_empty() {
+        return core.to_string();
+    }
+    if core.eq_ignore_ascii_case(needle) {
         return replacement.to_string();
     }
-    // Also catch `/home/<user>/...` or `<user>@<host>`
-    if core.contains(needle) {
-        let mut out = String::with_capacity(core.len());
-        let bytes = core.as_bytes();
-        let nb = needle.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if i + nb.len() <= bytes.len() && &bytes[i..i + nb.len()] == nb {
-                let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-                let right_ok =
-                    i + nb.len() == bytes.len() || !bytes[i + nb.len()].is_ascii_alphanumeric();
-                if left_ok && right_ok {
-                    out.push_str(replacement);
-                    i += nb.len();
-                    continue;
-                }
-            }
-            if let Some(ch) = core[i..].chars().next() {
-                out.push(ch);
-                i += ch.len_utf8();
-            } else {
-                break;
+    // Also catch `/home/<user>/...`, `<user>@<host>`, or case-mismatched `STUDIO-HOST`
+    let bytes = core.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.len() > bytes.len() {
+        return core.to_string();
+    }
+    let mut out = String::with_capacity(core.len());
+    let mut i = 0;
+    let mut matched_any = false;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"<REDACTED_") {
+            if let Some(rel_end) = bytes[i..].iter().position(|&b| b == b'>') {
+                out.push_str(&core[i..=i + rel_end]);
+                i += rel_end + 1;
+                continue;
             }
         }
-        return out;
+        if i + nb.len() <= bytes.len() && bytes[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let right_ok =
+                i + nb.len() == bytes.len() || !bytes[i + nb.len()].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                out.push_str(replacement);
+                i += nb.len();
+                matched_any = true;
+                continue;
+            }
+        }
+        if let Some(ch) = core[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
     }
-    core.to_string()
+    if matched_any {
+        out
+    } else {
+        core.to_string()
+    }
 }
 
 fn is_ident_char(b: u8) -> bool {
@@ -1784,7 +2117,7 @@ fn is_mac_address(s: &str) -> bool {
         return false;
     }
     let sep = s.as_bytes()[2];
-    if sep != b':' && sep != b'-' {
+    if sep != b':' && sep != b'-' && sep != b'_' {
         return false;
     }
     let mut parts = s.split(sep as char);
@@ -1804,6 +2137,7 @@ fn is_private_ipv4_addr(ip: std::net::Ipv4Addr) -> bool {
         || (a == 192 && b == 168)
         || (a == 172 && (16..=31).contains(&b))
         || (a == 169 && b == 254)
+        || (a == 100 && (64..=127).contains(&b))
 }
 
 fn is_private_ipv4_or_hostport(s: &str) -> bool {
@@ -1854,8 +2188,18 @@ fn is_ipv6_link_local_or_ula(s: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
 }
 
+fn split_optional_port(s: &str) -> (&str, Option<&str>) {
+    match s.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, Some(port))
+        }
+        _ => (s, None),
+    }
+}
+
 fn is_mdns_local_hostname(s: &str) -> bool {
-    let trimmed = s.trim_end_matches('.');
+    let (host, _port) = split_optional_port(s);
+    let trimmed = host.trim_end_matches('.');
     let lower = trimmed.to_ascii_lowercase();
     if let Some(prefix) = lower.strip_suffix(".local") {
         return !prefix.is_empty()
@@ -2019,11 +2363,285 @@ Safe: 127.0.0.1:7000 and 1920x1080@60 VAEntrypointEncSliceLP";
             TimingProtocolPreference::PtpOnly,
         );
         assert!(!ptp_forced_unavail.ptp_ports_available);
-        assert_eq!(ptp_forced_unavail.effective_mode, "ntp_fallback");
-        assert!(ptp_forced_unavail.ntp_fallback_active);
+        assert_eq!(ptp_forced_unavail.effective_mode, "ptp_only_unavailable");
+        assert!(!ptp_forced_unavail.ntp_fallback_active);
         assert!(ptp_forced_unavail
             .summary
             .contains("THROWBEAM_TIMING_PROTOCOL=ptp-only"));
+        assert!(!ptp_forced_unavail
+            .summary
+            .contains("will automatically use unprivileged NTP"));
+    }
+
+    #[test]
+    fn test_classify_timing_diagnostics_ptp_only_consistency_when_restricted_or_busy() {
+        let ptp_only_restricted = classify_timing_diagnostics(
+            UdpPortProbeStatus::RestrictedPrivileged,
+            UdpPortProbeStatus::RestrictedPrivileged,
+            Some(1024),
+            TimingProtocolPreference::PtpOnly,
+        );
+        assert!(!ptp_only_restricted.ptp_ports_available);
+        assert_eq!(ptp_only_restricted.configured_preference, "ptp_only");
+        assert_eq!(ptp_only_restricted.effective_mode, "ptp_only_unavailable");
+        assert!(!ptp_only_restricted.ntp_fallback_active);
+        assert!(ptp_only_restricted
+            .summary
+            .contains("privileged ports < 1024"));
+        assert!(ptp_only_restricted
+            .summary
+            .contains("automatic NTP fallback disabled by THROWBEAM_TIMING_PROTOCOL=ptp-only"));
+
+        let ptp_only_busy = classify_timing_diagnostics(
+            UdpPortProbeStatus::BusyInUse,
+            UdpPortProbeStatus::Bindable,
+            Some(0),
+            TimingProtocolPreference::PtpOnly,
+        );
+        assert!(!ptp_only_busy.ptp_ports_available);
+        assert_eq!(ptp_only_busy.effective_mode, "ptp_only_unavailable");
+        assert!(!ptp_only_busy.ntp_fallback_active);
+        assert!(ptp_only_busy.summary.contains("busy"));
+        assert!(ptp_only_busy
+            .summary
+            .contains("THROWBEAM_TIMING_PROTOCOL=ptp-only"));
+
+        let ptp_only_bindable = classify_timing_diagnostics(
+            UdpPortProbeStatus::Bindable,
+            UdpPortProbeStatus::Bindable,
+            Some(0),
+            TimingProtocolPreference::PtpOnly,
+        );
+        assert!(ptp_only_bindable.ptp_ports_available);
+        assert_eq!(ptp_only_bindable.effective_mode, "ptp_available");
+        assert!(!ptp_only_bindable.ntp_fallback_active);
+        assert!(ptp_only_bindable.summary.contains("PTP-only"));
+
+        let ntp_only_restricted = classify_timing_diagnostics(
+            UdpPortProbeStatus::RestrictedPrivileged,
+            UdpPortProbeStatus::RestrictedPrivileged,
+            Some(1024),
+            TimingProtocolPreference::NtpOnly,
+        );
+        assert!(!ntp_only_restricted.ptp_ports_available);
+        assert_eq!(ntp_only_restricted.effective_mode, "ntp_only");
+        assert!(ntp_only_restricted.ntp_fallback_active);
+    }
+
+    #[test]
+    fn test_scrub_sensitive_text_hardened_urls_ports_colon_prefixes_case_cgnat_and_bluez_macs() {
+        let sample = "\
+mDNS with port: Living-Room.local:7000 and kitchen-pod.local.:7100 and office-tv.local:7000.
+URLs: rtsp://192.168.1.50:7000/1234 http://Living-Room.local/info http://Living-Room.local:7000/info
+URL IPv6/CGNAT: rtsp://[fe80::1a2b:3c4d:5e6f:7a8b%wlp2s0]:7000/1234 https://100.64.10.20:8443/stream?peer=10.0.4.12
+URL user@host: http://ALICE@STUDIO-HOST:7000/status
+Colon tokens: ip:192.168.1.50 ip:192.168.1.50:7000 ip:100.100.42.7 peer:AA:BB:CC:DD:EE:01 bt:AA_BB_CC_DD_EE_FF host:Living-Room.local:7000 ipv6:fe80::1a2b:3c4d:5e6f:7a8b%wlp2s0 host:STUDIO-HOST
+Case mismatch: user=ALICE (Alice) on STUDIO-HOST (Studio-Host)
+CGNAT: 100.64.0.1 100.100.100.100:7000 100.127.255.254 ::ffff:100.64.1.2
+BlueZ MACs: AA_BB_CC_DD_EE_FF bluez_output.11_22_33_44_55_66.1.monitor /org/bluez/hci0/dev_AB_CD_EF_01_23_45
+Safe: 127.0.0.1:7000 rtsp://127.0.0.1:7000/info ::1 2001:db8::1 100.63.255.254 100.128.0.1 alsa_output.pci-0000_00_1f.3.analog-stereo.monitor 1920x1080@60";
+
+        let scrubbed = scrub_sensitive_text_with_context(
+            sample,
+            Some("/home/alice"),
+            Some("alice"),
+            Some("studio-host"),
+        );
+
+        for forbidden in [
+            "Living-Room.local",
+            "kitchen-pod.local",
+            "office-tv.local",
+            "192.168.1.50",
+            "10.0.4.12",
+            "100.64.10.20",
+            "100.100.42.7",
+            "100.64.0.1",
+            "100.100.100.100",
+            "100.127.255.254",
+            "100.64.1.2",
+            "fe80::1a2b",
+            "AA:BB:CC:DD:EE:01",
+            "AA_BB_CC_DD_EE_FF",
+            "11_22_33_44_55_66",
+            "AB_CD_EF_01_23_45",
+            "STUDIO-HOST",
+            "Studio-Host",
+            "ALICE",
+            "Alice",
+        ] {
+            assert!(
+                !scrubbed.contains(forbidden),
+                "hardened scrubber leaked '{forbidden}':\n{scrubbed}"
+            );
+        }
+
+        for expected in [
+            "rtsp://<REDACTED_LAN_IP>/1234",
+            "http://<REDACTED_MDNS_HOST>/info",
+            "rtsp://[<REDACTED_IPV6_LOCAL>]/1234",
+            "https://<REDACTED_LAN_IP>/stream?peer=<REDACTED_LAN_IP>",
+            "http://<REDACTED_USER>@<REDACTED_HOST>:7000/status",
+            "ip:<REDACTED_LAN_IP>",
+            "peer:<REDACTED_MAC>",
+            "bt:<REDACTED_MAC>",
+            "host:<REDACTED_MDNS_HOST>",
+            "ipv6:<REDACTED_IPV6_LOCAL>",
+            "host:<REDACTED_HOST>",
+            "bluez_output.<REDACTED_MAC>.1.monitor",
+            "/org/bluez/hci0/dev_<REDACTED_MAC>",
+            // Safe diagnostics preserved intact:
+            "127.0.0.1:7000",
+            "rtsp://127.0.0.1:7000/info",
+            "::1",
+            "2001:db8::1",
+            "100.63.255.254",
+            "100.128.0.1",
+            "alsa_output.pci-0000_00_1f.3.analog-stereo.monitor",
+            "1920x1080@60",
+        ] {
+            assert!(
+                scrubbed.contains(expected),
+                "hardened scrubber missing expected output '{expected}':\n{scrubbed}"
+            );
+        }
+
+        // Verify placeholder-collision safety when username/hostname collide with placeholder words
+        // and longer-first matching when hostname embeds username (`alice-laptop` vs `alice`).
+        let collision = scrub_sensitive_text_with_context(
+            "Account user on host at /home/user/.config",
+            Some("/home/user"),
+            Some("user"),
+            Some("host"),
+        );
+        assert_eq!(
+            collision,
+            "Account <REDACTED_USER> on <REDACTED_HOST> at <REDACTED_HOME>/.config"
+        );
+
+        let longer_host = scrub_sensitive_text_with_context(
+            "ALICE on ALICE-LAPTOP",
+            Some("/home/alice"),
+            Some("alice"),
+            Some("alice-laptop"),
+        );
+        assert_eq!(longer_host, "<REDACTED_USER> on <REDACTED_HOST>");
+    }
+
+    #[test]
+    fn test_pipewire_audio_probe_loop_timer_exits_cleanly_on_stalled_daemon() {
+        use std::os::unix::net::UnixStream;
+
+        let (client, mut stalled_server) = UnixStream::pair().expect("create unix socketpair");
+        let client_fd = OwnedFd::from(client);
+
+        let started = Instant::now();
+        let handle = thread::Builder::new()
+            .name("throwbeam-test-stalled-pw".to_string())
+            .spawn(move || {
+                pw::init();
+                let mainloop = pw::main_loop::MainLoopRc::new(None).expect("pw mainloop");
+                let context = pw::context::ContextRc::new(&mainloop, None).expect("pw context");
+                let core = context
+                    .connect_fd_rc(client_fd, None)
+                    .expect("pw connect_fd_rc");
+                probe_pipewire_audio_monitor_on_core(&mainloop, &core, Duration::from_millis(120))
+            })
+            .expect("spawn stalled pw probe thread");
+
+        let probe = handle
+            .join()
+            .expect("stalled pw probe thread must exit cleanly instead of hanging");
+        let elapsed = started.elapsed();
+
+        assert!(!probe.daemon_reachable);
+        assert_eq!(probe.audio_sink_count, 0);
+        assert_eq!(probe.monitor_port_count, 0);
+        assert_eq!(probe.active_playback_streams, 0);
+        assert!(
+            elapsed >= Duration::from_millis(90) && elapsed < Duration::from_secs(2),
+            "internal PipeWire loop timer must terminate stalled probe promptly (elapsed={elapsed:?})"
+        );
+
+        // Drain any initial PipeWire handshake bytes from the server peer and assert EOF,
+        // confirming the client socket FD was cleanly closed and not leaked.
+        stalled_server
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("set read timeout");
+        let mut drain_buf = [0u8; 4096];
+        let mut saw_eof = false;
+        for _ in 0..16 {
+            match stalled_server.read(&mut drain_buf) {
+                Ok(0) => {
+                    saw_eof = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => panic!("expected clean EOF on closed PipeWire client FD, got {err}"),
+            }
+        }
+        assert!(
+            saw_eof,
+            "stalled PipeWire server peer must observe EOF after probe exits"
+        );
+    }
+
+    #[test]
+    fn test_run_command_stdout_with_timeout_kills_hung_child_and_drains_large_stdout() {
+        // 1. Hung child process must be killed and reaped on timeout (never orphaned or zombied).
+        let pid_file = env::temp_dir().join(format!(
+            "throwbeam-doctor-timeout-pid-{}.tmp",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&pid_file);
+
+        let mut hung_cmd = Command::new("sh");
+        hung_cmd
+            .args(["-c", "echo $$ > \"$1\"; exec sleep 30", "_"])
+            .arg(&pid_file);
+
+        let t0 = Instant::now();
+        let hung_res = run_command_stdout_with_timeout(&mut hung_cmd, Duration::from_millis(200));
+        let elapsed = t0.elapsed();
+        assert!(hung_res.is_none(), "hung command must time out cleanly");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hung command timeout must stay bounded (elapsed={elapsed:?})"
+        );
+
+        if let Ok(pid_str) = fs::read_to_string(&pid_file) {
+            let _ = fs::remove_file(&pid_file);
+            if let Ok(child_pid) = pid_str.trim().parse::<u32>() {
+                assert!(
+                    !Path::new(&format!("/proc/{child_pid}")).exists(),
+                    "timed-out child PID {child_pid} must be killed and reaped (not orphaned or zombie)"
+                );
+            }
+        }
+
+        // 2. Large stdout exceeding Linux's 64 KiB pipe buffer must drain without deadlocking.
+        let mut large_cmd = Command::new("sh");
+        large_cmd.args([
+            "-c",
+            "i=0; while [ \"$i\" -lt 2500 ]; do printf '%d\\talsa_output.sink_%d.monitor\\tPipeWire\\tfloat32le\\tSUSPENDED\\n' \"$i\" \"$i\"; i=$((i+1)); done",
+        ]);
+        let large_out = run_command_stdout_with_timeout(&mut large_cmd, Duration::from_secs(5))
+            .expect("large stdout command must succeed without pipe deadlock");
+        assert!(
+            large_out.len() > 65_536,
+            "expected > 64 KiB stdout to exercise concurrent pipe draining (got {} B)",
+            large_out.len()
+        );
+        assert_eq!(
+            parse_pactl_monitor_sources_count(&String::from_utf8_lossy(&large_out)),
+            2500
+        );
+
+        // 3. Non-zero exit status returns None cleanly.
+        let mut fail_cmd = Command::new("sh");
+        fail_cmd.args(["-c", "exit 1"]);
+        assert!(run_command_stdout_with_timeout(&mut fail_cmd, Duration::from_secs(1)).is_none());
     }
 
     #[test]
