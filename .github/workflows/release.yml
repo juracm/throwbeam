@@ -26,7 +26,7 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install build and Debian packaging dependencies
         run: |
@@ -84,7 +84,7 @@ jobs:
           sudo apt-get remove -y throwbeam
 
       - name: Upload Ubuntu .deb artifact (${{ matrix.arch }})
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: throwbeam-ubuntu-${{ matrix.arch }}-deb
           path: target/debian/throwbeam_*_${{ matrix.arch }}.deb
@@ -106,7 +106,7 @@ jobs:
       options: --privileged
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Verify cargo-sources.json matches Cargo.lock
         run: python3 scripts/gen-flatpak-cargo-sources.py --check
@@ -276,7 +276,7 @@ jobs:
           flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam test-pattern --demo-sink --duration-secs 1
 
       - name: Upload Flatpak bundle and checksum artifacts (${{ matrix.arch }})
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: throwbeam-flatpak-${{ matrix.arch }}
           path: |
@@ -295,14 +295,14 @@ jobs:
       contents: write
     steps:
       - name: Download Debian package artifacts (amd64 + arm64)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: throwbeam-ubuntu-*-deb
           path: dist
           merge-multiple: true
 
       - name: Download Flatpak bundle artifacts (x86_64 + aarch64)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: throwbeam-flatpak-*
           path: dist
