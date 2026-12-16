@@ -143,7 +143,7 @@ Wayland single-window capture frequently emits **odd-pixel dimensions** (e.g., `
 4. **H.264 Encode Stage (`VAEntrypointEncSliceLP` / `VAEntrypointEncSlice`) & Hardware BRC:**
    - **Profile / Level:** H.264 Constrained Baseline (`profile_idc = 66`) or High (`profile_idc = 100`), Level `4.2` (`1080p60`), with packed SPS/PPS/Slice headers when requested by `VAConfigAttribEncPackedHeaders`.
    - **Zero B-Frames:** `ip_period = 1`, `max_num_ref_frames = 1` (`I`/`P` only, zero reordering latency).
-   - **Hardware Rate Control (BRC):** Dynamically negotiates `VA_RC_CBR` $\rightarrow$ `VA_RC_VBR` $\rightarrow$ `VA_RC_CQP` and submits `VAEncMiscParameterRateControl` (`min_qp = 20`, `window_size = 250 ms`, `disable_bit_stuffing = 1` for compact static repeats), `VAEncMiscParameterHRD` (`buffer_size = bitrate / 4`, `initial_buffer_fullness = bitrate / 8`), `VAEncMiscParameterFrameRate`, and (when advertised by `VAConfigAttribMaxFrameSize`) `VAEncMiscParameterMaxFrameSize` (`(bitrate / 5).max(1_600_000)` bits).
+   - **Hardware Rate Control (BRC) & Live Bitrate Updates:** Dynamically negotiates `VA_RC_CBR` $\rightarrow$ `VA_RC_VBR` $\rightarrow$ `VA_RC_CQP` and submits `VAEncMiscParameterRateControl` (`min_qp = 20`, `window_size = 250 ms`, `disable_bit_stuffing = 1` for compact static repeats), `VAEncMiscParameterHRD` (`buffer_size = bitrate / 4`, `initial_buffer_fullness = bitrate / 8`), `VAEncMiscParameterFrameRate`, and (when advertised by `VAConfigAttribMaxFrameSize`) `VAEncMiscParameterMaxFrameSize` (`(bitrate / 5).max(1_600_000)` bits). For closed-loop ABR (`H264VideoEncoder::update_bitrate`), VA-API, OpenH264 (`ENCODER_OPTION_BITRATE`), and `libx264` (`x264_encoder_reconfig`) all update target bitrate in place without tearing down the encoder context; see [v0.2-adaptive-audio-timing.md](v0.2-adaptive-audio-timing.md) §3.
    - Retains the most recently rendered `NV12` `VASurface` so the static-screen keepalive timer (§5.2) can re-encode it directly on the GPU with zero PipeWire traffic.
 
 ### 3.3 Annex-B to `PixelFormat::H264Avcc` Normalization & `CodecData` Extraction
@@ -155,7 +155,7 @@ Wayland single-window capture frequently emits **odd-pixel dimensions** (e.g., `
 
 ## 4. Zero-DSP PipeWire Audio Rate Match, `throwbeam_virtual_sink` & Per-App Isolation
 
-`PipeWireAudioCapture` captures desktop or single-application audio and feeds exact `352`-sample (`1408`-byte) stereo `S16LE` frames into `throwbeam_core::AudioFramer`.
+`PipeWireAudioCapture` captures desktop or single-application audio and feeds exact `352`-sample (`1408`-byte) stereo `S16LE` frames into `throwbeam_core::AudioFramer`. In standalone audio-only sessions (`--audio-only` or audio-only speakers), `LinuxCastPipeline` bypasses `xdg-desktop-portal` ScreenCast and video encoding entirely while driving `PipeWireAudioCapture` directly; see [v0.2-adaptive-audio-timing.md](v0.2-adaptive-audio-timing.md) §1.2.
 
 ### 4.1 Native `48,000 Hz F32LE -> S16LE` Zero-Resample Capture (with Automatic `44,100 Hz` Fallback)
 Linux desktops, browsers, and audio DSP tools run PipeWire's graph clock natively at `48,000 Hz` (`F32LE`). ThrowBeam creates an ephemeral virtual output sink named `throwbeam_virtual_sink` (`object.linger = "false"`, consistent `node.name` so WirePlumber remembers the user's preferred TV output volume across sessions and automatically removes the sink on stop; controlled directly by `throwbeam-gui`'s volume slider via `wpctl`/`pactl`).
@@ -223,8 +223,9 @@ All runtime metrics (capture fps, encode latency µs, encoder backend, static-ke
 ```bash
 throwbeam-cli cast \
   [--target 192.0.2.50:7000 | --demo-sink] \
-  [--monitor | --window | --virtual <WxH[@Hz]>] \
+  [--monitor | --window | --virtual <WxH[@Hz]> | --audio-only] \
   [--audio-app <name|pid|none>] \
+  [--quality <auto|1080p60|1080p30|720p60>] \
   [--fps <1..60>] \
   [--encoder <auto|vaapi|openh264|x264|nvenc>] \
   [--duration-secs <N>] \

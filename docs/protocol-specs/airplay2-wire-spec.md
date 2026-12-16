@@ -17,7 +17,7 @@ ThrowBeam discovers IPv4 receivers via two UFW-resilient concurrent paths (IPv6 
 1. **Shared `0.0.0.0:5353` Multi-Interface `QM` IPv4 mDNS (`core/src/discovery.rs`):** Binds `0.0.0.0:5353` with `SO_REUSEADDR = 1` (never `SO_REUSEPORT`, which fails cross-UID against `avahi-daemon`), falling back to ephemeral `0.0.0.0:0` only on bind error; enumerates active IPv4 multicast interfaces, joins `224.0.0.251`, and sends standard `QM` queries.
 2. **Linux `org.freedesktop.Avahi` D-Bus Fast Path (`linux/src/avahi.rs`):** Browses `_airplay._tcp` and `_raop._tcp` over IPv4 (`IF_UNSPEC`, `PROTO_INET`, `"local"`) via the system `avahi-daemon` D-Bus interface, resolving cached receivers in tens of milliseconds without triggering host UFW blocks on ephemeral UDP ports.
 
-When both services are discovered for the same hardware MAC (`deviceid`), attributes are merged by canonical device ID (`XX:XX:XX:XX:XX:XX`). macOS AirPlay Receiver hosts are automatically excluded from selectable targets (`DiscoveredDevice::is_macos_receiver()`).
+When both services are discovered for the same hardware MAC (`deviceid`), attributes are merged by canonical device ID (`XX:XX:XX:XX:XX:XX`). macOS AirPlay Receiver hosts are automatically excluded from selectable targets (`DiscoveredDevice::is_macos_receiver()`). Audio-only AirPlay 2 speakers (where `FeatureAudio` is set and `FeatureScreen` bit `7` is clear) are classified and retained alongside display receivers; see [v0.2-adaptive-audio-timing.md](v0.2-adaptive-audio-timing.md) §1.1.
 
 #### TXT Record Attributes (`_airplay._tcp`)
 | Key | Alias (`_raop._tcp`) | Format | Description |
@@ -277,6 +277,7 @@ Verifies HAP channel encryption and readiness (`RTSP/1.0 200 OK`). In `"PTP"` mo
   }
   ```
 - **Response:** Extracts receiver TCP `dataPort` for the H.264 video stream.
+- **Audio-Only Sessions (`SessionStreamMode::AudioOnly`):** Audio-only sessions (e.g., HomePod / AirPlay 2 speakers or explicit `--audio-only` casting) set `"isScreenMirroringSession": false` in Phase 1, `"usingScreen": false` in Phase 2, **skip Phase 3 (`type = 110`) completely**, and list only `type = 96` in the first `TEARDOWN`; see [v0.2-adaptive-audio-timing.md](v0.2-adaptive-audio-timing.md) §1.2.
 
 ### 3.5 Playout Start, Keepalive & Dual `TEARDOWN`
 1. **`RECORD`:** Sent if `skipRecord == false` with headers `Range: npt=0-` and `RTP-Info: seq=1;rtptime=<negotiated_sample_rate>` (`48000` at `48 kHz`, `44100` at `44.1 kHz`).
@@ -409,4 +410,4 @@ On Linux, `/proc/net/wireless` provides unprivileged real-time Wi-Fi telemetry (
 - **Initial Resolution Selection (`WifiLinkMetrics::recommended_initial_resolution()`):**
   - Wired Ethernet / loopback (no Wi-Fi interface) or strong Wi-Fi (`SignalDBM >= -63 dBm` and `LinkQuality >= 46/70`) -> start at `1080p60` (`1920x1080`).
   - Moderate/weak Wi-Fi -> start at `720p60` (`1280x720`) for lower bitrate headroom and zero-drop latency.
-- *(Note: ThrowBeam selects the canvas resolution at session startup via `/proc/net/wireless` and reports live RSSI in `EngineTelemetry`; dynamic mid-stream resolution switching is not implemented.)*
+- *(Note: ThrowBeam selects the even-aligned canvas resolution at session startup via `/proc/net/wireless` or the chosen quality preset and reports live RSSI in `EngineTelemetry`; dynamic mid-stream resolution switching is intentionally avoided to prevent `tvOS` decoder resets, while closed-loop AIMD bitrate adaptation adjusts video bitrate dynamically within the active preset's bounds. See [v0.2-adaptive-audio-timing.md](v0.2-adaptive-audio-timing.md) §2–§3 for the third-party TV timing/compatibility matrix and closed-loop ABR invariants.)*
