@@ -230,7 +230,7 @@ Priority: optional
 Homepage: ${HOMEPAGE}
 Depends: ${DEPENDS_LINE}
 Recommends: pipewire, wireplumber | pulseaudio-utils, xdg-desktop-portal, xdg-desktop-portal-gnome | xdg-desktop-portal-kde | xdg-desktop-portal-wlr | xdg-desktop-portal-backend, libva2, libva-drm2, avahi-daemon, fonts-dejavu-core, libopenh264-8
-Suggests: va-driver-all | va-driver, intel-media-va-driver | intel-media-va-driver-non-free, mesa-va-drivers | mesa-libgallium, gnome-shell-extension-appindicator | gnome-shell-ubuntu-extensions
+Suggests: va-driver-all | va-driver, intel-media-va-driver | intel-media-va-driver-non-free, mesa-va-drivers | mesa-libgallium, libx264-165 | libx264-164, gnome-shell-extension-appindicator | gnome-shell-ubuntu-extensions
 Description: Wireless screen and audio casting for Linux Wayland
  ThrowBeam wirelessly mirrors or extends your Linux Wayland desktop, a single
  application window, or a virtual second display with synced audio to Apple TV

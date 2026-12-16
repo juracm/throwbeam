@@ -55,9 +55,10 @@ python3 scripts/gen-flatpak-cargo-sources.py --check
 | `--socket=wayland` | Native Wayland UI rendering (`iced_tiny_skia`) and ScreenCast portal surface |
 | `--share=network` | RTSP/NTP/PTP/video/audio streaming and mDNS discovery to LAN receivers |
 | `--device=dri` | Zero-copy PipeWire DMA-BUF import and runtime-loaded VA-API hardware encoding |
-| `--filesystem=xdg-run/pipewire-0` | Ephemeral virtual PipeWire audio sink (`throwbeam_virtual_sink`) and per-application audio isolation |
+| `--filesystem=xdg-run/pipewire-0` | Ephemeral virtual PipeWire audio sink (`throwbeam_virtual_sink`), per-application audio isolation, and standalone audio-only default sink monitor capture |
+| `--socket=pulseaudio` | Control Sheet volume slider (`pactl`) for screen-mirroring / virtual-sink audio and `doctor` PulseAudio monitor fallback |
 | `--talk-name=org.kde.StatusNotifierWatcher` | Windowless system-tray icon (`StatusNotifierItem` + `DBusMenu`) |
-| `--system-talk-name=org.freedesktop.Avahi` | Concurrent Avahi D-Bus IPv4 fast-path receiver discovery alongside UFW-safe mDNS |
+| `--system-talk-name=org.freedesktop.Avahi` | Concurrent Avahi D-Bus IPv4 fast-path receiver discovery (`_airplay._tcp` and `_raop._tcp`) alongside UFW-safe mDNS |
 
 ## Flathub Submission Checklist
 

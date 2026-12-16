@@ -1,4 +1,4 @@
-.TH THROWBEAM-CLI 1 "2026-12-07" "ThrowBeam 0.1.1" "User Commands"
+.TH THROWBEAM-CLI 1 "2026-12-16" "ThrowBeam 0.2.0" "User Commands"
 .SH NAME
 throwbeam-cli \- command-line interface for ThrowBeam Wayland wireless display and audio casting
 .SH SYNOPSIS
@@ -11,20 +11,23 @@ throwbeam-cli \- command-line interface for ThrowBeam Wayland wireless display a
 .SH DESCRIPTION
 .B throwbeam-cli
 provides command-line discovery, HomeKit HAP pairing, synthetic test-pattern
-streaming, zero-copy Wayland/PipeWire screen and lossless audio casting,
-PipeWire audio-target enumeration, and privacy-redacted system diagnostics for
-ThrowBeam.
+streaming, zero-copy Wayland/PipeWire screen and lossless audio casting with
+closed-loop adaptive bitrate (ABR), portal-free audio-only casting to wireless
+speakers, PipeWire audio-target enumeration, and privacy-redacted system
+diagnostics for ThrowBeam.
 .PP
 All network-facing subcommands drive the pure sans-I/O
 .I AirPlay2Session
-protocol core over Tokio with UFW-safe clock synchronization and graceful
-session teardown.
+protocol core over Tokio with UFW-safe automatic NTP/PTP clock synchronization
+and graceful session teardown.
 .SH COMMANDS
 .TP
 .B discover
-Discover compatible wireless display receivers concurrently via Avahi D-Bus and
-multicast DNS, inspect a single receiver over Direct-IP, or decode a 64-bit
-feature bitmask.
+Discover compatible wireless display and audio-only speaker receivers
+.RI ( _airplay._tcp " and " _raop._tcp )
+concurrently via Avahi D-Bus and multicast DNS, inspect a single receiver over
+Direct-IP, or decode a 64-bit feature bitmask (reporting display + audio vs.\&
+audio-only speaker capability).
 .TP
 .B pair
 Perform HomeKit HAP SRP-6a pairing with a receiver and persist Ed25519
@@ -37,16 +40,25 @@ the in-process loopback receiver without requiring a Wayland desktop session.
 .B cast
 Capture a Wayland monitor, single window, or virtual extended display via
 .I xdg-desktop-portal
-and PipeWire, encode via runtime-loaded VA-API, OpenH264, or libx264, and cast video and
-lossless audio to a receiver or the in-process demo sink.
+and PipeWire, encode via runtime-loaded VA-API, OpenH264, or libx264 with
+closed-loop adaptive bitrate (ABR) quality presets
+.RB ( auto ", " 1080p60 ", " 1080p30 ", " 720p60 ),
+and cast video and lossless audio, or stream lossless audio only via
+.B \-\-audio\-only
+(skipping screen capture and video encoding) to compatible wireless speakers,
+display receivers, or the in-process demo sink.
 .TP
 .B audio-targets
 List active PipeWire playback streams that can be isolated with
 .BR \-\-audio\-app .
 .TP
 .B doctor
-Inspect Wayland, PipeWire, VA-API, OpenH264, libx264, Avahi, and firewall readiness, and
-optionally generate a privacy-redacted diagnostic report or JSON output.
+Inspect Wayland, PipeWire, VA-API, OpenH264, and libx264 (including per-encoder
+ABR dynamic bitrate support), non-destructive UDP 319/320 PTP vs.\& NTP timing
+fallback, portal-independent PipeWire/PulseAudio audio-only monitors,
+.IR _airplay._tcp / _raop._tcp
+speaker discovery, Avahi, and firewall readiness, and optionally generate a
+privacy-redacted diagnostic report or JSON output.
 .SH OPTIONS
 .TP
 .BR \-h ", " \-\-help
@@ -91,7 +103,13 @@ Print version information and exit.
 .BR \-\-monitor ,
 .BR \-\-window ,
 .BR \-\-virtual " " \fIWxH[@Hz]\fR,
+.BR \-\-audio\-only
+(portal-free lossless audio-only streaming; cannot be combined with
+.BR \-\-audio\-app " " none ),
 .BR \-\-audio\-app " " \fINAME|PID|none\fR,
+.BR \-q ", " \-\-quality " " \fIauto|1080p60|1080p30|720p60\fR
+(quality preset and adaptive bitrate profile; default
+.BR auto ),
 .BR \-\-fps " " \fIFPS\fR,
 .BR \-\-encoder " " \fIauto|vaapi|openh264|x264|nvenc\fR,
 .BR \-d ", " \-\-duration\-secs " " \fISECS\fR,
@@ -103,7 +121,8 @@ Print version information and exit.
 .TP
 .B doctor options
 .BR \-b ", " \-\-bundle
-(write a privacy-redacted diagnostic bundle),
+(write a privacy-redacted diagnostic bundle including PTP/NTP timing, ABR
+encoder, and audio-only readiness probes),
 .BR \-j ", " \-\-json
 (print structured JSON diagnostics).
 .SH ENVIRONMENT
