@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -25,6 +25,7 @@ use pw::properties::properties;
 use pw::spa;
 use pw::types::ObjectType;
 use serde::{Deserialize, Serialize};
+use spa::buffer::ChunkFlags;
 use spa::param::audio::{AudioFormat as SpaAudioFormat, AudioInfoRaw};
 use spa::param::ParamType;
 use spa::pod::serialize::PodSerializer;
@@ -218,6 +219,14 @@ fn enumerate_audio_targets_blocking() -> Result<Vec<PipeWireAudioTarget>, CoreEr
         .sync(0)
         .map_err(|e| CoreError::Capture(format!("PipeWire core.sync failed: {e}")))?;
 
+    let ml_timeout = mainloop.downgrade();
+    let timeout_timer = mainloop.loop_().add_timer(move |_| {
+        if let Some(ml) = ml_timeout.upgrade() {
+            ml.quit();
+        }
+    });
+    let _ = timeout_timer.update_timer(Some(Duration::from_millis(2500)), None);
+
     let ml_weak = mainloop.downgrade();
     let _core_listener = core
         .add_listener_local()
@@ -231,6 +240,11 @@ fn enumerate_audio_targets_blocking() -> Result<Vec<PipeWireAudioTarget>, CoreEr
         .register();
 
     mainloop.run();
+
+    drop(timeout_timer);
+    drop(_core_listener);
+    drop(_reg_listener);
+    drop(registry);
 
     let client_map = clients.borrow();
     let mut out: Vec<PipeWireAudioTarget> = nodes
@@ -384,16 +398,45 @@ impl AppAudioMatcher {
     }
 }
 
+/// Idle wall-clock jump threshold (`150 ms`, matching AirPlay 2's `had_idle_gap` window) beyond
+/// which an unpadded callback gap re-anchors [`AudioQuantumAccumulator`] forward onto live
+/// `CLOCK_MONOTONIC` while preserving strict PTS monotonicity.
+pub const AUDIO_PTS_GAP_REANCHOR_NS: u64 = 150_000_000;
+
+/// Normalizes an AirPlay 2 PipeWire capture sample rate to either native `48,000 Hz` or
+/// `44,100 Hz` fallback.
+#[inline]
+pub const fn normalize_audio_sample_rate(sample_rate: u32) -> u32 {
+    if sample_rate == AUDIO_SAMPLE_RATE_48K {
+        AUDIO_SAMPLE_RATE_48K
+    } else {
+        AUDIO_SAMPLE_RATE
+    }
+}
+
+/// Computes the exact integer-truncated nanosecond span of `samples` audio frames at
+/// `sample_rate` (`48,000 Hz` or `44,100 Hz`) using `u128` rational arithmetic so long-running
+/// streams accumulate zero rounding drift.
+#[inline]
+pub const fn exact_samples_duration_ns(samples: u64, sample_rate: u32) -> u64 {
+    let sr = normalize_audio_sample_rate(sample_rate) as u128;
+    (((samples as u128) * 1_000_000_000u128) / sr) as u64
+}
+
 /// Fixed-quantum PCM accumulator slicing arbitrary PipeWire chunk sizes (`256`, `512`, `1024`,
 /// odd remainders) into exact `1408`-byte (`352` stereo S16LE samples @ `48 kHz` or `44.1 kHz`)
 /// AirPlay 2 frames using an inline remainder buffer (zero `Vec::drain` byte shifting and
-/// single-copy emission).
+/// single-copy emission), anchored to a drift-free monotonic rational sample timeline.
 pub struct AudioQuantumAccumulator {
     sample_rate: u32,
     frame_duration_ns: u64,
     pending: [u8; RAW_PCM_FRAME_BYTES],
     pending_len: usize,
     sequence: u64,
+    anchor_pts_ns: Option<u64>,
+    samples_since_anchor: u64,
+    last_emitted_pts_ns: Option<u64>,
+    last_push_wall_ns: Option<u64>,
 }
 
 impl AudioQuantumAccumulator {
@@ -402,17 +445,17 @@ impl AudioQuantumAccumulator {
     }
 
     pub fn with_sample_rate(sample_rate: u32) -> Self {
-        let sr = if sample_rate == AUDIO_SAMPLE_RATE_48K {
-            AUDIO_SAMPLE_RATE_48K
-        } else {
-            AUDIO_SAMPLE_RATE
-        };
+        let sr = normalize_audio_sample_rate(sample_rate);
         Self {
             sample_rate: sr,
             frame_duration_ns: audio_frame_duration_ns(sr),
             pending: [0u8; RAW_PCM_FRAME_BYTES],
             pending_len: 0,
             sequence: 0,
+            anchor_pts_ns: None,
+            samples_since_anchor: 0,
+            last_emitted_pts_ns: None,
+            last_push_wall_ns: None,
         }
     }
 
@@ -421,8 +464,114 @@ impl AudioQuantumAccumulator {
         self.sample_rate
     }
 
+    /// Nominal nanosecond duration of one `352`-sample ALAC/PCM frame at [`Self::sample_rate`].
+    #[inline]
+    pub const fn frame_duration_ns(&self) -> u64 {
+        self.frame_duration_ns
+    }
+
+    /// Next monotonic frame sequence number (equal to total frames emitted so far).
+    #[inline]
+    pub const fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// Presentation timestamp (`pts_ns`) of the most recently emitted frame, if any.
+    #[inline]
+    pub const fn last_emitted_pts_ns(&self) -> Option<u64> {
+        self.last_emitted_pts_ns
+    }
+
+    /// Expected `pts_ns` of the next emitted frame on the current rational sample grid.
+    #[inline]
+    pub fn next_expected_pts_ns(&self) -> Option<u64> {
+        self.anchor_pts_ns.map(|anchor| {
+            anchor.saturating_add(exact_samples_duration_ns(
+                self.samples_since_anchor,
+                self.sample_rate,
+            ))
+        })
+    }
+
+    /// Discards any sub-quantum tail bytes buffered in `pending` without altering the monotonic
+    /// frame sequence or timestamp timeline.
+    pub fn reset_pending(&mut self) {
+        self.pending_len = 0;
+    }
+
+    fn maybe_reanchor_for_gap(&mut self, base_pts_ns: u64) {
+        if let Some(prev_wall) = self.last_push_wall_ns {
+            let wall_gap = base_pts_ns.saturating_sub(prev_wall);
+            if wall_gap > AUDIO_PTS_GAP_REANCHOR_NS {
+                let expected_next = self.next_expected_pts_ns().unwrap_or(base_pts_ns);
+                if base_pts_ns > expected_next {
+                    let min_mono = self.last_emitted_pts_ns.map_or(base_pts_ns, |prev| {
+                        prev.saturating_add(self.frame_duration_ns)
+                    });
+                    self.anchor_pts_ns = Some(base_pts_ns.max(min_mono));
+                    self.samples_since_anchor = 0;
+                }
+            }
+        }
+        self.last_push_wall_ns = Some(
+            self.last_push_wall_ns
+                .map_or(base_pts_ns, |prev| prev.max(base_pts_ns)),
+        );
+    }
+
+    fn next_frame_pts(&mut self, fallback_base_pts_ns: u64) -> u64 {
+        let anchor = match self.anchor_pts_ns {
+            Some(a) => a,
+            None => {
+                let start = match self.last_emitted_pts_ns {
+                    Some(prev) => {
+                        fallback_base_pts_ns.max(prev.saturating_add(self.frame_duration_ns))
+                    }
+                    None => fallback_base_pts_ns,
+                };
+                self.anchor_pts_ns = Some(start);
+                self.samples_since_anchor = 0;
+                start
+            }
+        };
+
+        let mut pts = anchor.saturating_add(exact_samples_duration_ns(
+            self.samples_since_anchor,
+            self.sample_rate,
+        ));
+        if let Some(prev) = self.last_emitted_pts_ns {
+            if pts <= prev {
+                pts = prev.saturating_add(self.frame_duration_ns.max(1));
+            }
+        }
+        self.samples_since_anchor = self
+            .samples_since_anchor
+            .saturating_add(u64::from(ALAC_FRAME_SAMPLES));
+        self.last_emitted_pts_ns = Some(pts);
+        pts
+    }
+
+    fn build_frame(&mut self, fallback_base_pts_ns: u64, payload: Vec<u8>) -> AudioFrame {
+        let seq = self.sequence;
+        self.sequence = self.sequence.saturating_add(1);
+        let pts_ns = self.next_frame_pts(fallback_base_pts_ns);
+        AudioFrame {
+            sequence: seq,
+            sample_rate: self.sample_rate,
+            channels: ALAC_CHANNELS,
+            samples_per_channel: ALAC_FRAME_SAMPLES,
+            pts_ns,
+            format: AudioFormat::PcmS16Le,
+            payload,
+        }
+    }
+
     /// Appends raw stereo `S16LE` PCM bytes and invokes `emit` for every complete
     /// `1408`-byte (`352`-sample) AirPlay 2 quantum.
+    ///
+    /// Emitted frame timestamps follow an exact rational sample timeline anchored to `base_pts_ns`
+    /// (zero cumulative rounding drift and immune to callback burst jitter), re-anchoring cleanly
+    /// forward after unpadded pauses exceeding [`AUDIO_PTS_GAP_REANCHOR_NS`].
     pub fn push_bytes<F>(&mut self, pcm_s16le: &[u8], base_pts_ns: u64, mut emit: F)
     where
         F: FnMut(AudioFrame),
@@ -430,6 +579,8 @@ impl AudioQuantumAccumulator {
         if pcm_s16le.is_empty() {
             return;
         }
+
+        self.maybe_reanchor_for_gap(base_pts_ns);
 
         if self.pending_len + pcm_s16le.len() < RAW_PCM_FRAME_BYTES {
             self.pending[self.pending_len..self.pending_len + pcm_s16le.len()]
@@ -439,7 +590,6 @@ impl AudioQuantumAccumulator {
         }
 
         let mut src_offset = 0usize;
-        let mut frame_idx_in_batch = 0u64;
 
         // 1. Complete any buffered partial quantum first
         if self.pending_len > 0 {
@@ -450,20 +600,8 @@ impl AudioQuantumAccumulator {
             self.pending_len = 0;
             src_offset = need;
 
-            let seq = self.sequence;
-            self.sequence = self.sequence.saturating_add(1);
-            let pts_ns = base_pts_ns;
-            frame_idx_in_batch = 1;
-
-            emit(AudioFrame {
-                sequence: seq,
-                sample_rate: self.sample_rate,
-                channels: ALAC_CHANNELS,
-                samples_per_channel: ALAC_FRAME_SAMPLES,
-                pts_ns,
-                format: AudioFormat::PcmS16Le,
-                payload,
-            });
+            let frame = self.build_frame(base_pts_ns, payload);
+            emit(frame);
         }
 
         // 2. Slice complete 1408-byte quanta directly from `pcm_s16le` (single copy, zero shift)
@@ -471,21 +609,8 @@ impl AudioQuantumAccumulator {
             let payload = pcm_s16le[src_offset..src_offset + RAW_PCM_FRAME_BYTES].to_vec();
             src_offset += RAW_PCM_FRAME_BYTES;
 
-            let seq = self.sequence;
-            self.sequence = self.sequence.saturating_add(1);
-            let pts_ns = base_pts_ns
-                .saturating_add(frame_idx_in_batch.saturating_mul(self.frame_duration_ns));
-            frame_idx_in_batch = frame_idx_in_batch.saturating_add(1);
-
-            emit(AudioFrame {
-                sequence: seq,
-                sample_rate: self.sample_rate,
-                channels: ALAC_CHANNELS,
-                samples_per_channel: ALAC_FRAME_SAMPLES,
-                pts_ns,
-                format: AudioFormat::PcmS16Le,
-                payload,
-            });
+            let frame = self.build_frame(base_pts_ns, payload);
+            emit(frame);
         }
 
         // 3. Stash any sub-quantum tail (< 1408 bytes) inline for the next callback
@@ -496,9 +621,463 @@ impl AudioQuantumAccumulator {
         }
     }
 
+    /// Zero-pads any partial sub-quantum tail currently buffered in `pending` and emits it as a
+    /// complete `1408`-byte ALAC-ready frame so audio pausing mid-quantum never leaves stale bytes
+    /// to click upon resume. Returns `true` if a partial frame was flushed.
+    pub fn flush_pending_with_silence<F>(&mut self, now_pts_ns: u64, mut emit: F) -> bool
+    where
+        F: FnMut(AudioFrame),
+    {
+        if self.pending_len == 0 {
+            return false;
+        }
+        self.maybe_reanchor_for_gap(now_pts_ns);
+        self.pending[self.pending_len..RAW_PCM_FRAME_BYTES].fill(0);
+        let payload = self.pending.to_vec();
+        self.pending_len = 0;
+        let frame = self.build_frame(now_pts_ns, payload);
+        emit(frame);
+        true
+    }
+
+    /// Emits a single `1408`-byte silence-padded frame on the exact monotonic sample timeline.
+    ///
+    /// If partial PCM bytes are currently buffered in `pending`, they are zero-padded and flushed
+    /// first so the stream transitions cleanly into silence without dropping or deferring tail
+    /// samples.
+    pub fn emit_silence_frame<F>(&mut self, now_pts_ns: u64, mut emit: F)
+    where
+        F: FnMut(AudioFrame),
+    {
+        if self.flush_pending_with_silence(now_pts_ns, &mut emit) {
+            return;
+        }
+        self.maybe_reanchor_for_gap(now_pts_ns);
+        let frame = self.build_frame(now_pts_ns, vec![0u8; RAW_PCM_FRAME_BYTES]);
+        emit(frame);
+    }
+
     pub fn buffered_bytes(&self) -> usize {
         self.pending_len
     }
+}
+
+/// Configuration for drift-free silence keepalive emission when PipeWire desktop audio is idle,
+/// paused, or unlinked (preventing AirPlay 2 `streamType = 96` starvation and `0x90` resets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SilencePacingConfig {
+    /// Whether the capture worker emits paced `352`-sample zero-PCM frames during idle gaps.
+    pub enabled: bool,
+    /// Idle duration before silence pacing engages when zero PipeWire links are active
+    /// (default: `40 ms`, well below AirPlay 2's `150 ms` discontinuity window).
+    pub unlinked_idle_threshold: Duration,
+    /// Idle duration before silence pacing engages when passive links (default sink monitor or
+    /// isolated app stream) are active (default: `120 ms` — above standard `1024`/`2048`/`4096`
+    /// PipeWire quanta, below AirPlay 2's `150 ms` idle-gap threshold).
+    pub linked_idle_threshold: Duration,
+    /// Emergency stall guard when `throwbeam_virtual_sink` (`node.pause-on-idle = false`) is
+    /// active (default: `250 ms` so it never races the null sink's native PipeWire clock).
+    pub virtual_sink_idle_threshold: Duration,
+    /// Maximum number of silence frames emitted per pacer tick (default: `4`).
+    pub max_burst_frames: usize,
+}
+
+impl SilencePacingConfig {
+    /// Disables automatic silence keepalive injection (used by legacy constructors where the
+    /// downstream consumer manages its own silence fallback).
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            unlinked_idle_threshold: Duration::from_millis(40),
+            linked_idle_threshold: Duration::from_millis(120),
+            virtual_sink_idle_threshold: Duration::from_millis(250),
+            max_burst_frames: 4,
+        }
+    }
+
+    /// Default standalone audio-only silence pacing tuned for AirPlay 2 speakers / HomePod /
+    /// Apple TV (`streamType = 96`).
+    pub const fn standalone_default() -> Self {
+        Self {
+            enabled: true,
+            unlinked_idle_threshold: Duration::from_millis(40),
+            linked_idle_threshold: Duration::from_millis(120),
+            virtual_sink_idle_threshold: Duration::from_millis(250),
+            max_burst_frames: 4,
+        }
+    }
+}
+
+impl Default for SilencePacingConfig {
+    fn default() -> Self {
+        Self::standalone_default()
+    }
+}
+
+/// Pure, drift-free rational silence pacer coordinating smooth idle keepalive emission between
+/// real PipeWire PCM bursts without ever racing active audio quanta.
+#[derive(Debug, Clone)]
+pub struct AudioSilencePacer {
+    config: SilencePacingConfig,
+    sample_rate: u32,
+    started_at_ns: u64,
+    last_pcm_ns: Option<u64>,
+    silence_anchor_ns: Option<u64>,
+    silence_frames_since_anchor: u64,
+    total_silence_frames: u64,
+}
+
+impl AudioSilencePacer {
+    pub fn new(sample_rate: u32, started_at_ns: u64, config: SilencePacingConfig) -> Self {
+        Self {
+            config,
+            sample_rate: normalize_audio_sample_rate(sample_rate),
+            started_at_ns,
+            last_pcm_ns: None,
+            silence_anchor_ns: None,
+            silence_frames_since_anchor: 0,
+            total_silence_frames: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn is_enabled(&self) -> bool {
+        self.config.enabled
+    }
+
+    #[inline]
+    pub const fn is_in_silence_mode(&self) -> bool {
+        self.silence_anchor_ns.is_some()
+    }
+
+    #[inline]
+    pub const fn total_silence_frames(&self) -> u64 {
+        self.total_silence_frames
+    }
+
+    /// Records arrival of live PipeWire PCM at `now_ns`, immediately disengaging silence pacing.
+    pub fn on_pcm_received(&mut self, now_ns: u64) {
+        self.last_pcm_ns = Some(self.last_pcm_ns.map_or(now_ns, |prev| prev.max(now_ns)));
+        self.silence_anchor_ns = None;
+        self.silence_frames_since_anchor = 0;
+    }
+
+    #[inline]
+    fn idle_threshold_ns(&self, has_active_links: bool, uses_virtual_sink: bool) -> u64 {
+        let dur = if uses_virtual_sink {
+            self.config.virtual_sink_idle_threshold
+        } else if has_active_links {
+            self.config.linked_idle_threshold
+        } else {
+            self.config.unlinked_idle_threshold
+        };
+        dur.as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    /// Returns how many `352`-sample silence frames are due at `now_ns`.
+    ///
+    /// Uses exact rational sample-rate math (`(elapsed_ns * sample_rate) / (352 * 1e9)`) so long
+    /// idle periods pace at `48,000.000 Hz` / `44,100.000 Hz` with zero drift, while clamping
+    /// extreme OS suspend/scheduler stalls to avoid flooding the ring buffer.
+    pub fn frames_due(
+        &mut self,
+        now_ns: u64,
+        has_active_links: bool,
+        uses_virtual_sink: bool,
+    ) -> usize {
+        if !self.config.enabled {
+            return 0;
+        }
+        let reference_ns = self.last_pcm_ns.unwrap_or(self.started_at_ns);
+        let idle_ns = now_ns.saturating_sub(reference_ns);
+        if idle_ns < self.idle_threshold_ns(has_active_links, uses_virtual_sink) {
+            return 0;
+        }
+
+        let Some(anchor) = self.silence_anchor_ns else {
+            self.silence_anchor_ns = Some(now_ns);
+            self.silence_frames_since_anchor = 1;
+            self.total_silence_frames = self.total_silence_frames.saturating_add(1);
+            return 1;
+        };
+
+        let elapsed_ns = now_ns.saturating_sub(anchor) as u128;
+        let denom = u128::from(ALAC_FRAME_SAMPLES) * 1_000_000_000u128;
+        let expected_total = 1u64.saturating_add(
+            ((elapsed_ns * u128::from(self.sample_rate)) / denom).min(u64::MAX as u128) as u64,
+        );
+        if expected_total <= self.silence_frames_since_anchor {
+            return 0;
+        }
+
+        let due = expected_total - self.silence_frames_since_anchor;
+        let max_burst = self.config.max_burst_frames.max(1) as u64;
+        if due > max_burst.saturating_mul(4) {
+            // Severe OS stall / suspend: re-anchor cleanly instead of flooding the 64-slot ring.
+            self.silence_anchor_ns = Some(now_ns);
+            self.silence_frames_since_anchor = 1;
+            self.total_silence_frames = self.total_silence_frames.saturating_add(1);
+            return 1;
+        }
+
+        let emit_count = due.min(max_burst);
+        self.silence_frames_since_anchor =
+            self.silence_frames_since_anchor.saturating_add(emit_count);
+        self.total_silence_frames = self.total_silence_frames.saturating_add(emit_count);
+        emit_count as usize
+    }
+}
+
+/// How standalone PipeWire audio capture selects and routes desktop audio (no portal or video
+/// stream required).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioCaptureSource {
+    /// Creates ThrowBeam's ephemeral `throwbeam_virtual_sink`, routes desktop default output to
+    /// it (muting local speakers for zero echo), and captures its `monitor_FL`/`monitor_FR` ports.
+    VirtualSink {
+        /// Optional friendly sink description (e.g., `"ThrowBeam (HomePod)"`).
+        description: Option<String>,
+    },
+    /// Attaches read-only to the host's active default PipeWire output sink monitor
+    /// (`default.audio.sink`'s `monitor_FL`/`monitor_FR` ports) without muting local speakers or
+    /// mutating PipeWire default-sink metadata. Automatically follows default output switches.
+    DefaultSinkMonitor,
+    /// Captures all active `Stream/Output/Audio` playback nodes pre-mute (works even when local
+    /// hardware speakers are muted, without touching default-sink metadata).
+    PreMuteSystemMix,
+    /// Isolates a specific application or PipeWire playback node (`PipeWireNode` /
+    /// `ApplicationProcess`).
+    IsolatedTarget(AudioIsolationTarget),
+}
+
+impl AudioCaptureSource {
+    /// Converts a legacy [`AudioIsolationTarget`] + optional virtual sink description into an
+    /// explicit [`AudioCaptureSource`].
+    pub fn from_isolation_target(
+        target: AudioIsolationTarget,
+        virtual_sink_description: Option<String>,
+    ) -> Self {
+        match target {
+            AudioIsolationTarget::SystemMix {
+                mute_local_speakers: true,
+            } => Self::VirtualSink {
+                description: virtual_sink_description,
+            },
+            AudioIsolationTarget::SystemMix {
+                mute_local_speakers: false,
+            } => Self::PreMuteSystemMix,
+            other => Self::IsolatedTarget(other),
+        }
+    }
+}
+
+/// Configuration builder for standalone PipeWire audio-only capture (AirPlay 2 speakers, HomePod,
+/// Apple TV audio-only sessions with no Wayland `ScreenCast` portal or video clock).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandaloneAudioCaptureConfig {
+    /// Audio routing source (`DefaultSinkMonitor`, `VirtualSink`, `PreMuteSystemMix`, or app).
+    pub source: AudioCaptureSource,
+    /// Capture sample rate (`48,000 Hz` native zero-resample or `44,100 Hz` ALAC fallback).
+    pub sample_rate: u32,
+    /// Drift-free idle silence keepalive pacing (enabled by default in standalone mode).
+    pub silence_pacing: SilencePacingConfig,
+    /// PipeWire `node.name` used when `source` is [`AudioCaptureSource::VirtualSink`].
+    pub virtual_sink_name: String,
+    /// Whether [`AudioCaptureSource::VirtualSink`] manages PipeWire `default.configured.audio.sink`
+    /// and restores it on stop (ignored for non-virtual-sink sources).
+    pub manage_default_sink: bool,
+}
+
+impl StandaloneAudioCaptureConfig {
+    /// Captures the host's active default desktop output sink monitor (`monitor_FL`/`monitor_FR`)
+    /// read-only at `48,000 Hz` with standalone silence pacing enabled.
+    pub fn default_sink_monitor() -> Self {
+        Self {
+            source: AudioCaptureSource::DefaultSinkMonitor,
+            sample_rate: AUDIO_SAMPLE_RATE_48K,
+            silence_pacing: SilencePacingConfig::standalone_default(),
+            virtual_sink_name: THROWBEAM_VIRTUAL_SINK_NAME.to_string(),
+            manage_default_sink: false,
+        }
+    }
+
+    /// Creates ThrowBeam's echo-free ephemeral virtual output sink (`throwbeam_virtual_sink`) at
+    /// `48,000 Hz` with automatic default-sink routing + restore and standalone silence pacing.
+    pub fn virtual_sink(description: Option<String>) -> Self {
+        Self {
+            source: AudioCaptureSource::VirtualSink { description },
+            sample_rate: AUDIO_SAMPLE_RATE_48K,
+            silence_pacing: SilencePacingConfig::standalone_default(),
+            virtual_sink_name: THROWBEAM_VIRTUAL_SINK_NAME.to_string(),
+            manage_default_sink: true,
+        }
+    }
+
+    /// Captures all active `Stream/Output/Audio` playback streams pre-mute at `48,000 Hz` with
+    /// standalone silence pacing enabled.
+    pub fn pre_mute_system_mix() -> Self {
+        Self {
+            source: AudioCaptureSource::PreMuteSystemMix,
+            sample_rate: AUDIO_SAMPLE_RATE_48K,
+            silence_pacing: SilencePacingConfig::standalone_default(),
+            virtual_sink_name: THROWBEAM_VIRTUAL_SINK_NAME.to_string(),
+            manage_default_sink: false,
+        }
+    }
+
+    /// Builds a standalone audio-only capture config from an [`AudioIsolationTarget`] and optional
+    /// virtual sink description, with standalone silence pacing enabled.
+    pub fn for_target(
+        target: AudioIsolationTarget,
+        virtual_sink_description: Option<String>,
+    ) -> Self {
+        let source = AudioCaptureSource::from_isolation_target(target, virtual_sink_description);
+        let manage_default_sink = matches!(source, AudioCaptureSource::VirtualSink { .. });
+        Self {
+            source,
+            sample_rate: AUDIO_SAMPLE_RATE_48K,
+            silence_pacing: SilencePacingConfig::standalone_default(),
+            virtual_sink_name: THROWBEAM_VIRTUAL_SINK_NAME.to_string(),
+            manage_default_sink,
+        }
+    }
+
+    /// Sets the capture sample rate, normalizing to `48,000 Hz` or `44,100 Hz`.
+    pub const fn with_sample_rate(mut self, sample_rate: u32) -> Self {
+        self.sample_rate = normalize_audio_sample_rate(sample_rate);
+        self
+    }
+
+    /// Configures `44,100 Hz` stereo capture (for HomePod / legacy AirPlay 2 `44.1 kHz` ALAC).
+    pub const fn with_alac_44k1(self) -> Self {
+        self.with_sample_rate(AUDIO_SAMPLE_RATE)
+    }
+
+    /// Configures native zero-resample `48,000 Hz` stereo capture.
+    pub const fn with_alac_48k(self) -> Self {
+        self.with_sample_rate(AUDIO_SAMPLE_RATE_48K)
+    }
+
+    /// Overrides the idle silence pacing configuration.
+    pub const fn with_silence_pacing(mut self, silence_pacing: SilencePacingConfig) -> Self {
+        self.silence_pacing = silence_pacing;
+        self
+    }
+
+    /// Disables automatic idle silence keepalive frames.
+    pub const fn without_silence_pacing(mut self) -> Self {
+        self.silence_pacing = SilencePacingConfig::disabled();
+        self
+    }
+
+    /// Sets a friendly sink description when using [`AudioCaptureSource::VirtualSink`].
+    pub fn with_virtual_sink_description(mut self, description: impl Into<String>) -> Self {
+        if let AudioCaptureSource::VirtualSink {
+            description: ref mut desc,
+        } = self.source
+        {
+            *desc = Some(description.into());
+        }
+        self
+    }
+
+    /// Overrides the virtual sink PipeWire `node.name` (primarily for isolated tests).
+    pub fn with_virtual_sink_name(mut self, name: impl Into<String>) -> Self {
+        self.virtual_sink_name = name.into();
+        self
+    }
+
+    /// Controls whether [`AudioCaptureSource::VirtualSink`] updates PipeWire default-sink metadata.
+    pub const fn with_manage_default_sink(mut self, manage: bool) -> Self {
+        self.manage_default_sink = manage;
+        self
+    }
+
+    /// Returns `true` when this config creates and monitors ThrowBeam's virtual output sink.
+    #[inline]
+    pub fn uses_virtual_sink(&self) -> bool {
+        matches!(self.source, AudioCaptureSource::VirtualSink { .. })
+    }
+}
+
+impl Default for StandaloneAudioCaptureConfig {
+    fn default() -> Self {
+        Self::default_sink_monitor()
+    }
+}
+
+/// Extracts the PipeWire sink `node.name` from a PipeWire `"default"` metadata value such as
+/// `{"name":"alsa_output.pci-0000_00_1f.3.analog-stereo"}` (or a plain non-JSON sink name).
+pub fn parse_pipewire_default_sink_name(meta_value: Option<&str>) -> Option<String> {
+    let raw = meta_value?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw.starts_with('{') {
+        return Some(raw.to_string());
+    }
+
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let (key, next_idx) = parse_json_string(raw, i)?;
+            i = next_idx;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b':' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if key == "name" {
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        let (val, _) = parse_json_string(raw, i)?;
+                        let trimmed = val.trim();
+                        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+                    }
+                    return None;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn parse_json_string(input: &str, open_quote_idx: usize) -> Option<(String, usize)> {
+    let bytes = input.as_bytes();
+    if bytes.get(open_quote_idx) != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut idx = open_quote_idx + 1;
+    let rest = input.get(idx..)?;
+    let mut chars = rest.char_indices();
+    while let Some((rel, ch)) = chars.next() {
+        match ch {
+            '"' => {
+                idx = open_quote_idx + 1 + rel + 1;
+                return Some((out, idx));
+            }
+            '\\' => {
+                let (_, esc) = chars.next()?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
 }
 
 /// Native `48,000 Hz` PipeWire capture stream latency (`1024/48000` = `21.33 ms`), matching
@@ -610,11 +1189,7 @@ fn build_audio_pod_with_format(
     sample_rate: u32,
     format: SpaAudioFormat,
 ) -> Result<Vec<u8>, CoreError> {
-    let sr = if sample_rate == AUDIO_SAMPLE_RATE_48K {
-        AUDIO_SAMPLE_RATE_48K
-    } else {
-        AUDIO_SAMPLE_RATE
-    };
+    let sr = normalize_audio_sample_rate(sample_rate);
     let mut info = AudioInfoRaw::new();
     info.set_format(format);
     info.set_rate(sr);
@@ -664,9 +1239,15 @@ pub struct PipeWireAudioCapture {
     running: Arc<AtomicBool>,
     sample_rate: u32,
     uses_virtual_sink: bool,
+    uses_silence_pacing: bool,
+    clock_base: Arc<MonotonicClockBase>,
+    audio_ring: Arc<ZeroCopyRingBuffer<AudioFrame, 64>>,
+    audio_notify: Arc<tokio::sync::Notify>,
     virtual_sink_node_id: Arc<AtomicU32>,
+    monitored_sink_node_id: Arc<AtomicU32>,
     active_links: Arc<AtomicUsize>,
     peak_permille: Arc<AtomicU32>,
+    silence_frames_emitted: Arc<AtomicU64>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -761,6 +1342,52 @@ impl PipeWireAudioCapture {
         )
     }
 
+    /// Starts standalone audio-only PipeWire capture using an explicit
+    /// [`StandaloneAudioCaptureConfig`] and caller-provided `clock_base`, `audio_ring`,
+    /// `audio_notify`, and optional telemetry atomics (zero portal or video dependency).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_standalone(
+        config: StandaloneAudioCaptureConfig,
+        clock_base: Arc<MonotonicClockBase>,
+        audio_ring: Arc<ZeroCopyRingBuffer<AudioFrame, 64>>,
+        audio_notify: Arc<tokio::sync::Notify>,
+        telemetry_links: Option<Arc<AtomicU32>>,
+        telemetry_peak: Option<Arc<AtomicU32>>,
+    ) -> Result<Self, CoreError> {
+        Self::start_with_config(
+            config,
+            clock_base,
+            audio_ring,
+            audio_notify,
+            telemetry_links,
+            telemetry_peak,
+        )
+    }
+
+    /// Starts completely self-contained standalone audio-only PipeWire capture with its own
+    /// [`MonotonicClockBase`], `ZeroCopyRingBuffer<AudioFrame, 64>`, and `tokio::sync::Notify`
+    /// accessible via [`Self::clock_base`], [`Self::audio_ring`], and [`Self::audio_notify`].
+    pub fn start_audio_only(config: StandaloneAudioCaptureConfig) -> Result<Self, CoreError> {
+        let clock_base = Arc::new(MonotonicClockBase::now());
+        let audio_ring = Arc::new(ZeroCopyRingBuffer::<AudioFrame, 64>::new());
+        let audio_notify = Arc::new(tokio::sync::Notify::new());
+        Self::start_with_config(config, clock_base, audio_ring, audio_notify, None, None)
+    }
+
+    /// Starts read-only capture of the host's default desktop PipeWire output sink monitor
+    /// (`monitor_FL`/`monitor_FR`) at `sample_rate` (`48,000 Hz` or `44,100 Hz`) with standalone
+    /// drift-free silence pacing enabled and zero mutation of system default-sink metadata.
+    pub fn start_default_monitor(
+        sample_rate: u32,
+        clock_base: Arc<MonotonicClockBase>,
+        audio_ring: Arc<ZeroCopyRingBuffer<AudioFrame, 64>>,
+        audio_notify: Arc<tokio::sync::Notify>,
+    ) -> Result<Self, CoreError> {
+        let config =
+            StandaloneAudioCaptureConfig::default_sink_monitor().with_sample_rate(sample_rate);
+        Self::start_with_config(config, clock_base, audio_ring, audio_notify, None, None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_internal(
         target: AudioIsolationTarget,
@@ -774,11 +1401,35 @@ impl PipeWireAudioCapture {
         telemetry_links: Option<Arc<AtomicU32>>,
         telemetry_peak: Option<Arc<AtomicU32>>,
     ) -> Result<Self, CoreError> {
-        let normalized_sr = if sample_rate == AUDIO_SAMPLE_RATE_48K {
-            AUDIO_SAMPLE_RATE_48K
-        } else {
-            AUDIO_SAMPLE_RATE
-        };
+        let config = StandaloneAudioCaptureConfig::for_target(target, virtual_sink_description)
+            .with_sample_rate(sample_rate)
+            .with_virtual_sink_name(virtual_sink_name)
+            .with_manage_default_sink(manage_default_sink)
+            .without_silence_pacing();
+        Self::start_with_config(
+            config,
+            clock_base,
+            audio_ring,
+            audio_notify,
+            telemetry_links,
+            telemetry_peak,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_config(
+        mut config: StandaloneAudioCaptureConfig,
+        clock_base: Arc<MonotonicClockBase>,
+        audio_ring: Arc<ZeroCopyRingBuffer<AudioFrame, 64>>,
+        audio_notify: Arc<tokio::sync::Notify>,
+        telemetry_links: Option<Arc<AtomicU32>>,
+        telemetry_peak: Option<Arc<AtomicU32>>,
+    ) -> Result<Self, CoreError> {
+        let normalized_sr = normalize_audio_sample_rate(config.sample_rate);
+        config.sample_rate = normalized_sr;
+        let uses_virtual_sink = config.uses_virtual_sink();
+        let uses_silence_pacing = config.silence_pacing.enabled;
+
         let (quit_tx, quit_rx) = pw::channel::channel::<()>();
         let (reassert_tx, reassert_rx) = pw::channel::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), CoreError>>(1);
@@ -788,39 +1439,42 @@ impl PipeWireAudioCapture {
         let active_links_thread = Arc::clone(&active_links);
         let virtual_sink_node_id = Arc::new(AtomicU32::new(pw::constants::ID_ANY));
         let virtual_sink_node_id_thread = Arc::clone(&virtual_sink_node_id);
+        let monitored_sink_node_id = Arc::new(AtomicU32::new(pw::constants::ID_ANY));
+        let monitored_sink_node_id_thread = Arc::clone(&monitored_sink_node_id);
         let peak_permille = telemetry_peak.unwrap_or_else(|| Arc::new(AtomicU32::new(0)));
         let peak_thread = Arc::clone(&peak_permille);
+        let silence_frames_emitted = Arc::new(AtomicU64::new(0));
+        let silence_frames_thread = Arc::clone(&silence_frames_emitted);
 
-        let uses_virtual_sink = matches!(
-            target,
-            AudioIsolationTarget::SystemMix {
-                mute_local_speakers: true
-            }
-        );
+        let clock_thread = Arc::clone(&clock_base);
+        let ring_thread = Arc::clone(&audio_ring);
+        let notify_thread = Arc::clone(&audio_notify);
 
         let join_handle = thread::Builder::new()
             .name("throwbeam-pw-audio".to_string())
             .spawn(move || {
                 pw::init();
+                let mut ready_tx_opt = Some(ready_tx);
                 let res = run_pw_audio_loop(
-                    target,
-                    virtual_sink_description,
-                    virtual_sink_name,
-                    manage_default_sink,
-                    normalized_sr,
-                    clock_base,
-                    audio_ring,
-                    audio_notify,
+                    config,
+                    clock_thread,
+                    ring_thread,
+                    notify_thread,
                     quit_rx,
                     reassert_rx,
                     running_thread,
                     virtual_sink_node_id_thread,
+                    monitored_sink_node_id_thread,
                     active_links_thread,
                     telemetry_links,
                     peak_thread,
-                    ready_tx,
+                    silence_frames_thread,
+                    &mut ready_tx_opt,
                 );
                 if let Err(e) = res {
+                    if let Some(tx) = ready_tx_opt.take() {
+                        let _ = tx.send(Err(e.clone()));
+                    }
                     eprintln!("[ThrowBeam][pw-audio] loop exited with error: {e}");
                 }
             })
@@ -833,16 +1487,24 @@ impl PipeWireAudioCapture {
                 running,
                 sample_rate: normalized_sr,
                 uses_virtual_sink,
+                uses_silence_pacing,
+                clock_base,
+                audio_ring,
+                audio_notify,
                 virtual_sink_node_id,
+                monitored_sink_node_id,
                 active_links,
                 peak_permille,
+                silence_frames_emitted,
                 join_handle: Some(join_handle),
             }),
             Ok(Err(e)) => {
+                running.store(false, Ordering::Release);
                 let _ = join_handle.join();
                 Err(e)
             }
             Err(_) => {
+                running.store(false, Ordering::Release);
                 let _ = quit_tx.send(());
                 let _ = join_handle.join();
                 Err(CoreError::Capture(
@@ -858,6 +1520,30 @@ impl PipeWireAudioCapture {
         self.sample_rate
     }
 
+    /// Returns `true` while the PipeWire audio capture thread is active.
+    #[inline]
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    /// Returns the shared [`MonotonicClockBase`] anchoring this capture stream's `pts_ns` timeline.
+    #[inline]
+    pub fn clock_base(&self) -> &Arc<MonotonicClockBase> {
+        &self.clock_base
+    }
+
+    /// Returns the lock-free `ZeroCopyRingBuffer<AudioFrame, 64>` fed by this capture stream.
+    #[inline]
+    pub fn audio_ring(&self) -> &Arc<ZeroCopyRingBuffer<AudioFrame, 64>> {
+        &self.audio_ring
+    }
+
+    /// Returns the wakeup notifier signaled whenever one or more audio frames are enqueued.
+    #[inline]
+    pub fn audio_notify(&self) -> &Arc<tokio::sync::Notify> {
+        &self.audio_notify
+    }
+
     /// Returns `true` when backed by ThrowBeam's continuous `support.null-audio-sink` virtual
     /// output sink (`SystemMix { mute_local_speakers: true }`), whose monitor ports emit
     /// PipeWire-clocked zero PCM automatically even when zero applications are playing.
@@ -865,10 +1551,24 @@ impl PipeWireAudioCapture {
         self.uses_virtual_sink
     }
 
+    /// Returns `true` when built-in drift-free idle silence pacing is enabled on this capture worker.
+    #[inline]
+    pub const fn uses_silence_pacing(&self) -> bool {
+        self.uses_silence_pacing
+    }
+
     /// Returns the PipeWire global `node.id` of the active virtual ThrowBeam output sink
     /// (`throwbeam_virtual_sink`), or `None` when not in virtual-sink mode or not yet bound.
     pub fn virtual_sink_node_id(&self) -> Option<u32> {
         let raw = self.virtual_sink_node_id.load(Ordering::Acquire);
+        (raw != pw::constants::ID_ANY).then_some(raw)
+    }
+
+    /// Returns the PipeWire global `node.id` of the active monitored default desktop output sink
+    /// in [`AudioCaptureSource::DefaultSinkMonitor`] mode, or `None` when not monitoring a
+    /// default sink or not yet resolved.
+    pub fn monitored_sink_node_id(&self) -> Option<u32> {
+        let raw = self.monitored_sink_node_id.load(Ordering::Acquire);
         (raw != pw::constants::ID_ANY).then_some(raw)
     }
 
@@ -880,6 +1580,12 @@ impl PipeWireAudioCapture {
     /// Returns the most recent captured audio peak level in permille (`0..=1000`).
     pub fn peak_level_permille(&self) -> u32 {
         self.peak_permille.load(Ordering::Relaxed)
+    }
+
+    /// Returns the cumulative number of silence-padded keepalive frames emitted by the built-in
+    /// silence pacer since this capture worker started.
+    pub fn silence_frames_emitted(&self) -> u64 {
+        self.silence_frames_emitted.load(Ordering::Relaxed)
     }
 
     /// Re-arms virtual-sink default routing protection across Wayland display/portal hot-swaps
@@ -894,6 +1600,8 @@ impl PipeWireAudioCapture {
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
         self.virtual_sink_node_id
+            .store(pw::constants::ID_ANY, Ordering::Release);
+        self.monitored_sink_node_id
             .store(pw::constants::ID_ANY, Ordering::Release);
         let _ = self.quit_tx.send(());
         if let Some(handle) = self.join_handle.take() {
@@ -940,6 +1648,26 @@ fn classify_port_channel(channel_prop: Option<&str>, port_name: Option<&str>) ->
     AudioChannelKind::Other
 }
 
+fn parse_aux_channel_index(channel_prop: Option<&str>, port_name: Option<&str>) -> Option<u32> {
+    if let Some(ch) = channel_prop {
+        let upper = ch.to_ascii_uppercase();
+        if let Some(rest) = upper.strip_prefix("AUX") {
+            if let Ok(idx) = rest.parse::<u32>() {
+                return Some(idx);
+            }
+        }
+    }
+    if let Some(name) = port_name {
+        let upper = name.to_ascii_uppercase();
+        if let Some((_, tail)) = upper.rsplit_once("_AUX") {
+            if let Ok(idx) = tail.parse::<u32>() {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 struct CandidateNode {
     node_id: u32,
@@ -957,18 +1685,113 @@ struct TrackedPort {
     port_id: u32,
     node_id: u32,
     is_output: bool,
+    is_monitor: bool,
     channel: AudioChannelKind,
+    aux_index: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiscoveredSinkNode {
+    node_id: u32,
+    node_name: String,
+    priority_session: i32,
+    is_duplex: bool,
+}
+
+/// Pure, read-only tracker resolving the host's active default PipeWire output sink
+/// (`default.audio.sink` -> `default.configured.audio.sink` -> highest-priority `Audio/Sink`)
+/// without mutating PipeWire metadata.
+#[derive(Debug, Default)]
+struct DefaultSinkMonitorTracker {
+    default_active_sink: Option<String>,
+    default_configured_sink: Option<String>,
+    metadata_synced: bool,
+    sinks: BTreeMap<u32, DiscoveredSinkNode>,
+}
+
+impl DefaultSinkMonitorTracker {
+    fn on_sink_added(
+        &mut self,
+        node_id: u32,
+        node_name: String,
+        priority_session: i32,
+        is_duplex: bool,
+    ) {
+        self.sinks.insert(
+            node_id,
+            DiscoveredSinkNode {
+                node_id,
+                node_name,
+                priority_session,
+                is_duplex,
+            },
+        );
+    }
+
+    fn on_node_removed(&mut self, node_id: u32) -> bool {
+        self.sinks.remove(&node_id).is_some()
+    }
+
+    fn on_default_active_property(&mut self, value: Option<&str>) {
+        self.default_active_sink = parse_pipewire_default_sink_name(value);
+    }
+
+    fn on_default_configured_property(&mut self, value: Option<&str>) {
+        self.default_configured_sink = parse_pipewire_default_sink_name(value);
+    }
+
+    fn mark_metadata_synced(&mut self) {
+        self.metadata_synced = true;
+    }
+
+    fn resolved_sink_node_id(&self) -> Option<u32> {
+        if let Some(ref active_name) = self.default_active_sink {
+            if let Some(s) = self.sinks.values().find(|s| s.node_name == *active_name) {
+                return Some(s.node_id);
+            }
+        }
+        if let Some(ref cfg_name) = self.default_configured_sink {
+            if let Some(s) = self.sinks.values().find(|s| s.node_name == *cfg_name) {
+                return Some(s.node_id);
+            }
+        }
+        if !self.metadata_synced {
+            return None;
+        }
+        // Fallback when WirePlumber hasn't populated `default.audio.sink`: prefer the highest
+        // `priority.session` non-ThrowBeam `Audio/Sink` (tie-break by lowest `node_id`).
+        self.sinks
+            .values()
+            .filter(|s| !DefaultSinkPolicy::is_ours(Some(s.node_name.as_str())))
+            .max_by(|a, b| {
+                a.priority_session
+                    .cmp(&b.priority_session)
+                    .then_with(|| b.node_id.cmp(&a.node_id))
+            })
+            .map(|s| s.node_id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkerMode {
+    VirtualSink,
+    DefaultSinkMonitor,
+    AppStreams,
 }
 
 struct DynamicLinkerState {
+    mode: LinkerMode,
     matcher: AppAudioMatcher,
     my_node_name: String,
-    /// When `Some(name)`, we are in virtual-sink mode (`SystemMix { mute_local_speakers: true }`)
-    /// and ONLY link to this virtual `Audio/Sink`'s `monitor_FL`/`monitor_FR` output ports so
-    /// WirePlumber applies GNOME volume/mute and routes all apps away from laptop speakers.
+    /// When in `LinkerMode::VirtualSink`, we ONLY link to this virtual `Audio/Sink`'s
+    /// `monitor_FL`/`monitor_FR` output ports so WirePlumber applies GNOME volume/mute and routes
+    /// all apps away from laptop speakers.
     virtual_sink_name: Option<String>,
     virtual_sink_node_id: Option<u32>,
     published_virtual_sink_node_id: Arc<AtomicU32>,
+    default_sink_tracker: DefaultSinkMonitorTracker,
+    monitored_sink_node_id: Option<u32>,
+    published_monitored_sink_node_id: Arc<AtomicU32>,
     our_node_id: Option<u32>,
     clients: HashMap<u32, ClientMeta>,
     candidate_nodes: HashMap<u32, CandidateNode>,
@@ -979,9 +1802,11 @@ struct DynamicLinkerState {
     active_links: HashMap<(u32, u32), (u32, Link)>,
     active_link_counter: Arc<AtomicUsize>,
     telemetry_links: Option<Arc<AtomicU32>>,
+    peak_permille: Option<Arc<AtomicU32>>,
 }
 
 impl DynamicLinkerState {
+    #[cfg(test)]
     fn new(
         matcher: AppAudioMatcher,
         my_node_name: String,
@@ -990,12 +1815,46 @@ impl DynamicLinkerState {
         active_link_counter: Arc<AtomicUsize>,
         telemetry_links: Option<Arc<AtomicU32>>,
     ) -> Self {
+        let mode = if virtual_sink_name.is_some() {
+            LinkerMode::VirtualSink
+        } else {
+            LinkerMode::AppStreams
+        };
+        Self::new_with_mode(
+            mode,
+            matcher,
+            my_node_name,
+            virtual_sink_name,
+            published_virtual_sink_node_id,
+            Arc::new(AtomicU32::new(pw::constants::ID_ANY)),
+            active_link_counter,
+            telemetry_links,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_mode(
+        mode: LinkerMode,
+        matcher: AppAudioMatcher,
+        my_node_name: String,
+        virtual_sink_name: Option<String>,
+        published_virtual_sink_node_id: Arc<AtomicU32>,
+        published_monitored_sink_node_id: Arc<AtomicU32>,
+        active_link_counter: Arc<AtomicUsize>,
+        telemetry_links: Option<Arc<AtomicU32>>,
+        peak_permille: Option<Arc<AtomicU32>>,
+    ) -> Self {
         Self {
+            mode,
             matcher,
             my_node_name,
             virtual_sink_name,
             virtual_sink_node_id: None,
             published_virtual_sink_node_id,
+            default_sink_tracker: DefaultSinkMonitorTracker::default(),
+            monitored_sink_node_id: None,
+            published_monitored_sink_node_id,
             our_node_id: None,
             clients: HashMap::new(),
             candidate_nodes: HashMap::new(),
@@ -1004,6 +1863,7 @@ impl DynamicLinkerState {
             active_links: HashMap::new(),
             active_link_counter,
             telemetry_links,
+            peak_permille,
         }
     }
 
@@ -1013,9 +1873,17 @@ impl DynamicLinkerState {
         if let Some(ref tl) = self.telemetry_links {
             tl.store(count as u32, Ordering::Relaxed);
         }
+        if count == 0 {
+            if let Some(ref peak) = self.peak_permille {
+                peak.store(0, Ordering::Relaxed);
+            }
+        }
     }
 
     fn node_matches(&self, n: &CandidateNode) -> bool {
+        if self.mode != LinkerMode::AppStreams {
+            return false;
+        }
         if Some(n.node_id) == self.our_node_id {
             return false;
         }
@@ -1043,25 +1911,53 @@ impl DynamicLinkerState {
         )
     }
 
+    fn sync_monitored_sink_selection(&mut self) -> bool {
+        if self.mode != LinkerMode::DefaultSinkMonitor {
+            return false;
+        }
+        let next = self.default_sink_tracker.resolved_sink_node_id();
+        if next == self.monitored_sink_node_id {
+            return false;
+        }
+        self.monitored_sink_node_id = next;
+        self.published_monitored_sink_node_id
+            .store(next.unwrap_or(pw::constants::ID_ANY), Ordering::Release);
+        self.refresh_matched_nodes();
+        true
+    }
+
     fn refresh_matched_nodes(&mut self) {
         self.matched_nodes.clear();
-        if let Some(vsink_id) = self.virtual_sink_node_id {
-            self.matched_nodes.insert(vsink_id, ());
-        }
-        let matched_ids: Vec<u32> = self
-            .candidate_nodes
-            .values()
-            .filter(|n| self.node_matches(n))
-            .map(|n| n.node_id)
-            .collect();
-        for id in matched_ids {
-            self.matched_nodes.insert(id, ());
+        match self.mode {
+            LinkerMode::VirtualSink => {
+                if let Some(vsink_id) = self.virtual_sink_node_id {
+                    self.matched_nodes.insert(vsink_id, ());
+                }
+            }
+            LinkerMode::DefaultSinkMonitor => {
+                if let Some(msink_id) = self.monitored_sink_node_id {
+                    self.matched_nodes.insert(msink_id, ());
+                }
+            }
+            LinkerMode::AppStreams => {
+                let matched_ids: Vec<u32> = self
+                    .candidate_nodes
+                    .values()
+                    .filter(|n| self.node_matches(n))
+                    .map(|n| n.node_id)
+                    .collect();
+                for id in matched_ids {
+                    self.matched_nodes.insert(id, ());
+                }
+            }
         }
     }
 
-    fn reconcile_links(&mut self, core: &pw::core::CoreRc) {
+    /// Computes declarative `(src_node_id, out_port_id, in_port_id)` links for all currently
+    /// matched nodes against our capture stream's `FL`/`FR` input ports.
+    fn compute_desired_links(&self) -> Vec<(u32, u32, u32)> {
         let Some(our_node_id) = self.our_node_id else {
-            return;
+            return Vec::new();
         };
 
         // Locate our capture stream's input_FL and input_FR ports
@@ -1083,22 +1979,28 @@ impl DynamicLinkerState {
             }
         }
         if our_in_fl.is_none() && our_in_fr.is_none() {
-            return;
+            return Vec::new();
         }
 
-        // Compute desired (src_node_id, out_port_id, in_port_id) link triples
+        let require_monitor = matches!(
+            self.mode,
+            LinkerMode::VirtualSink | LinkerMode::DefaultSinkMonitor
+        );
         let mut desired: Vec<(u32, u32, u32)> = Vec::new();
+
         for &src_node_id in self.matched_nodes.keys() {
-            let src_ports: Vec<&TrackedPort> = self
+            let mut src_ports: Vec<&TrackedPort> = self
                 .ports
                 .values()
-                .filter(|p| p.node_id == src_node_id && p.is_output)
+                .filter(|p| {
+                    p.node_id == src_node_id && p.is_output && (!require_monitor || p.is_monitor)
+                })
                 .collect();
             if src_ports.is_empty() {
                 continue;
             }
             if src_ports.len() == 1 {
-                // Mono or single-port stream: fan out to both FL and FR
+                // Mono or single-port stream/sink: fan out to both FL and FR
                 let out_pid = src_ports[0].port_id;
                 if let Some(in_fl) = our_in_fl {
                     desired.push((src_node_id, out_pid, in_fl));
@@ -1108,7 +2010,9 @@ impl DynamicLinkerState {
                 }
                 continue;
             }
-            for sp in src_ports {
+
+            let before_len = desired.len();
+            for sp in &src_ports {
                 match sp.channel {
                     AudioChannelKind::Fl => {
                         if let Some(in_fl) = our_in_fl {
@@ -1131,7 +2035,36 @@ impl DynamicLinkerState {
                     AudioChannelKind::Other => {}
                 }
             }
+
+            // Fallback for AUX0/AUX1 or unnamed stereo DAC monitor ports when no FL/FR/MONO exists
+            if desired.len() == before_len && src_ports.len() >= 2 {
+                src_ports.sort_by_key(|p| (p.aux_index.unwrap_or(u32::MAX), p.port_id));
+                if let Some(in_fl) = our_in_fl {
+                    desired.push((src_node_id, src_ports[0].port_id, in_fl));
+                }
+                if let Some(in_fr) = our_in_fr {
+                    desired.push((src_node_id, src_ports[1].port_id, in_fr));
+                }
+            }
         }
+
+        desired
+    }
+
+    fn reconcile_links(&mut self, core: &pw::core::CoreRc) {
+        let Some(our_node_id) = self.our_node_id else {
+            return;
+        };
+
+        let desired = self.compute_desired_links();
+
+        // Declaratively prune stale links (e.g., after default output device switch or unmatched
+        // client metadata update) so old sinks/apps never stay double-linked.
+        self.active_links.retain(|&(out_pid, in_pid), _| {
+            desired
+                .iter()
+                .any(|&(_, d_out, d_in)| d_out == out_pid && d_in == in_pid)
+        });
 
         for (src_node_id, out_pid, in_pid) in desired {
             let key = (out_pid, in_pid);
@@ -1170,7 +2103,7 @@ impl DynamicLinkerState {
         false
     }
 
-    fn on_global_remove(&mut self, id: u32) {
+    fn on_global_remove(&mut self, id: u32) -> bool {
         self.clients.remove(&id);
         self.candidate_nodes.remove(&id);
         self.matched_nodes.remove(&id);
@@ -1180,6 +2113,11 @@ impl DynamicLinkerState {
             self.published_virtual_sink_node_id
                 .store(pw::constants::ID_ANY, Ordering::Release);
         }
+        let sink_changed = if self.default_sink_tracker.on_node_removed(id) {
+            self.sync_monitored_sink_selection()
+        } else {
+            false
+        };
         if self.our_node_id == Some(id) {
             self.our_node_id = None;
         }
@@ -1188,11 +2126,18 @@ impl DynamicLinkerState {
                 out_pid != id && in_pid != id && src_node_id != id
             });
         self.publish_link_count();
+        sink_changed
     }
 }
 
-struct AudioStreamState {
+struct AudioProducerState {
     accumulator: AudioQuantumAccumulator,
+    pacer: AudioSilencePacer,
+}
+
+struct AudioStreamState {
+    producer: Arc<Mutex<AudioProducerState>>,
+    last_pcm_ns: Arc<AtomicU64>,
     s16_scratch: Vec<u8>,
     clock_base: Arc<MonotonicClockBase>,
     audio_ring: Arc<ZeroCopyRingBuffer<AudioFrame, 64>>,
@@ -1204,10 +2149,14 @@ struct AudioStreamState {
 
 const VIRTUAL_SINK_HOTPLUG_GUARD: Duration = Duration::from_millis(2500);
 const VIRTUAL_SINK_RECONCILE_INTERVAL: Duration = Duration::from_millis(200);
+const SILENCE_PACER_TICK_INTERVAL: Duration = Duration::from_millis(10);
+const MAX_SILENCE_RING_DEPTH: usize = 32;
+const RESTORE_SYNC_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Pure routing policy logic shared by [`DefaultSinkRouter`] and deterministic unit tests.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct DefaultSinkPolicy {
+    target_sink_name: String,
     saved_original_configured: Option<Option<String>>,
     saved_original_active: Option<String>,
     current_configured: Option<String>,
@@ -1219,6 +2168,12 @@ struct DefaultSinkPolicy {
     hotplug_guard_until: Option<std::time::Instant>,
 }
 
+impl Default for DefaultSinkPolicy {
+    fn default() -> Self {
+        Self::for_sink_name(THROWBEAM_VIRTUAL_SINK_NAME.to_string())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SinkMetadataWrites {
     set_configured: Option<Option<String>>,
@@ -1226,8 +2181,23 @@ struct SinkMetadataWrites {
 }
 
 impl DefaultSinkPolicy {
-    fn is_current_target(val: Option<&str>) -> bool {
-        val.is_some_and(|v| v.contains(THROWBEAM_VIRTUAL_SINK_NAME))
+    fn for_sink_name(target_sink_name: String) -> Self {
+        Self {
+            target_sink_name,
+            saved_original_configured: None,
+            saved_original_active: None,
+            current_configured: None,
+            current_active: None,
+            metadata_synced: false,
+            sink_ready: false,
+            switched_to_virtual: false,
+            user_overrode_sink: false,
+            hotplug_guard_until: None,
+        }
+    }
+
+    fn is_current_target(&self, val: Option<&str>) -> bool {
+        val.is_some_and(|v| v.contains(self.target_sink_name.as_str()))
     }
 
     fn is_ours(val: Option<&str>) -> bool {
@@ -1235,6 +2205,10 @@ impl DefaultSinkPolicy {
             v.contains(THROWBEAM_VIRTUAL_SINK_NAME)
                 || (v.contains("throwbeam_") && v.contains("_sink"))
         })
+    }
+
+    fn is_ours_or_target(&self, val: Option<&str>) -> bool {
+        Self::is_ours(val) || self.is_current_target(val)
     }
 
     fn arm_hotplug_guard(&mut self, now: std::time::Instant) {
@@ -1246,10 +2220,10 @@ impl DefaultSinkPolicy {
         match key {
             "default.configured.audio.sink" => {
                 self.current_configured = value.map(String::from);
-                if self.saved_original_configured.is_none() && !Self::is_ours(value) {
+                if self.saved_original_configured.is_none() && !self.is_ours_or_target(value) {
                     self.saved_original_configured = Some(value.map(String::from));
                 }
-                if self.switched_to_virtual && !Self::is_current_target(value) {
+                if self.switched_to_virtual && !self.is_current_target(value) {
                     let in_guard = self.hotplug_guard_until.is_some_and(|until| now < until);
                     if !in_guard {
                         // User manually picked a different audio output in GNOME Sound Settings!
@@ -1259,7 +2233,7 @@ impl DefaultSinkPolicy {
             }
             "default.audio.sink" => {
                 self.current_active = value.map(String::from);
-                if self.saved_original_active.is_none() && !Self::is_ours(value) {
+                if self.saved_original_active.is_none() && !self.is_ours_or_target(value) {
                     if let Some(v) = value {
                         self.saved_original_active = Some(v.to_string());
                     }
@@ -1281,9 +2255,9 @@ impl DefaultSinkPolicy {
             };
         }
 
-        let target_json = format!("{{\"name\":\"{THROWBEAM_VIRTUAL_SINK_NAME}\"}}");
-        let configured_is_ours = Self::is_current_target(self.current_configured.as_deref());
-        let active_is_ours = Self::is_current_target(self.current_active.as_deref());
+        let target_json = format!("{{\"name\":\"{}\"}}", self.target_sink_name);
+        let configured_is_ours = self.is_current_target(self.current_configured.as_deref());
+        let active_is_ours = self.is_current_target(self.current_active.as_deref());
 
         let mut writes = SinkMetadataWrites {
             set_configured: None,
@@ -1317,8 +2291,8 @@ impl DefaultSinkPolicy {
             self.switched_to_virtual = false;
             return None;
         }
-        let configured_still_ours = Self::is_ours(self.current_configured.as_deref());
-        let active_still_ours = Self::is_ours(self.current_active.as_deref());
+        let configured_still_ours = self.is_ours_or_target(self.current_configured.as_deref());
+        let active_still_ours = self.is_ours_or_target(self.current_active.as_deref());
         if !configured_still_ours && !active_still_ours {
             self.switched_to_virtual = false;
             return None;
@@ -1360,6 +2334,15 @@ struct DefaultSinkRouter {
 }
 
 impl DefaultSinkRouter {
+    fn for_sink_name(sink_name: String) -> Self {
+        Self {
+            _listener: None,
+            metadata: None,
+            policy: DefaultSinkPolicy::for_sink_name(sink_name),
+            pending_restore_sync: None,
+        }
+    }
+
     fn apply_writes(meta: &Metadata, writes: SinkMetadataWrites) {
         if let Some(cfg_opt) = writes.set_configured {
             match cfg_opt {
@@ -1408,6 +2391,14 @@ impl DefaultSinkRouter {
     }
 }
 
+/// Holds a read-only PipeWire `"default"` metadata binding for [`LinkerMode::DefaultSinkMonitor`].
+#[derive(Default)]
+struct ReadOnlyMetadataBinding {
+    /// Declared BEFORE `metadata` so `spa_hook_remove` runs before `pw_proxy_destroy`.
+    _listener: Option<MetadataListener>,
+    metadata: Option<Metadata>,
+}
+
 fn build_capture_stream_properties(
     my_node_name: &str,
     node_latency: &str,
@@ -1445,11 +2436,7 @@ fn build_capture_stream_properties(
 
 #[allow(clippy::too_many_arguments)]
 fn run_pw_audio_loop(
-    target: AudioIsolationTarget,
-    virtual_sink_description: Option<String>,
-    virtual_sink_name: String,
-    manage_default_sink: bool,
-    sample_rate: u32,
+    config: StandaloneAudioCaptureConfig,
     clock_base: Arc<MonotonicClockBase>,
     audio_ring: Arc<ZeroCopyRingBuffer<AudioFrame, 64>>,
     audio_notify: Arc<tokio::sync::Notify>,
@@ -1457,11 +2444,48 @@ fn run_pw_audio_loop(
     reassert_rx: pw::channel::Receiver<()>,
     running: Arc<AtomicBool>,
     published_virtual_sink_node_id: Arc<AtomicU32>,
+    published_monitored_sink_node_id: Arc<AtomicU32>,
     active_links: Arc<AtomicUsize>,
     telemetry_links: Option<Arc<AtomicU32>>,
     peak_permille: Arc<AtomicU32>,
-    ready_tx: mpsc::SyncSender<Result<(), CoreError>>,
+    silence_frames_emitted: Arc<AtomicU64>,
+    ready_tx: &mut Option<mpsc::SyncSender<Result<(), CoreError>>>,
 ) -> Result<(), CoreError> {
+    let sample_rate = normalize_audio_sample_rate(config.sample_rate);
+    let silence_pacing = config.silence_pacing;
+    let virtual_sink_name = config.virtual_sink_name;
+    let (linker_mode, matcher, virtual_sink_description) = match config.source {
+        AudioCaptureSource::VirtualSink { description } => (
+            LinkerMode::VirtualSink,
+            AppAudioMatcher::from_target(&AudioIsolationTarget::SystemMix {
+                mute_local_speakers: true,
+            }),
+            description,
+        ),
+        AudioCaptureSource::DefaultSinkMonitor => (
+            LinkerMode::DefaultSinkMonitor,
+            AppAudioMatcher::from_target(&AudioIsolationTarget::SystemMix {
+                mute_local_speakers: false,
+            }),
+            None,
+        ),
+        AudioCaptureSource::PreMuteSystemMix => (
+            LinkerMode::AppStreams,
+            AppAudioMatcher::from_target(&AudioIsolationTarget::SystemMix {
+                mute_local_speakers: false,
+            }),
+            None,
+        ),
+        AudioCaptureSource::IsolatedTarget(ref target) => (
+            LinkerMode::AppStreams,
+            AppAudioMatcher::from_target(target),
+            None,
+        ),
+    };
+    let use_virtual_sink = linker_mode == LinkerMode::VirtualSink;
+    let is_default_sink_monitor = linker_mode == LinkerMode::DefaultSinkMonitor;
+    let use_default_router = use_virtual_sink && config.manage_default_sink;
+
     let mainloop = pw::main_loop::MainLoopRc::new(None)
         .map_err(|e| CoreError::Capture(format!("PipeWire audio MainLoop::new failed: {e}")))?;
     let context = pw::context::ContextRc::new(&mainloop, None)
@@ -1472,18 +2496,10 @@ fn run_pw_audio_loop(
         ))
     })?;
 
-    let use_virtual_sink = matches!(
-        target,
-        AudioIsolationTarget::SystemMix {
-            mute_local_speakers: true
-        }
-    );
-    let use_default_router = use_virtual_sink && manage_default_sink;
-
-    // When routing System Audio exclusively to ThrowBeam (mute_local_speakers = true), create a
+    // When routing System Audio exclusively to ThrowBeam (`VirtualSink`), create a
     // native client-owned PipeWire virtual Audio/Sink with `monitor.channel-volumes = true` so:
     //  1. Laptop speakers stay silent (zero echo).
-    //  2. GNOME volume keys & slider control the wireless TV audio volume directly.
+    //  2. GNOME volume keys & slider control the wireless speaker/TV audio volume directly.
     //  3. `object.linger = false` ensures the sink vanishes automatically on stop or crash.
     let _virtual_sink_node: Option<Node> = if use_virtual_sink {
         let desc = virtual_sink_description
@@ -1528,24 +2544,30 @@ fn run_pw_audio_loop(
     //    `unknown resource <id> op:2` on cast teardown.
     //  - In virtual-sink mode, omit NODE_PASSIVE so our own null-audio-sink keeps ticking
     //    continuously (silence when nothing plays, mixed+volume-scaled audio when playing).
-    //  - In per-app / pre-mute SystemMix mode, keep NODE_PASSIVE=true so we follow each app's graph.
+    //  - In default-sink-monitor, per-app, and pre-mute SystemMix modes, keep NODE_PASSIVE=true
+    //    so we never force hardware DACs/headsets awake when desktop audio is idle.
     let node_latency = capture_node_latency_for_rate(sample_rate);
     let props = build_capture_stream_properties(&my_node_name, node_latency, use_virtual_sink);
 
     let stream = pw::stream::StreamBox::new(&core, "ThrowBeam Audio", props)
         .map_err(|e| CoreError::Capture(format!("PipeWire audio Stream::new failed: {e}")))?;
 
-    let matcher = AppAudioMatcher::from_target(&target);
-    let linker_rc = Rc::new(RefCell::new(DynamicLinkerState::new(
+    let linker_rc = Rc::new(RefCell::new(DynamicLinkerState::new_with_mode(
+        linker_mode,
         matcher,
         my_node_name,
         use_virtual_sink.then(|| virtual_sink_name.clone()),
-        published_virtual_sink_node_id,
+        Arc::clone(&published_virtual_sink_node_id),
+        Arc::clone(&published_monitored_sink_node_id),
         Arc::clone(&active_links),
         telemetry_links.clone(),
+        Some(Arc::clone(&peak_permille)),
     )));
 
-    let router_rc = Rc::new(RefCell::new(DefaultSinkRouter::default()));
+    let router_rc = Rc::new(RefCell::new(DefaultSinkRouter::for_sink_name(
+        virtual_sink_name,
+    )));
+    let monitor_meta_rc = Rc::new(RefCell::new(ReadOnlyMetadataBinding::default()));
 
     let registry = core
         .get_registry_rc()
@@ -1553,18 +2575,21 @@ fn run_pw_audio_loop(
     let reg_for_cb = registry.clone();
     let state_add = Rc::clone(&linker_rc);
     let router_add = Rc::clone(&router_rc);
+    let monitor_meta_add = Rc::clone(&monitor_meta_rc);
     let core_add = core.clone();
     let state_rm = Rc::clone(&linker_rc);
+    let core_rm = core.clone();
     let _reg_listener = registry
         .add_listener_local()
         .global(move |global| {
             let Some(gprops) = global.props else {
                 return;
             };
-            if use_default_router && global.type_ == ObjectType::Metadata {
-                if gprops.get("metadata.name") == Some("default")
-                    && router_add.borrow().metadata.is_none()
-                {
+            if global.type_ == ObjectType::Metadata {
+                if gprops.get("metadata.name") != Some("default") {
+                    return;
+                }
+                if use_default_router && router_add.borrow().metadata.is_none() {
                     if let Ok(meta) = reg_for_cb.bind::<Metadata, _>(global) {
                         // Capture a `Weak` reference so `DefaultSinkRouter -> _listener -> closure`
                         // never forms a strong `Rc` cycle that leaks the PipeWire `Metadata` proxy!
@@ -1589,6 +2614,39 @@ fn run_pw_audio_loop(
                         let mut r = router_add.borrow_mut();
                         r.metadata = Some(meta);
                         r._listener = Some(listener);
+                    }
+                } else if is_default_sink_monitor && monitor_meta_add.borrow().metadata.is_none() {
+                    if let Ok(meta) = reg_for_cb.bind::<Metadata, _>(global) {
+                        let linker_weak = Rc::downgrade(&state_add);
+                        let core_meta = core_add.clone();
+                        let listener = meta
+                            .add_listener_local()
+                            .property(move |subject, key, _ty, value| {
+                                if subject == 0 {
+                                    if let Some(linker_rc) = linker_weak.upgrade() {
+                                        let mut st = linker_rc.borrow_mut();
+                                        match key {
+                                            Some("default.audio.sink") => {
+                                                st.default_sink_tracker
+                                                    .on_default_active_property(value);
+                                            }
+                                            Some("default.configured.audio.sink") => {
+                                                st.default_sink_tracker
+                                                    .on_default_configured_property(value);
+                                            }
+                                            _ => return 0,
+                                        }
+                                        if st.sync_monitored_sink_selection() {
+                                            st.reconcile_links(&core_meta);
+                                        }
+                                    }
+                                }
+                                0
+                            })
+                            .register();
+                        let mut m = monitor_meta_add.borrow_mut();
+                        m.metadata = Some(meta);
+                        m._listener = Some(listener);
                     }
                 }
                 return;
@@ -1622,10 +2680,30 @@ fn run_pw_audio_loop(
                         st.our_node_id = Some(global.id);
                         st.reconcile_links(&core_add);
                         sink_became_ready = use_default_router && st.is_virtual_sink_ready();
-                    } else if st.virtual_sink_name.is_some() {
+                    } else if st.mode == LinkerMode::VirtualSink {
                         if st.on_virtual_sink_global(global.id, node_name) {
                             st.reconcile_links(&core_add);
                             sink_became_ready = use_default_router && st.is_virtual_sink_ready();
+                        }
+                    } else if st.mode == LinkerMode::DefaultSinkMonitor {
+                        let media_class = gprops.get("media.class");
+                        if matches!(media_class, Some("Audio/Sink" | "Audio/Duplex")) {
+                            if let Some(name) = node_name.filter(|s| !s.is_empty()) {
+                                let prio = gprops
+                                    .get("priority.session")
+                                    .and_then(|s| s.parse::<i32>().ok())
+                                    .unwrap_or(0);
+                                let is_duplex = media_class == Some("Audio/Duplex");
+                                st.default_sink_tracker.on_sink_added(
+                                    global.id,
+                                    name.to_string(),
+                                    prio,
+                                    is_duplex,
+                                );
+                                if st.sync_monitored_sink_selection() {
+                                    st.reconcile_links(&core_add);
+                                }
+                            }
                         }
                     } else if gprops.get("media.class") == Some("Stream/Output/Audio") {
                         let cand = CandidateNode {
@@ -1669,15 +2747,21 @@ fn run_pw_audio_loop(
                         "in" => false,
                         _ => return,
                     };
-                    let channel =
-                        classify_port_channel(gprops.get("audio.channel"), gprops.get("port.name"));
+                    let port_name = gprops.get("port.name");
+                    let channel_prop = gprops.get("audio.channel");
+                    let is_monitor = gprops.get("port.monitor") == Some("true")
+                        || port_name.is_some_and(|n| n.starts_with("monitor_"));
+                    let channel = classify_port_channel(channel_prop, port_name);
+                    let aux_index = parse_aux_channel_index(channel_prop, port_name);
                     st.ports.insert(
                         global.id,
                         TrackedPort {
                             port_id: global.id,
                             node_id,
                             is_output,
+                            is_monitor,
                             channel,
+                            aux_index,
                         },
                     );
                     if Some(node_id) == st.our_node_id || st.matched_nodes.contains_key(&node_id) {
@@ -1693,11 +2777,15 @@ fn run_pw_audio_loop(
             }
         })
         .global_remove(move |id| {
-            state_rm.borrow_mut().on_global_remove(id);
+            let mut st = state_rm.borrow_mut();
+            if st.on_global_remove(id) {
+                st.reconcile_links(&core_rm);
+            }
         })
         .register();
 
-    let init_sync_1 = if use_default_router {
+    let need_metadata_sync = use_default_router || is_default_sink_monitor;
+    let init_sync_1 = if need_metadata_sync {
         core.sync(0).ok()
     } else {
         None
@@ -1708,6 +2796,8 @@ fn run_pw_audio_loop(
     let router_done = Rc::clone(&router_rc);
     let linker_done = Rc::clone(&linker_rc);
     let ml_done = mainloop.downgrade();
+    let ml_err = mainloop.downgrade();
+    let running_err = Arc::clone(&running);
     let init_sync_2_cb = Rc::clone(&init_sync_2);
     let _core_listener = core
         .add_listener_local()
@@ -1715,10 +2805,8 @@ fn run_pw_audio_loop(
             if id != pw::core::PW_ID_CORE {
                 return;
             }
-            if init_sync_1 == Some(seq) {
-                if let Ok(seq2) = core_done.sync(0) {
-                    *init_sync_2_cb.borrow_mut() = Some(seq2);
-                } else {
+            let finish_metadata_sync = || {
+                if use_default_router {
                     let now = std::time::Instant::now();
                     let sink_ready = linker_done.borrow().is_virtual_sink_ready();
                     let mut r = router_done.borrow_mut();
@@ -1729,19 +2817,26 @@ fn run_pw_audio_loop(
                     }
                     r.reconcile(now, false);
                 }
+                if is_default_sink_monitor {
+                    let mut st = linker_done.borrow_mut();
+                    st.default_sink_tracker.mark_metadata_synced();
+                    if st.sync_monitored_sink_selection() {
+                        st.reconcile_links(&core_done);
+                    }
+                }
+            };
+
+            if init_sync_1 == Some(seq) {
+                if let Ok(seq2) = core_done.sync(0) {
+                    *init_sync_2_cb.borrow_mut() = Some(seq2);
+                } else {
+                    finish_metadata_sync();
+                }
                 return;
             }
             if *init_sync_2_cb.borrow() == Some(seq) {
                 *init_sync_2_cb.borrow_mut() = None;
-                let now = std::time::Instant::now();
-                let sink_ready = linker_done.borrow().is_virtual_sink_ready();
-                let mut r = router_done.borrow_mut();
-                r.policy.metadata_synced = true;
-                r.policy.arm_hotplug_guard(now);
-                if sink_ready {
-                    r.policy.sink_ready = true;
-                }
-                r.reconcile(now, false);
+                finish_metadata_sync();
                 return;
             }
             if router_done.borrow().pending_restore_sync == Some(seq) {
@@ -1751,15 +2846,34 @@ fn run_pw_audio_loop(
                 }
             }
         })
+        .error(move |id, _seq, res, _msg| {
+            if id == pw::core::PW_ID_CORE
+                && (res == -libc::EPIPE || res == -libc::ECONNRESET || res == -libc::ESHUTDOWN)
+            {
+                running_err.store(false, Ordering::Release);
+                if let Some(ml) = ml_err.upgrade() {
+                    ml.quit();
+                }
+            }
+        })
         .register();
 
-    let router_stream_state = Rc::clone(&router_rc);
-    let user_data = AudioStreamState {
+    let start_ns = clock_base.elapsed_ns();
+    let last_pcm_ns = Arc::new(AtomicU64::new(start_ns));
+    let producer = Arc::new(Mutex::new(AudioProducerState {
         accumulator: AudioQuantumAccumulator::with_sample_rate(sample_rate),
+        pacer: AudioSilencePacer::new(sample_rate, start_ns, silence_pacing),
+    }));
+
+    let router_stream_state = Rc::clone(&router_rc);
+    let ml_stream_err = mainloop.downgrade();
+    let user_data = AudioStreamState {
+        producer: Arc::clone(&producer),
+        last_pcm_ns: Arc::clone(&last_pcm_ns),
         s16_scratch: Vec::with_capacity(16 * 1024),
-        clock_base,
-        audio_ring,
-        audio_notify,
+        clock_base: Arc::clone(&clock_base),
+        audio_ring: Arc::clone(&audio_ring),
+        audio_notify: Arc::clone(&audio_notify),
         running: Arc::clone(&running),
         peak_permille: Arc::clone(&peak_permille),
         linker: (Rc::clone(&linker_rc), core.clone()),
@@ -1768,6 +2882,14 @@ fn run_pw_audio_loop(
     let _listener = stream
         .add_local_listener_with_user_data(user_data)
         .state_changed(move |stream, state, _old, new_state| {
+            if matches!(new_state, pw::stream::StreamState::Error(_)) {
+                state.running.store(false, Ordering::Release);
+                state.peak_permille.store(0, Ordering::Relaxed);
+                if let Some(ml) = ml_stream_err.upgrade() {
+                    ml.quit();
+                }
+                return;
+            }
             if matches!(
                 new_state,
                 pw::stream::StreamState::Paused | pw::stream::StreamState::Streaming
@@ -1803,21 +2925,28 @@ fn run_pw_audio_loop(
                 if datas.is_empty() {
                     continue;
                 }
-                let chunk_size = datas[0].chunk().size() as usize;
-                let chunk_offset = datas[0].chunk().offset() as usize;
-                if chunk_size == 0 {
+                let chunk = datas[0].chunk();
+                let chunk_flags = chunk.flags();
+                let chunk_size = chunk.size() as usize;
+                let chunk_offset = chunk.offset() as usize;
+                if chunk_flags.contains(ChunkFlags::CORRUPTED) || chunk_size == 0 {
                     continue;
                 }
                 let Some(raw) = datas[0].data() else {
                     continue;
                 };
-                if chunk_offset + chunk_size > raw.len() {
+                if chunk_offset.saturating_add(chunk_size) > raw.len() {
                     continue;
                 }
-                let f32le_slice = &raw[chunk_offset..chunk_offset + chunk_size];
+                // Align to whole stereo F32LE frames (2 ch * 4 B = 8 B) so L/R never slips.
+                let aligned_size = chunk_size & !7usize;
+                if aligned_size == 0 {
+                    continue;
+                }
+                let f32le_slice = &raw[chunk_offset..chunk_offset + aligned_size];
 
                 // Convert 32-bit float PCM into bit-exact 0 dB S16LE (clamped above 0 dBFS)
-                // and compute instantaneous peak level (0..=1000) for Glass-Box Engine Inspector.
+                // outside the producer lock, computing instantaneous peak permille (0..=1000).
                 let permille = convert_f32le_to_s16le_into(f32le_slice, &mut state.s16_scratch);
                 if state.s16_scratch.is_empty() {
                     continue;
@@ -1828,9 +2957,11 @@ fn run_pw_audio_loop(
                 saw_pcm = true;
 
                 let now_pts = state.clock_base.elapsed_ns();
+                state.last_pcm_ns.store(now_pts, Ordering::Relaxed);
                 let ring = &state.audio_ring;
-                state
-                    .accumulator
+                let mut prod = state.producer.lock().unwrap_or_else(|e| e.into_inner());
+                prod.pacer.on_pcm_received(now_pts);
+                prod.accumulator
                     .push_bytes(&state.s16_scratch, now_pts, |frame| {
                         if ring.try_push(frame).is_ok() {
                             pushed_any = true;
@@ -1864,10 +2995,14 @@ fn run_pw_audio_loop(
 
     match connect_res {
         Ok(()) => {
-            let _ = ready_tx.send(Ok(()));
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Ok(()));
+            }
         }
         Err(e) => {
-            let _ = ready_tx.send(Err(e.clone()));
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Err(e.clone()));
+            }
             return Err(e);
         }
     }
@@ -1888,13 +3023,26 @@ fn run_pw_audio_loop(
         r.reconcile(now, true);
     });
 
+    let restore_deadline: Rc<RefCell<Option<std::time::Instant>>> = Rc::new(RefCell::new(None));
+
     let router_timer = Rc::clone(&router_rc);
     let linker_timer = Rc::clone(&linker_rc);
+    let restore_deadline_timer = Rc::clone(&restore_deadline);
+    let ml_reconcile = mainloop.downgrade();
     let reconcile_timer = if use_default_router {
         let timer = mainloop.loop_().add_timer(move |_expirations| {
             let has_vsink = linker_timer.borrow().virtual_sink_node_id.is_some();
             let mut r = router_timer.borrow_mut();
             if r.pending_restore_sync.is_some() {
+                if restore_deadline_timer
+                    .borrow()
+                    .is_some_and(|dl| std::time::Instant::now() >= dl)
+                {
+                    r.pending_restore_sync = None;
+                    if let Some(ml) = ml_reconcile.upgrade() {
+                        ml.quit();
+                    }
+                }
                 return;
             }
             if has_vsink {
@@ -1911,14 +3059,96 @@ fn run_pw_audio_loop(
         None
     };
 
+    let silence_timer = if silence_pacing.enabled {
+        let running_sil = Arc::clone(&running);
+        let clock_sil = Arc::clone(&clock_base);
+        let last_pcm_sil = Arc::clone(&last_pcm_ns);
+        let links_sil = Arc::clone(&active_links);
+        let producer_sil = Arc::clone(&producer);
+        let ring_sil = Arc::clone(&audio_ring);
+        let notify_sil = Arc::clone(&audio_notify);
+        let peak_sil = Arc::clone(&peak_permille);
+        let sil_count = Arc::clone(&silence_frames_emitted);
+
+        let unlinked_ns = silence_pacing
+            .unlinked_idle_threshold
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        let linked_ns = silence_pacing
+            .linked_idle_threshold
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        let vsink_ns = silence_pacing
+            .virtual_sink_idle_threshold
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+
+        let timer = mainloop.loop_().add_timer(move |_expirations| {
+            if !running_sil.load(Ordering::Acquire) {
+                return;
+            }
+            let has_links = links_sil.load(Ordering::Relaxed) > 0;
+            let threshold_ns = if use_virtual_sink {
+                vsink_ns
+            } else if has_links {
+                linked_ns
+            } else {
+                unlinked_ns
+            };
+            let now_ns = clock_sil.elapsed_ns();
+            let last_pcm = last_pcm_sil.load(Ordering::Relaxed);
+            // Lock-free fast path: while live PipeWire PCM is flowing, never touch the mutex!
+            if now_ns.saturating_sub(last_pcm) < threshold_ns {
+                return;
+            }
+
+            let Ok(mut prod) = producer_sil.try_lock() else {
+                return;
+            };
+            let due = prod.pacer.frames_due(now_ns, has_links, use_virtual_sink);
+            if due == 0 {
+                return;
+            }
+
+            peak_sil.store(0, Ordering::Relaxed);
+            let mut pushed = 0u64;
+            for _ in 0..due {
+                if ring_sil.len() >= MAX_SILENCE_RING_DEPTH {
+                    break;
+                }
+                prod.accumulator.emit_silence_frame(now_ns, |frame| {
+                    if ring_sil.try_push(frame).is_ok() {
+                        pushed += 1;
+                    }
+                });
+            }
+            if pushed > 0 {
+                sil_count.fetch_add(pushed, Ordering::Relaxed);
+                notify_sil.notify_one();
+            }
+        });
+        let _ = timer.update_timer(
+            Some(SILENCE_PACER_TICK_INTERVAL),
+            Some(SILENCE_PACER_TICK_INTERVAL),
+        );
+        Some(timer)
+    } else {
+        None
+    };
+
     let loop_weak = mainloop.downgrade();
     let router_quit = Rc::clone(&router_rc);
     let core_quit = core.clone();
+    let running_quit = Arc::clone(&running);
+    let restore_deadline_quit = Rc::clone(&restore_deadline);
     let _quit_attached = quit_rx.attach(mainloop.loop_(), move |_| {
+        running_quit.store(false, Ordering::Release);
         let restored = router_quit.borrow_mut().restore_if_still_virtual();
         if restored {
             if let Ok(seq) = core_quit.sync(0) {
                 router_quit.borrow_mut().pending_restore_sync = Some(seq);
+                *restore_deadline_quit.borrow_mut() =
+                    Some(std::time::Instant::now() + RESTORE_SYNC_TIMEOUT);
                 return;
             }
         }
@@ -1929,24 +3159,36 @@ fn run_pw_audio_loop(
 
     mainloop.run();
 
-    // Explicitly detach listeners and destroy child PipeWire proxies BEFORE `core` disconnects so
-    // `pw.core` never logs `leaked proxy` during virtual-sink or stream teardown.
+    running.store(false, Ordering::Release);
+
+    // Explicitly stop timers/channels, disconnect the PipeWire stream (synchronously stopping
+    // `RT_PROCESS` callbacks), detach listeners, and destroy child PipeWire proxies BEFORE `core`
+    // disconnects so `pw.core` never logs `leaked proxy` or `unknown resource` during teardown.
+    drop(silence_timer);
     drop(reconcile_timer);
     drop(_reassert_attached);
     drop(_quit_attached);
+    let _ = stream.disconnect();
     drop(_listener);
+    linker_rc.borrow_mut().active_links.clear();
     drop(stream);
     {
         let mut r = router_rc.borrow_mut();
         r._listener = None;
         r.metadata = None;
     }
-    linker_rc.borrow_mut().active_links.clear();
+    {
+        let mut m = monitor_meta_rc.borrow_mut();
+        m._listener = None;
+        m.metadata = None;
+    }
     drop(_core_listener);
     drop(_reg_listener);
     drop(registry);
     drop(_virtual_sink_node);
 
+    published_virtual_sink_node_id.store(pw::constants::ID_ANY, Ordering::Release);
+    published_monitored_sink_node_id.store(pw::constants::ID_ANY, Ordering::Release);
     active_links.store(0, Ordering::Relaxed);
     peak_permille.store(0, Ordering::Relaxed);
     if let Some(ref tl) = telemetry_links {
@@ -2893,8 +4135,13 @@ mod tests {
         );
     }
 
+    static DEFAULT_SINK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn test_live_virtual_sink_default_routing_and_restore() {
+        let _sink_lock = DEFAULT_SINK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if list_audio_targets().is_err() {
             eprintln!("[skip] live PipeWire virtual sink test skipped (daemon unavailable)");
             return;
@@ -3125,5 +4372,705 @@ mod tests {
                 assert_eq!(props.get("node.passive"), Some("true"));
             }
         }
+    }
+
+    #[test]
+    fn test_audio_quantum_accumulator_drift_free_pts_at_44k1_and_48k() {
+        for sample_rate in [AUDIO_SAMPLE_RATE_48K, AUDIO_SAMPLE_RATE] {
+            let mut acc = AudioQuantumAccumulator::with_sample_rate(sample_rate);
+            assert_eq!(acc.sample_rate(), sample_rate);
+            let frame_dur = acc.frame_duration_ns();
+            assert_eq!(frame_dur, audio_frame_duration_ns(sample_rate));
+
+            // Simulate 100,000 emitted ALAC frames fed as 1024-sample (4096 B) PipeWire quanta
+            // with +/- 3 ms callback jitter.
+            let anchor = 1_000_000_000u64;
+            let quantum_bytes = vec![0x2Au8; 4096];
+            let nominal_cb_ns = exact_samples_duration_ns(1024, sample_rate);
+
+            let mut emitted_count = 0u64;
+            let mut prev_pts: Option<u64> = None;
+            let mut last_pts = 0u64;
+            let mut cb_idx = 0u64;
+
+            while emitted_count < 100_000 {
+                // Inject alternating callback jitter (including slight negative jitter)
+                let jitter: i64 = if cb_idx.is_multiple_of(2) {
+                    2_500_000
+                } else {
+                    -2_500_000
+                };
+                let wall_ns = (anchor + cb_idx * nominal_cb_ns).saturating_add_signed(jitter);
+                acc.push_bytes(&quantum_bytes, wall_ns, |f| {
+                    assert_eq!(f.sequence, emitted_count);
+                    assert_eq!(f.sample_rate, sample_rate);
+                    assert_eq!(f.channels, ALAC_CHANNELS);
+                    assert_eq!(f.samples_per_channel, ALAC_FRAME_SAMPLES);
+                    assert_eq!(f.payload.len(), RAW_PCM_FRAME_BYTES);
+                    assert_eq!(f.format, AudioFormat::PcmS16Le);
+                    if let Some(prev) = prev_pts {
+                        let delta = f.pts_ns.checked_sub(prev).expect("strictly monotonic pts");
+                        assert!(
+                            delta == frame_dur || delta == frame_dur + 1,
+                            "frame delta must stay on exact rational grid at {sample_rate} Hz (got {delta})"
+                        );
+                    }
+                    prev_pts = Some(f.pts_ns);
+                    last_pts = f.pts_ns;
+                    emitted_count += 1;
+                });
+                cb_idx += 1;
+            }
+
+            // First callback anchored at `anchor + 2_500_000`; after 100,000 frames (>12 min),
+            // rational sample clock must have ZERO cumulative rounding drift!
+            let first_anchor = anchor + 2_500_000;
+            let expected_last_pts = first_anchor
+                + exact_samples_duration_ns(
+                    (emitted_count - 1) * u64::from(ALAC_FRAME_SAMPLES),
+                    sample_rate,
+                );
+            assert_eq!(
+                last_pts, expected_last_pts,
+                "zero cumulative PTS drift required over {emitted_count} frames at {sample_rate} Hz"
+            );
+            assert_eq!(acc.sequence(), emitted_count);
+            assert_eq!(acc.last_emitted_pts_ns(), Some(last_pts));
+        }
+    }
+
+    #[test]
+    fn test_audio_quantum_accumulator_monotonic_pts_across_pause_resume_and_silence_padding() {
+        // Subcase A: Live -> partial tail -> silence padding -> resumed live (seamless grid)
+        let mut acc = AudioQuantumAccumulator::with_sample_rate(AUDIO_SAMPLE_RATE_48K);
+        let mut frames = Vec::new();
+
+        // Push 2000 bytes (1 full 1408 B frame + 592 B partial remainder)
+        let pcm1 = vec![0x55u8; 2000];
+        acc.push_bytes(&pcm1, 10_000_000, |f| frames.push(f));
+        assert_eq!(frames.len(), 1);
+        assert_eq!(acc.buffered_bytes(), 592);
+        assert_eq!(frames[0].pts_ns, 10_000_000);
+
+        // Pause for 120 ms (<= 150 ms reanchor window), emit 5 paced silence frames
+        for i in 0..5u64 {
+            let t = 130_000_000 + i * 7_333_333;
+            acc.emit_silence_frame(t, |f| frames.push(f));
+        }
+        assert_eq!(acc.buffered_bytes(), 0);
+        assert_eq!(frames.len(), 6);
+        // Frame 1 must preserve the 592 trailing PCM bytes and zero-pad the rest
+        assert!(frames[1].payload[..592].iter().all(|&b| b == 0x55));
+        assert!(frames[1].payload[592..].iter().all(|&b| b == 0));
+        // Frames 2..6 must be pure zero silence
+        for sf in &frames[2..6] {
+            assert!(sf.payload.iter().all(|&b| b == 0));
+        }
+
+        // Resume live audio right after silence
+        let pcm2 = vec![0x77u8; RAW_PCM_FRAME_BYTES * 2];
+        acc.push_bytes(&pcm2, 167_000_000, |f| frames.push(f));
+        assert_eq!(frames.len(), 8);
+        assert!(frames[6].payload.iter().all(|&b| b == 0x77));
+        assert!(frames[7].payload.iter().all(|&b| b == 0x77));
+
+        for (i, f) in frames.iter().enumerate() {
+            assert_eq!(f.sequence, i as u64);
+            if i > 0 {
+                let d = f
+                    .pts_ns
+                    .checked_sub(frames[i - 1].pts_ns)
+                    .expect("monotonic");
+                assert!(d == 7_333_333 || d == 7_333_334, "seamless delta got {d}");
+            }
+        }
+
+        // Subcase B: Unpadded 5-second pause re-anchors forward cleanly without losing bytes
+        let mut acc_gap = AudioQuantumAccumulator::with_sample_rate(AUDIO_SAMPLE_RATE_48K);
+        let mut gap_frames = Vec::new();
+        acc_gap.push_bytes(&vec![0x11u8; RAW_PCM_FRAME_BYTES * 3], 100_000_000, |f| {
+            gap_frames.push(f);
+        });
+        assert_eq!(gap_frames.len(), 3);
+        assert_eq!(gap_frames[2].pts_ns, 114_666_666);
+
+        // 5-second pause, then resume starting with a sub-quantum 400 B chunk + 1008 B chunk
+        acc_gap.push_bytes(&vec![0x22u8; 400], 5_100_000_000, |f| gap_frames.push(f));
+        assert_eq!(gap_frames.len(), 3);
+        acc_gap.push_bytes(
+            &vec![0x33u8; 1008 + RAW_PCM_FRAME_BYTES],
+            5_105_000_000,
+            |f| {
+                gap_frames.push(f);
+            },
+        );
+        assert_eq!(gap_frames.len(), 5);
+        assert_eq!(gap_frames[3].sequence, 3);
+        assert_eq!(gap_frames[3].pts_ns, 5_100_000_000);
+        assert_eq!(gap_frames[4].sequence, 4);
+        assert_eq!(gap_frames[4].pts_ns, 5_107_333_333);
+        assert!(gap_frames[3].payload[..400].iter().all(|&b| b == 0x22));
+        assert!(gap_frames[3].payload[400..].iter().all(|&b| b == 0x33));
+
+        // Subcase C: Back-to-back PipeWire bursts with identical / regressed timestamps never regress PTS
+        let mut acc_burst = AudioQuantumAccumulator::with_sample_rate(AUDIO_SAMPLE_RATE_48K);
+        let mut burst_frames = Vec::new();
+        acc_burst.push_bytes(&vec![0xAAu8; 4096], 50_000_000, |f| burst_frames.push(f));
+        acc_burst.push_bytes(&vec![0xBBu8; 4096], 50_000_000, |f| burst_frames.push(f));
+        acc_burst.push_bytes(&vec![0xCCu8; 4096], 45_000_000, |f| burst_frames.push(f));
+        assert!(burst_frames.len() >= 8);
+        for pair in burst_frames.windows(2) {
+            assert!(
+                pair[1].pts_ns > pair[0].pts_ns,
+                "back-to-back burst must never regress pts_ns ({} -> {})",
+                pair[0].pts_ns,
+                pair[1].pts_ns
+            );
+        }
+    }
+
+    #[test]
+    fn test_audio_silence_pacer_thresholds_rational_rate_resume_and_stall_clamping() {
+        // 1. Disabled pacer emits nothing
+        let mut disabled =
+            AudioSilencePacer::new(AUDIO_SAMPLE_RATE_48K, 0, SilencePacingConfig::disabled());
+        assert!(!disabled.is_enabled());
+        assert_eq!(disabled.frames_due(1_000_000_000, false, false), 0);
+
+        // 2. Active PCM at 1024/2048/4096-sample intervals (up to ~93 ms) never triggers false silence
+        let mut pacer = AudioSilencePacer::new(
+            AUDIO_SAMPLE_RATE,
+            0,
+            SilencePacingConfig::standalone_default(),
+        );
+        let mut now_ns = 0u64;
+        for _ in 0..20 {
+            pacer.on_pcm_received(now_ns);
+            // 4096 samples @ 44.1 kHz = 92.88 ms (< 120 ms linked threshold)
+            now_ns += 92_880_000;
+            assert_eq!(pacer.frames_due(now_ns, true, false), 0);
+            assert!(!pacer.is_in_silence_mode());
+        }
+
+        // 3. Idle threshold boundaries: unlinked (40 ms), linked (120 ms), virtual sink (250 ms)
+        let mut p_thresh = AudioSilencePacer::new(
+            AUDIO_SAMPLE_RATE_48K,
+            1_000_000_000,
+            SilencePacingConfig::standalone_default(),
+        );
+        assert_eq!(p_thresh.frames_due(1_039_999_999, false, false), 0);
+        assert_eq!(p_thresh.frames_due(1_040_000_000, false, false), 1);
+        assert!(p_thresh.is_in_silence_mode());
+
+        // Real PCM immediately disengages silence mode
+        p_thresh.on_pcm_received(1_050_000_000);
+        assert!(!p_thresh.is_in_silence_mode());
+        assert_eq!(p_thresh.frames_due(1_169_999_999, true, false), 0);
+        assert_eq!(p_thresh.frames_due(1_170_000_000, true, false), 1);
+
+        // Virtual sink emergency guard waits 250 ms
+        p_thresh.on_pcm_received(2_000_000_000);
+        assert_eq!(p_thresh.frames_due(2_249_999_999, true, true), 0);
+        assert_eq!(p_thresh.frames_due(2_250_000_000, true, true), 1);
+
+        // 4. Drift-free rational silence pacing over 60 simulated seconds at 48 kHz & 44.1 kHz
+        for sr in [AUDIO_SAMPLE_RATE_48K, AUDIO_SAMPLE_RATE] {
+            let mut p = AudioSilencePacer::new(sr, 0, SilencePacingConfig::standalone_default());
+            let mut total = 0u64;
+            // Start ticking at 40 ms (initial entry) and tick every 10 ms for 60.00 seconds
+            let start_idle = 40_000_000u64;
+            let mut t = start_idle;
+            for _ in 0..=6_000 {
+                total += p.frames_due(t, false, false) as u64;
+                t += 10_000_000;
+            }
+            let expected = 1 + (60u64 * u64::from(sr)) / u64::from(ALAC_FRAME_SAMPLES);
+            assert!(
+                total.abs_diff(expected) <= 1,
+                "60s silence pacing at {sr} Hz must be drift-free (expected {expected}, got {total})"
+            );
+            assert_eq!(p.total_silence_frames(), total);
+        }
+
+        // 5. Severe OS suspend/stall (60 s jump) clamps cleanly to 1 frame instead of flooding
+        let mut p_stall = AudioSilencePacer::new(
+            AUDIO_SAMPLE_RATE_48K,
+            0,
+            SilencePacingConfig::standalone_default(),
+        );
+        assert_eq!(p_stall.frames_due(50_000_000, false, false), 1);
+        assert_eq!(p_stall.frames_due(60_050_000_000, false, false), 1);
+    }
+
+    #[test]
+    fn test_standalone_audio_capture_config_builders_and_sample_rate_normalization() {
+        assert_eq!(normalize_audio_sample_rate(48_000), 48_000);
+        assert_eq!(normalize_audio_sample_rate(44_100), 44_100);
+        assert_eq!(normalize_audio_sample_rate(0), 44_100);
+        assert_eq!(normalize_audio_sample_rate(96_000), 44_100);
+
+        let def = StandaloneAudioCaptureConfig::default();
+        assert_eq!(def.source, AudioCaptureSource::DefaultSinkMonitor);
+        assert_eq!(def.sample_rate, AUDIO_SAMPLE_RATE_48K);
+        assert!(def.silence_pacing.enabled);
+        assert!(!def.uses_virtual_sink());
+        assert!(!def.manage_default_sink);
+
+        let homepod = StandaloneAudioCaptureConfig::virtual_sink(None)
+            .with_virtual_sink_description("ThrowBeam (HomePod)")
+            .with_alac_44k1();
+        assert_eq!(
+            homepod.source,
+            AudioCaptureSource::VirtualSink {
+                description: Some("ThrowBeam (HomePod)".to_string()),
+            }
+        );
+        assert_eq!(homepod.sample_rate, AUDIO_SAMPLE_RATE);
+        assert!(homepod.uses_virtual_sink());
+        assert!(homepod.manage_default_sink);
+        assert!(homepod.silence_pacing.enabled);
+
+        let custom = StandaloneAudioCaptureConfig::pre_mute_system_mix()
+            .with_sample_rate(96_000)
+            .with_alac_48k()
+            .without_silence_pacing()
+            .with_virtual_sink_name("custom_sink")
+            .with_manage_default_sink(false);
+        assert_eq!(custom.source, AudioCaptureSource::PreMuteSystemMix);
+        assert_eq!(custom.sample_rate, AUDIO_SAMPLE_RATE_48K);
+        assert!(!custom.silence_pacing.enabled);
+        assert_eq!(custom.virtual_sink_name, "custom_sink");
+
+        let isolated = StandaloneAudioCaptureConfig::for_target(
+            AudioIsolationTarget::ApplicationProcess {
+                pid: 42,
+                binary_name: Some("spotify".to_string()),
+            },
+            None,
+        );
+        assert!(matches!(
+            isolated.source,
+            AudioCaptureSource::IsolatedTarget(AudioIsolationTarget::ApplicationProcess {
+                pid: 42,
+                ..
+            })
+        ));
+        assert!(!isolated.manage_default_sink);
+        assert!(isolated.silence_pacing.enabled);
+    }
+
+    #[test]
+    fn test_parse_pipewire_default_sink_name_and_default_sink_monitor_tracker() {
+        assert_eq!(
+            parse_pipewire_default_sink_name(Some(
+                "{\"name\":\"alsa_output.pci-0000_00_1f.3.analog-stereo\"}"
+            )),
+            Some("alsa_output.pci-0000_00_1f.3.analog-stereo".to_string())
+        );
+        assert_eq!(
+            parse_pipewire_default_sink_name(Some(
+                "{ \"priority\": 100, \"name\" : \"easyeffects_sink\" }"
+            )),
+            Some("easyeffects_sink".to_string())
+        );
+        assert_eq!(
+            parse_pipewire_default_sink_name(Some("{\"name\":\"usb\\\\dac\\\"1\"}")),
+            Some("usb\\dac\"1".to_string())
+        );
+        assert_eq!(
+            parse_pipewire_default_sink_name(Some("plain_sink_name")),
+            Some("plain_sink_name".to_string())
+        );
+        assert_eq!(
+            parse_pipewire_default_sink_name(Some("{\"name\":\"\"}")),
+            None
+        );
+        assert_eq!(parse_pipewire_default_sink_name(Some("{}")), None);
+        assert_eq!(parse_pipewire_default_sink_name(Some("   ")), None);
+        assert_eq!(parse_pipewire_default_sink_name(None), None);
+
+        let mut tracker = DefaultSinkMonitorTracker::default();
+        tracker.on_sink_added(10, "alsa_output.speaker".to_string(), 1000, false);
+        tracker.on_sink_added(20, "bluez_output.headphones".to_string(), 1500, false);
+        tracker.on_sink_added(30, THROWBEAM_VIRTUAL_SINK_NAME.to_string(), 5000, false);
+
+        // Before metadata sync and without default properties, wait instead of guessing
+        assert_eq!(tracker.resolved_sink_node_id(), None);
+
+        // After metadata sync with no explicit default, choose highest-priority non-ThrowBeam sink
+        tracker.mark_metadata_synced();
+        assert_eq!(tracker.resolved_sink_node_id(), Some(20));
+
+        // Explicit `default.configured.audio.sink` overrides fallback
+        tracker.on_default_configured_property(Some("{\"name\":\"alsa_output.speaker\"}"));
+        assert_eq!(tracker.resolved_sink_node_id(), Some(10));
+
+        // Explicit `default.audio.sink` overrides `default.configured.audio.sink`
+        tracker.on_default_active_property(Some("{\"name\":\"bluez_output.headphones\"}"));
+        assert_eq!(tracker.resolved_sink_node_id(), Some(20));
+
+        // Removing active Bluetooth headphones falls back cleanly to configured speaker sink
+        assert!(tracker.on_node_removed(20));
+        assert_eq!(tracker.resolved_sink_node_id(), Some(10));
+    }
+
+    #[test]
+    fn test_dynamic_linker_default_sink_monitor_duplex_mic_exclusion_and_aux_channel_fallback() {
+        let published_vsink = Arc::new(AtomicU32::new(pw::constants::ID_ANY));
+        let published_mon = Arc::new(AtomicU32::new(pw::constants::ID_ANY));
+        let active_links = Arc::new(AtomicUsize::new(0));
+
+        let mut linker = DynamicLinkerState::new_with_mode(
+            LinkerMode::DefaultSinkMonitor,
+            AppAudioMatcher::from_target(&AudioIsolationTarget::SystemMix {
+                mute_local_speakers: false,
+            }),
+            "throwbeam-audio-capture-mon".to_string(),
+            None,
+            published_vsink,
+            Arc::clone(&published_mon),
+            active_links,
+            None,
+            None,
+        );
+        linker.our_node_id = Some(999);
+        linker.ports.insert(
+            9001,
+            TrackedPort {
+                port_id: 9001,
+                node_id: 999,
+                is_output: false,
+                is_monitor: false,
+                channel: AudioChannelKind::Fl,
+                aux_index: None,
+            },
+        );
+        linker.ports.insert(
+            9002,
+            TrackedPort {
+                port_id: 9002,
+                node_id: 999,
+                is_output: false,
+                is_monitor: false,
+                channel: AudioChannelKind::Fr,
+                aux_index: None,
+            },
+        );
+
+        // Node 50: USB Audio/Duplex headset with BOTH mic capture ports (is_monitor=false)
+        // AND sink monitor ports (is_monitor=true). Mic ports MUST NEVER be linked!
+        linker.default_sink_tracker.on_sink_added(
+            50,
+            "alsa_duplex.headset".to_string(),
+            1000,
+            true,
+        );
+        linker.ports.insert(
+            5001,
+            TrackedPort {
+                port_id: 5001,
+                node_id: 50,
+                is_output: true,
+                is_monitor: false, // microphone capture_FL!
+                channel: AudioChannelKind::Fl,
+                aux_index: None,
+            },
+        );
+        linker.ports.insert(
+            5002,
+            TrackedPort {
+                port_id: 5002,
+                node_id: 50,
+                is_output: true,
+                is_monitor: false, // microphone capture_FR!
+                channel: AudioChannelKind::Fr,
+                aux_index: None,
+            },
+        );
+        linker.ports.insert(
+            5011,
+            TrackedPort {
+                port_id: 5011,
+                node_id: 50,
+                is_output: true,
+                is_monitor: true,
+                channel: AudioChannelKind::Fl,
+                aux_index: None,
+            },
+        );
+        linker.ports.insert(
+            5012,
+            TrackedPort {
+                port_id: 5012,
+                node_id: 50,
+                is_output: true,
+                is_monitor: true,
+                channel: AudioChannelKind::Fr,
+                aux_index: None,
+            },
+        );
+
+        // Node 60: Pro-audio USB DAC exposing only monitor_AUX0 / monitor_AUX1
+        linker.default_sink_tracker.on_sink_added(
+            60,
+            "alsa_output.pro_dac".to_string(),
+            900,
+            false,
+        );
+        linker.ports.insert(
+            6012,
+            TrackedPort {
+                port_id: 6012,
+                node_id: 60,
+                is_output: true,
+                is_monitor: true,
+                channel: classify_port_channel(Some("AUX1"), Some("monitor_AUX1")),
+                aux_index: parse_aux_channel_index(Some("AUX1"), Some("monitor_AUX1")),
+            },
+        );
+        linker.ports.insert(
+            6011,
+            TrackedPort {
+                port_id: 6011,
+                node_id: 60,
+                is_output: true,
+                is_monitor: true,
+                channel: classify_port_channel(Some("AUX0"), Some("monitor_AUX0")),
+                aux_index: parse_aux_channel_index(Some("AUX0"), Some("monitor_AUX0")),
+            },
+        );
+
+        // Select Duplex headset -> links ONLY monitor_FL (5011) and monitor_FR (5012)
+        linker
+            .default_sink_tracker
+            .on_default_active_property(Some("{\"name\":\"alsa_duplex.headset\"}"));
+        assert!(linker.sync_monitored_sink_selection());
+        assert_eq!(published_mon.load(Ordering::Acquire), 50);
+        let mut desired = linker.compute_desired_links();
+        desired.sort();
+        assert_eq!(desired, vec![(50, 5011, 9001), (50, 5012, 9002)]);
+
+        // Switch default output to Pro DAC -> links AUX0 (6011) -> FL and AUX1 (6012) -> FR
+        linker
+            .default_sink_tracker
+            .on_default_active_property(Some("{\"name\":\"alsa_output.pro_dac\"}"));
+        assert!(linker.sync_monitored_sink_selection());
+        assert_eq!(published_mon.load(Ordering::Acquire), 60);
+        let desired_dac = linker.compute_desired_links();
+        assert_eq!(desired_dac, vec![(60, 6011, 9001), (60, 6012, 9002)]);
+    }
+
+    #[test]
+    fn test_live_standalone_audio_only_silence_pacing_pause_resume_and_clean_teardown() {
+        if list_audio_targets().is_err() {
+            eprintln!(
+                "[skip] live standalone audio-only silence/resume test skipped (daemon unavailable)"
+            );
+            return;
+        }
+
+        let sim_app = format!("ThrowBeam-Standalone-Audio-{}", std::process::id());
+        let cfg = StandaloneAudioCaptureConfig::for_target(
+            AudioIsolationTarget::ApplicationProcess {
+                pid: 0,
+                binary_name: Some(sim_app.to_ascii_lowercase()),
+            },
+            None,
+        )
+        .with_alac_48k();
+
+        let mut capture =
+            PipeWireAudioCapture::start_audio_only(cfg).expect("start standalone audio-only");
+        assert!(capture.is_running());
+        assert_eq!(capture.sample_rate(), AUDIO_SAMPLE_RATE_48K);
+        assert!(capture.uses_silence_pacing());
+        assert!(!capture.uses_virtual_sink());
+
+        let mut last_seq: Option<u64> = None;
+        let mut last_pts: Option<u64> = None;
+        let mut verify_frame = |f: AudioFrame| {
+            assert_eq!(f.sample_rate, AUDIO_SAMPLE_RATE_48K);
+            assert_eq!(f.channels, ALAC_CHANNELS);
+            assert_eq!(f.samples_per_channel, ALAC_FRAME_SAMPLES);
+            assert_eq!(f.payload.len(), RAW_PCM_FRAME_BYTES);
+            assert_eq!(f.format, AudioFormat::PcmS16Le);
+            if let Some(ps) = last_seq {
+                assert_eq!(f.sequence, ps + 1, "frame sequence must be contiguous");
+            }
+            if let Some(pp) = last_pts {
+                assert!(
+                    f.pts_ns > pp,
+                    "pts_ns must be strictly monotonic ({pp} -> {})",
+                    f.pts_ns
+                );
+            }
+            last_seq = Some(f.sequence);
+            last_pts = Some(f.pts_ns);
+        };
+
+        // Phase 1 (Initial idle): silence pacer prevents starvation with zero active streams
+        let mut idle_frames = 0u64;
+        let d1 = std::time::Instant::now() + Duration::from_millis(450);
+        while std::time::Instant::now() < d1 && idle_frames < 8 {
+            while let Some(f) = capture.audio_ring().try_pop() {
+                assert!(
+                    f.payload.iter().all(|&b| b == 0),
+                    "idle silence frame must be zero PCM"
+                );
+                verify_frame(f);
+                idle_frames += 1;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            idle_frames >= 5,
+            "standalone audio-only must emit paced silence when idle, got {idle_frames}"
+        );
+        assert!(capture.silence_frames_emitted() >= 5);
+        assert_eq!(capture.peak_level_permille(), 0);
+
+        // Phase 2 (Playback starts): dynamic link + live PCM with seamless monotonic PTS
+        let (q1, h1) = spawn_sim_browser_playback_stream(&sim_app).expect("spawn stream #1");
+        let mut live1_frames = 0u64;
+        let mut max_peak1 = 0u32;
+        let d2 = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < d2 && (live1_frames < 15 || max_peak1 <= 50) {
+            while let Some(f) = capture.audio_ring().try_pop() {
+                verify_frame(f);
+                live1_frames += 1;
+            }
+            max_peak1 = max_peak1.max(capture.peak_level_permille());
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(capture.active_link_count() >= 2);
+        assert!(
+            max_peak1 > 50,
+            "expected live PCM peak > 50, got {max_peak1}"
+        );
+
+        // Phase 3 (Pause): stream stops -> links prune, peak resets, silence resumes seamlessly
+        let _ = q1.send(());
+        let _ = h1.join();
+        let prune_dl = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < prune_dl && capture.active_link_count() > 0 {
+            while let Some(f) = capture.audio_ring().try_pop() {
+                verify_frame(f);
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(capture.active_link_count(), 0);
+
+        let sil_before = capture.silence_frames_emitted();
+        let d3 = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < d3
+            && capture.silence_frames_emitted() < sil_before.saturating_add(5)
+        {
+            while let Some(f) = capture.audio_ring().try_pop() {
+                verify_frame(f);
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            capture.silence_frames_emitted() >= sil_before + 5,
+            "silence pacing must resume smoothly after pause"
+        );
+        assert_eq!(capture.peak_level_permille(), 0);
+
+        // Phase 4 (Resume): stream #2 starts -> relinks and maintains strictly monotonic PTS
+        let (q2, h2) = spawn_sim_browser_playback_stream(&sim_app).expect("spawn stream #2");
+        let mut max_peak2 = 0u32;
+        let d4 = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < d4 && max_peak2 <= 50 {
+            while let Some(f) = capture.audio_ring().try_pop() {
+                verify_frame(f);
+            }
+            max_peak2 = max_peak2.max(capture.peak_level_permille());
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(capture.active_link_count() >= 2);
+        assert!(
+            max_peak2 > 50,
+            "expected resumed PCM peak > 50, got {max_peak2}"
+        );
+
+        let _ = q2.send(());
+        let _ = h2.join();
+
+        // Phase 5 (Teardown): clean fast stop with zero leaked state and idempotent double stop
+        let t_stop = std::time::Instant::now();
+        capture.stop();
+        assert!(
+            t_stop.elapsed() < Duration::from_secs(1),
+            "standalone stop() must finish cleanly without stalling"
+        );
+        assert!(!capture.is_running());
+        assert_eq!(capture.active_link_count(), 0);
+        assert_eq!(capture.peak_level_permille(), 0);
+        capture.stop();
+    }
+
+    #[test]
+    fn test_live_standalone_default_sink_monitor_44k1_no_mutation_and_teardown() {
+        let _sink_lock = DEFAULT_SINK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if list_audio_targets().is_err() {
+            eprintln!(
+                "[skip] live standalone default sink monitor test skipped (daemon unavailable)"
+            );
+            return;
+        }
+
+        let (orig_default, _) =
+            query_default_configured_sink().expect("query original default sink");
+
+        let cfg = StandaloneAudioCaptureConfig::default_sink_monitor().with_alac_44k1();
+        let mut capture = PipeWireAudioCapture::start_audio_only(cfg)
+            .expect("start standalone 44.1 kHz default sink monitor");
+        assert!(capture.is_running());
+        assert_eq!(capture.sample_rate(), AUDIO_SAMPLE_RATE);
+        assert!(!capture.uses_virtual_sink());
+        assert!(capture.uses_silence_pacing());
+
+        let mut frames = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_millis(900);
+        while std::time::Instant::now() < deadline && frames.len() < 12 {
+            while let Some(f) = capture.audio_ring().try_pop() {
+                frames.push(f);
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        assert!(
+            frames.len() >= 8,
+            "default sink monitor must emit continuous 44.1 kHz frames even when desktop is idle, got {}",
+            frames.len()
+        );
+        for (idx, f) in frames.iter().enumerate() {
+            assert_eq!(f.sequence, idx as u64);
+            assert_eq!(f.sample_rate, AUDIO_SAMPLE_RATE);
+            assert_eq!(f.channels, ALAC_CHANNELS);
+            assert_eq!(f.samples_per_channel, ALAC_FRAME_SAMPLES);
+            assert_eq!(f.payload.len(), RAW_PCM_FRAME_BYTES);
+            assert_eq!(f.format, AudioFormat::PcmS16Le);
+            if idx > 0 {
+                assert!(
+                    f.pts_ns > frames[idx - 1].pts_ns,
+                    "44.1 kHz monitor pts_ns must be strictly monotonic"
+                );
+            }
+        }
+
+        capture.stop();
+        assert!(!capture.is_running());
+        assert_eq!(capture.monitored_sink_node_id(), None);
+        assert_eq!(capture.active_link_count(), 0);
+
+        let (after_default, _) =
+            query_default_configured_sink().expect("query default sink after monitor stop");
+        assert_eq!(
+            after_default, orig_default,
+            "DefaultSinkMonitor must be strictly read-only and never mutate default.configured.audio.sink"
+        );
     }
 }
