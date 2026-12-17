@@ -1,6 +1,7 @@
 // Copyright (c) 2026 juracm
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -200,6 +201,7 @@ fn is_user_portal_cancel(err: &CoreError) -> bool {
 }
 
 const NO_SINK_NODE_ID: u32 = u32::MAX;
+const MAX_CACHED_PTP_FALLBACK_DEVICES: usize = 64;
 
 struct SharedEngineState {
     current_session_id: AtomicU64,
@@ -211,9 +213,51 @@ struct SharedEngineState {
     abr_adjustments_count: AtomicU64,
     meta: Mutex<SessionMeta>,
     telemetry: Mutex<Option<Arc<EngineTelemetry>>>,
+    /// Devices that previously stalled under explicit `THROWBEAM_TIMING_PROTOCOL=ntp` and
+    /// fell back to PTP; subsequent retries start directly in `PtpOnly` to avoid re-triggering
+    /// the ~30s tvOS firewalled NTP lockup.
+    ptp_fallback_devices: Mutex<HashSet<String>>,
 }
 
 impl SharedEngineState {
+    fn resolve_initial_timing_preference(
+        &self,
+        device: &DiscoveredDevice,
+        env_pref: TimingProtocolPreference,
+    ) -> TimingProtocolPreference {
+        if env_pref == TimingProtocolPreference::NtpWithPtpFallback
+            && device.features.supports_ptp()
+            && !device.id.is_empty()
+            && self
+                .ptp_fallback_devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&device.id)
+        {
+            eprintln!(
+                "[ThrowBeam][gui] device {} previously fell back from NTP to PTP; starting directly in PTP mode",
+                device.id
+            );
+            TimingProtocolPreference::PtpOnly
+        } else {
+            env_pref
+        }
+    }
+
+    fn record_ptp_fallback_device(&self, device_id: &str) {
+        if device_id.is_empty() {
+            return;
+        }
+        let mut cache = self
+            .ptp_fallback_devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_CACHED_PTP_FALLBACK_DEVICES && !cache.contains(device_id) {
+            cache.clear();
+        }
+        cache.insert(device_id.to_string());
+    }
+
     fn record_abr_state(&self, state: &AdaptiveBitrateState) {
         self.abr_current_bitrate_bps
             .store(state.current_bitrate_bps, Ordering::Relaxed);
@@ -307,6 +351,7 @@ impl CastEngineController {
                 abr_adjustments_count: AtomicU64::new(0),
                 meta: Mutex::new(SessionMeta::default()),
                 telemetry: Mutex::new(None),
+                ptp_fallback_devices: Mutex::new(HashSet::new()),
             }),
             requested_seq: AtomicU64::new(0),
             next_session_id: AtomicU64::new(1),
@@ -718,6 +763,7 @@ async fn connect_and_drive_handshake(
     mut on_pin_required: impl FnMut(),
     mut on_connecting_resumed: impl FnMut(),
     mut on_paired: impl FnMut(DeviceCredential),
+    mut on_ptp_fallback: impl FnMut(),
 ) -> HandshakeOutcome {
     let mut budget = HandshakeBudget::new(timeouts.outer_connecting, timeouts.ntp_stall_fallback);
     let mut current_auth = initial_auth;
@@ -789,6 +835,7 @@ async fn connect_and_drive_handshake(
                         "[ThrowBeam][gui] NTP handshake connect timed out ({e}); retrying once with PTP timing"
                     );
                     fell_back_to_ptp = true;
+                    on_ptp_fallback();
                     attempt_timing = TimingProtocolPreference::PtpOnly;
                     budget.reset_attempt(tokio::time::Instant::now());
                     continue 'attempt;
@@ -823,6 +870,7 @@ async fn connect_and_drive_handshake(
                         timeouts.ntp_stall_fallback.as_secs_f32()
                     );
                     fell_back_to_ptp = true;
+                    on_ptp_fallback();
                     attempt_timing = TimingProtocolPreference::PtpOnly;
                     budget.reset_attempt(tokio::time::Instant::now());
                     continue 'attempt;
@@ -1005,6 +1053,7 @@ async fn connect_and_drive_handshake(
                             return HandshakeOutcome::Cancelled;
                         }
                         fell_back_to_ptp = true;
+                        on_ptp_fallback();
                         attempt_timing = TimingProtocolPreference::PtpOnly;
                         budget.reset_attempt(tokio::time::Instant::now());
                         continue 'attempt;
@@ -1048,6 +1097,7 @@ async fn connect_and_drive_handshake(
                             return HandshakeOutcome::Cancelled;
                         }
                         fell_back_to_ptp = true;
+                        on_ptp_fallback();
                         attempt_timing = TimingProtocolPreference::PtpOnly;
                         budget.reset_attempt(tokio::time::Instant::now());
                         continue 'attempt;
@@ -1099,6 +1149,7 @@ async fn connect_and_drive_handshake(
                             budget.attempt_elapsed(now).as_secs_f32()
                         );
                         fell_back_to_ptp = true;
+                        on_ptp_fallback();
                         attempt_timing = TimingProtocolPreference::PtpOnly;
                         budget.reset_attempt(tokio::time::Instant::now());
                         continue 'attempt;
@@ -1846,7 +1897,8 @@ async fn run_cast_session(
         .cloned();
     let auth = recommended_auth_strategy(&device, stored_cred);
 
-    let initial_timing_pref = TimingProtocolPreference::from_env();
+    let initial_timing_pref =
+        shared.resolve_initial_timing_preference(&device, TimingProtocolPreference::from_env());
 
     let handshake = connect_and_drive_handshake(
         &device,
@@ -1895,6 +1947,9 @@ async fn run_cast_session(
             }
             let _ = vault.save(&vault_path);
         },
+        || {
+            shared.record_ptp_fallback_device(&device.id);
+        },
     )
     .await;
 
@@ -1907,6 +1962,7 @@ async fn run_cast_session(
             return;
         }
         HandshakeOutcome::Error(msg) => {
+            eprintln!("[ThrowBeam][gui] handshake failed: {msg}");
             pipeline.stop().await;
             update_phase(
                 &shared,
@@ -2206,7 +2262,8 @@ async fn run_audio_only_session(
         .or_else(|| vault.get(&endpoint_alias))
         .cloned();
     let auth = recommended_auth_strategy(&device, stored_cred);
-    let initial_timing_pref = TimingProtocolPreference::from_env();
+    let initial_timing_pref =
+        shared.resolve_initial_timing_preference(&device, TimingProtocolPreference::from_env());
 
     let handshake = connect_and_drive_handshake(
         &device,
@@ -2255,6 +2312,9 @@ async fn run_audio_only_session(
             }
             let _ = vault.save(&vault_path);
         },
+        || {
+            shared.record_ptp_fallback_device(&device.id);
+        },
     )
     .await;
 
@@ -2266,6 +2326,7 @@ async fn run_audio_only_session(
             return;
         }
         HandshakeOutcome::Error(msg) => {
+            eprintln!("[ThrowBeam][gui] handshake failed: {msg}");
             update_phase(
                 &shared,
                 session_id,
@@ -2826,6 +2887,7 @@ mod tests {
                 ..Default::default()
             }),
             telemetry: Mutex::new(None),
+            ptp_fallback_devices: Mutex::new(HashSet::new()),
         };
 
         // Stale session #1 finishes late and attempts to set Idle + emit Stopped
@@ -2973,6 +3035,7 @@ mod tests {
             abr_adjustments_count: AtomicU64::new(0),
             meta: Mutex::new(SessionMeta::default()),
             telemetry: Mutex::new(None),
+            ptp_fallback_devices: Mutex::new(HashSet::new()),
         };
         let stop = SessionStop::new();
         let mut pump = StreamPumpCtx {
@@ -3142,6 +3205,7 @@ mod tests {
             abr_adjustments_count: AtomicU64::new(0),
             meta: Mutex::new(SessionMeta::default()),
             telemetry: Mutex::new(None),
+            ptp_fallback_devices: Mutex::new(HashSet::new()),
         };
         let stop = SessionStop::new();
         let mut pump = StreamPumpCtx {
@@ -3416,6 +3480,7 @@ mod tests {
             abr_adjustments_count: AtomicU64::new(0),
             meta: Mutex::new(SessionMeta::default()),
             telemetry: Mutex::new(None),
+            ptp_fallback_devices: Mutex::new(HashSet::new()),
         };
         let stop = SessionStop::new();
         let mut pump = StreamPumpCtx {
@@ -3668,6 +3733,7 @@ mod tests {
             || {},
             || {},
             |_| {},
+            || {},
         )
         .await;
 
@@ -3758,6 +3824,7 @@ mod tests {
             || {},
             || {},
             |_| {},
+            || {},
         )
         .await;
         let elapsed = started.elapsed();
@@ -3813,6 +3880,7 @@ mod tests {
             || {},
             || {},
             |_| {},
+            || {},
         )
         .await;
         assert!(
@@ -3992,6 +4060,7 @@ mod tests {
                 resumed_cb.fetch_add(1, Ordering::AcqRel);
             },
             |_| {},
+            || {},
         )
         .await;
 
@@ -4057,6 +4126,7 @@ mod tests {
             || {},
             || {},
             |_| {},
+            || {},
         )
         .await;
 
@@ -4093,6 +4163,7 @@ mod tests {
             || {},
             || {},
             |_| {},
+            || {},
         )
         .await;
 
@@ -4120,6 +4191,7 @@ mod tests {
             abr_adjustments_count: AtomicU64::new(0),
             meta: Mutex::new(SessionMeta::default()),
             telemetry: Mutex::new(None),
+            ptp_fallback_devices: Mutex::new(HashSet::new()),
         };
         let audio_ring = Arc::new(ZeroCopyRingBuffer::<AudioFrame, 64>::new());
         let audio_notify = Arc::new(Notify::new());
@@ -4324,6 +4396,7 @@ mod tests {
             || {},
             || {},
             |_| {},
+            || {},
         )
         .await;
         let mut connected = match outcome {
@@ -4344,6 +4417,7 @@ mod tests {
             abr_adjustments_count: AtomicU64::new(0),
             meta: Mutex::new(SessionMeta::default()),
             telemetry: Mutex::new(Some(Arc::clone(&telemetry))),
+            ptp_fallback_devices: Mutex::new(HashSet::new()),
         };
         let mut pump = StreamPumpCtx {
             audio_ring: Arc::new(ZeroCopyRingBuffer::<AudioFrame, 64>::new()),
@@ -4393,5 +4467,129 @@ mod tests {
 
         best_effort_teardown(&mut connected.client, Duration::from_millis(300)).await;
         demo.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_shared_ptp_fallback_cache_skips_ntp_on_retry_after_stalled_ntp_attempt() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let ctrl = CastEngineController::new(ev_tx);
+        let shared = Arc::clone(&ctrl.shared);
+
+        // Build a stalled listener that forces Attempt #1 (NtpWithPtpFallback) -> fallback to
+        // PtpOnly -> Attempt #2 timeout error (simulating tvOS 30s NTP lockup).
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalled listener");
+        let port = listener.local_addr().expect("addr").port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_bg = Arc::clone(&accepted);
+        let server_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                accepted_bg.fetch_add(1, Ordering::AcqRel);
+                held.push(stream);
+            }
+        });
+
+        let dev_a = DiscoveredDevice::from_txt(
+            "Living Room",
+            Some("Living-Room.local."),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+            &[
+                "deviceid=02:AA:BB:CC:DD:A1".to_string(),
+                "features=0x4A7FDFD5,0x3C177FDE".to_string(),
+                "model=AppleTV11,1".to_string(),
+            ],
+        );
+        let mut dev_b = dev_a.clone();
+        dev_b.id = "02:AA:BB:CC:DD:B2".to_string();
+        let mut dev_no_ptp = dev_a.clone();
+        dev_no_ptp.features =
+            throwbeam_core::AirPlayFeatures(throwbeam_core::AirPlayFeatures::SCREEN_MIRRORING);
+
+        // Before any fallback, explicit NTP preference is preserved as NtpWithPtpFallback.
+        assert_eq!(
+            shared.resolve_initial_timing_preference(
+                &dev_a,
+                TimingProtocolPreference::NtpWithPtpFallback
+            ),
+            TimingProtocolPreference::NtpWithPtpFallback
+        );
+
+        let stop = SessionStop::new();
+        let (_pin_tx, mut pin_rx) = mpsc::unbounded_channel::<String>();
+        let timeouts = HandshakeTimeouts {
+            ntp_stall_fallback: Duration::from_millis(60),
+            outer_connecting: Duration::from_millis(180),
+            fallback_teardown: Duration::from_millis(20),
+            cancel_teardown: Duration::from_millis(20),
+        };
+        let outcome = connect_and_drive_handshake(
+            &dev_a,
+            AirPlay2Auth::TransientPin3939,
+            shared.resolve_initial_timing_preference(
+                &dev_a,
+                TimingProtocolPreference::NtpWithPtpFallback,
+            ),
+            SessionStreamMode::VideoAndAudio,
+            1920,
+            1080,
+            tokio::time::Instant::now(),
+            timeouts,
+            &stop,
+            &mut pin_rx,
+            || {},
+            || {},
+            |_| {},
+            || {
+                shared.record_ptp_fallback_device(&dev_a.id);
+            },
+        )
+        .await;
+        assert!(matches!(outcome, HandshakeOutcome::Error(_)));
+        assert_eq!(accepted.load(Ordering::Acquire), 2);
+
+        // Even though Attempt #2 errored, dev_a is cached so a manual retry with
+        // THROWBEAM_TIMING_PROTOCOL=ntp starts directly in PtpOnly (no re-poisoning tvOS)!
+        assert_eq!(
+            shared.resolve_initial_timing_preference(
+                &dev_a,
+                TimingProtocolPreference::NtpWithPtpFallback
+            ),
+            TimingProtocolPreference::PtpOnly
+        );
+        // Other modes & devices remain unaffected:
+        assert_eq!(
+            shared.resolve_initial_timing_preference(&dev_a, TimingProtocolPreference::NtpOnly),
+            TimingProtocolPreference::NtpOnly
+        );
+        assert_eq!(
+            shared.resolve_initial_timing_preference(
+                &dev_a,
+                TimingProtocolPreference::PtpWithNtpFallback
+            ),
+            TimingProtocolPreference::PtpWithNtpFallback
+        );
+        assert_eq!(
+            shared.resolve_initial_timing_preference(
+                &dev_b,
+                TimingProtocolPreference::NtpWithPtpFallback
+            ),
+            TimingProtocolPreference::NtpWithPtpFallback
+        );
+        assert_eq!(
+            shared.resolve_initial_timing_preference(
+                &dev_no_ptp,
+                TimingProtocolPreference::NtpWithPtpFallback
+            ),
+            TimingProtocolPreference::NtpWithPtpFallback
+        );
+
+        server_task.abort();
     }
 }

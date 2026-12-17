@@ -72,13 +72,14 @@ pub enum TimingProtocolPreference {
     /// Unprivileged `"timingProtocol": "NTP"` primary mode (`ChannelId::TimingUdp` `"timingPort"`,
     /// `0xD2 -> 0xD3` NTP timing responder, and `1 Hz` `0xD4` `TimeAnnounce`), with automatic
     /// fallback to `"timingProtocol": "PTP"` on the same RTSP session if the receiver rejects
-    /// Phase 1 `"NTP"` with non-`200`.
-    #[default]
+    /// Phase 1 `"NTP"` with non-`200` (or reconnect fallback on firewalled NTP stall).
     NtpWithPtpFallback,
-    /// Explicit `"timingProtocol": "PTP"` primary mode (`SupportsClockPortMatchingOverride: true`,
+    /// Outbound-only `"timingProtocol": "PTP"` primary mode (`SupportsClockPortMatchingOverride: true`,
     /// `28`-byte `0xD7` `TimeAnnounce`, and defense-in-depth `OPTIONS *` clock discipline), with
     /// automatic fallback to `"timingProtocol": "NTP"` if the receiver lacks `FeatureSupportsPTP`
-    /// or rejects Phase 1 `"PTP"` with non-`200`.
+    /// or rejects/downgrades Phase 1 `"PTP"`. Default (`"auto"`) so default-deny desktop firewalls
+    /// (UFW/firewalld) connect outbound-only without triggering tvOS NTP probe lockups.
+    #[default]
     PtpWithNtpFallback,
     /// Strictly `"timingProtocol": "NTP"` without `"PTP"` fallback.
     NtpOnly,
@@ -89,15 +90,15 @@ pub enum TimingProtocolPreference {
 /// Environment variable name overriding the default [`TimingProtocolPreference`].
 ///
 /// Accepts case-insensitive values recognized by [`TimingProtocolPreference::parse_str`]
-/// (`"auto"`/`"ntp"`, `"ptp"`, `"ntp-only"`, `"ptp-only"`).
+/// (`"auto"`/`"ptp"`, `"ntp"`, `"ntp-only"`, `"ptp-only"`).
 pub const THROWBEAM_TIMING_PROTOCOL_ENV: &str = "THROWBEAM_TIMING_PROTOCOL";
 
 impl TimingProtocolPreference {
-    /// Parses a case-insensitive timing preference label (`"auto"`/`"ntp"`, `"ptp"`, `"ntp-only"`, `"ptp-only"`).
+    /// Parses a case-insensitive timing preference label (`"auto"`/`"ptp"`, `"ntp"`, `"ntp-only"`, `"ptp-only"`).
     pub fn parse_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "auto" | "ntp" | "ntp-with-ptp-fallback" => Some(Self::NtpWithPtpFallback),
-            "ptp" | "ptp-with-ntp-fallback" => Some(Self::PtpWithNtpFallback),
+            "auto" | "ptp" | "ptp-with-ntp-fallback" => Some(Self::PtpWithNtpFallback),
+            "ntp" | "ntp-with-ptp-fallback" => Some(Self::NtpWithPtpFallback),
             "ntp-only" => Some(Self::NtpOnly),
             "ptp-only" => Some(Self::PtpOnly),
             _ => None,
@@ -105,15 +106,15 @@ impl TimingProtocolPreference {
     }
 
     /// Resolves a timing protocol preference from an optional string value (such as an environment
-    /// variable), defaulting to [`Self::NtpWithPtpFallback`] when unset, empty, or unrecognized.
+    /// variable), defaulting to [`Self::PtpWithNtpFallback`] when unset, empty, or unrecognized.
     pub fn from_env_value(value: Option<&str>) -> Self {
         value
             .and_then(Self::parse_str)
-            .unwrap_or(Self::NtpWithPtpFallback)
+            .unwrap_or(Self::PtpWithNtpFallback)
     }
 
     /// Reads [`THROWBEAM_TIMING_PROTOCOL_ENV`] (`THROWBEAM_TIMING_PROTOCOL`) from the process
-    /// environment, defaulting to [`Self::NtpWithPtpFallback`] when unset or unrecognized.
+    /// environment, defaulting to [`Self::PtpWithNtpFallback`] when unset or unrecognized.
     pub fn from_env() -> Self {
         Self::from_env_value(std::env::var(THROWBEAM_TIMING_PROTOCOL_ENV).ok().as_deref())
     }
@@ -265,8 +266,12 @@ mod tests {
     #[test]
     fn test_timing_protocol_preference_parse_and_env() {
         assert_eq!(
+            TimingProtocolPreference::default(),
+            TimingProtocolPreference::PtpWithNtpFallback
+        );
+        assert_eq!(
             TimingProtocolPreference::parse_str("auto"),
-            Some(TimingProtocolPreference::NtpWithPtpFallback)
+            Some(TimingProtocolPreference::PtpWithNtpFallback)
         );
         assert_eq!(
             TimingProtocolPreference::parse_str(" NTP "),
@@ -297,10 +302,14 @@ mod tests {
 
         assert_eq!(
             TimingProtocolPreference::from_env_value(None),
-            TimingProtocolPreference::NtpWithPtpFallback
+            TimingProtocolPreference::PtpWithNtpFallback
         );
         assert_eq!(
             TimingProtocolPreference::from_env_value(Some("bogus")),
+            TimingProtocolPreference::PtpWithNtpFallback
+        );
+        assert_eq!(
+            TimingProtocolPreference::from_env_value(Some("ntp")),
             TimingProtocolPreference::NtpWithPtpFallback
         );
         assert_eq!(
@@ -323,6 +332,12 @@ mod tests {
         std::env::remove_var(THROWBEAM_TIMING_PROTOCOL_ENV);
         assert_eq!(
             TimingProtocolPreference::from_env(),
+            TimingProtocolPreference::PtpWithNtpFallback
+        );
+
+        std::env::set_var(THROWBEAM_TIMING_PROTOCOL_ENV, "ntp");
+        assert_eq!(
+            TimingProtocolPreference::from_env(),
             TimingProtocolPreference::NtpWithPtpFallback
         );
 
@@ -341,7 +356,7 @@ mod tests {
         std::env::set_var(THROWBEAM_TIMING_PROTOCOL_ENV, "unrecognized-mode");
         assert_eq!(
             TimingProtocolPreference::from_env(),
-            TimingProtocolPreference::NtpWithPtpFallback
+            TimingProtocolPreference::PtpWithNtpFallback
         );
     }
 }

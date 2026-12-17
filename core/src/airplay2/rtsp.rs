@@ -353,7 +353,7 @@ impl<S: Read + Write> RtspSessionManager<S> {
         let video_conn_id = random_positive_u64()?;
         let session_uuid = generate_uuid_v4()?;
         let clock = Arc::new(TimingClock::new(0, 0));
-        clock.set_sender_master(true);
+        clock.set_sender_master(false);
 
         Ok(Self {
             client,
@@ -367,8 +367,8 @@ impl<S: Read + Write> RtspSessionManager<S> {
             video_conn_id,
             clock,
             stream_mode: SessionStreamMode::VideoAndAudio,
-            timing_preference: TimingProtocolPreference::NtpWithPtpFallback,
-            negotiated_protocol_ptp: false,
+            timing_preference: TimingProtocolPreference::PtpWithNtpFallback,
+            negotiated_protocol_ptp: true,
             timing_protocol_negotiated: None,
             timing_fallback_reason: None,
             timing_responder: None,
@@ -439,8 +439,8 @@ impl<S: Read + Write> RtspSessionManager<S> {
         Ok(())
     }
 
-    /// Configures the Phase 1 Control `SETUP` timing protocol preference (`"NTP"` primary with
-    /// automatic `"PTP"` fallback by default).
+    /// Configures the Phase 1 Control `SETUP` timing protocol preference (outbound-only `"PTP"`
+    /// primary with automatic `"NTP"` fallback by default).
     pub fn set_timing_preference(&mut self, pref: TimingProtocolPreference) {
         self.timing_preference = pref;
         let use_ptp = matches!(
@@ -1757,8 +1757,8 @@ impl RtspSignalingMachine {
         })
     }
 
-    /// Configures the Phase 1 Control `SETUP` timing protocol preference (`"NTP"` primary with
-    /// dedicated `ChannelId::TimingUdp` `"timingPort"` bind and automatic `"PTP"` fallback).
+    /// Configures the Phase 1 Control `SETUP` timing protocol preference (outbound-only `"PTP"`
+    /// primary with automatic `"NTP"` fallback on non-PTP or PTP-rejecting receivers by default).
     pub fn set_timing_preference(&mut self, pref: TimingProtocolPreference) {
         self.timing_preference = pref;
         let initial_ptp = self.initial_use_ptp();
@@ -3723,6 +3723,7 @@ mod tests {
             vec![0x11; 32],
         )
         .expect("new mgr");
+        mgr.set_timing_preference(TimingProtocolPreference::NtpWithPtpFallback);
         mgr.options().expect("options");
         mgr.setup_control(Some(Ipv4Addr::LOCALHOST))
             .expect("setup_control NTP");
@@ -3791,6 +3792,7 @@ mod tests {
             vec![0x22; 32],
         )
         .expect("new fb_mgr");
+        fb_mgr.set_timing_preference(TimingProtocolPreference::NtpWithPtpFallback);
         fb_mgr.options().expect("options");
         fb_mgr
             .setup_control(Some(Ipv4Addr::new(192, 0, 2, 70)))
@@ -4176,6 +4178,7 @@ mod tests {
             vec![0x33; 32],
         )
         .expect("new mgr");
+        mgr.set_timing_preference(TimingProtocolPreference::NtpWithPtpFallback);
         mgr.options().expect("options");
         mgr.setup_control(Some(Ipv4Addr::LOCALHOST))
             .expect("setup_control NTP");

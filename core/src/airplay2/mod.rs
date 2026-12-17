@@ -153,8 +153,8 @@ pub struct AirPlay2SinkConfig {
     /// Optional explicit realtime audio wire format override; `None` negotiates the receiver's
     /// highest-fidelity lossless format (`48 kHz` ALAC `0x100000` -> `48 kHz` LPCM `0x8000` -> `44.1 kHz` ALAC `0x40000`).
     pub preferred_audio_format: Option<RealtimeAudioFormat>,
-    /// Phase 1 Control `SETUP` timing protocol preference (`"NTP"` primary with dedicated
-    /// unprivileged `"timingPort"` `0xD2 -> 0xD3` responder and seamless `"PTP"` fallback).
+    /// Phase 1 Control `SETUP` timing protocol preference (outbound-only `"PTP"` primary with
+    /// automatic `"NTP"` fallback on non-PTP or PTP-rejecting receivers by default).
     pub timing_protocol: TimingProtocolPreference,
     pub source_width: u32,
     pub source_height: u32,
@@ -172,7 +172,7 @@ impl AirPlay2SinkConfig {
             stream_mode: SessionStreamMode::VideoAndAudio,
             preferred_video_cipher: None,
             preferred_audio_format: None,
-            timing_protocol: TimingProtocolPreference::NtpWithPtpFallback,
+            timing_protocol: TimingProtocolPreference::PtpWithNtpFallback,
             source_width: 320,
             source_height: 192,
             ptp_sync_interval: DEFAULT_PTP_SYNC_INTERVAL,
@@ -1083,9 +1083,8 @@ pub struct AirPlay2SessionConfig {
     /// Optional explicit realtime audio wire format override; `None` negotiates the receiver's
     /// highest-fidelity lossless format (`48 kHz` ALAC `0x100000` -> `48 kHz` LPCM `0x8000` -> `44.1 kHz` ALAC `0x40000`).
     pub preferred_audio_format: Option<RealtimeAudioFormat>,
-    /// Phase 1 Control `SETUP` timing protocol preference (`"NTP"` primary with dedicated
-    /// unprivileged `ChannelId::TimingUdp` `"timingPort"` `0xD2 -> 0xD3` responder and seamless
-    /// `"PTP"` fallback by default).
+    /// Phase 1 Control `SETUP` timing protocol preference (outbound-only `"PTP"` primary with
+    /// automatic `"NTP"` fallback on non-PTP or PTP-rejecting receivers by default).
     pub timing_protocol: TimingProtocolPreference,
     /// Optional custom per-step RTSP handshake timeout in nanoseconds (`None` uses the default
     /// `6.0 s` [`rtsp::RTSP_HANDSHAKE_STEP_TIMEOUT_NS`]; use [`SLOW_TV_RTSP_HANDSHAKE_STEP_TIMEOUT_NS`]
@@ -1116,7 +1115,7 @@ impl AirPlay2SessionConfig {
             stream_mode: SessionStreamMode::VideoAndAudio,
             preferred_video_cipher: None,
             preferred_audio_format: None,
-            timing_protocol: TimingProtocolPreference::NtpWithPtpFallback,
+            timing_protocol: TimingProtocolPreference::PtpWithNtpFallback,
             rtsp_step_timeout_ns: None,
             ptp_confirm_timeout_ns: None,
             source_width: 320,
@@ -1636,10 +1635,15 @@ impl AirPlay2Session {
         }
     }
 
+    /// Minimum per-step Pair-Verify (`V1`–`V4`) timeout (`10.0 s`) so slow third-party TVs
+    /// and post-fallback reconnects are not prematurely cut off at the `6.0 s` RTSP step floor.
+    const PAIR_VERIFY_MIN_STEP_TIMEOUT_NS: TimestampNs = 10_000_000_000;
+
     fn pair_verify_step_timeout_ns(&self) -> TimestampNs {
         self.cfg
             .rtsp_step_timeout_ns
             .unwrap_or(RTSP_HANDSHAKE_STEP_TIMEOUT_NS)
+            .max(Self::PAIR_VERIFY_MIN_STEP_TIMEOUT_NS)
     }
 
     fn start_pair_verify(
@@ -5819,9 +5823,8 @@ mod tests {
             );
             assert_eq!(
                 cfg.timing_protocol,
-                TimingProtocolPreference::NtpWithPtpFallback
+                TimingProtocolPreference::PtpWithNtpFallback
             );
-            cfg.timing_protocol = TimingProtocolPreference::PtpWithNtpFallback;
             cfg.preferred_video_cipher = Some(MirrorCipherMode::HapDataStreamChaCha);
 
             let mut session = AirPlay2Session::new(cfg);
@@ -8029,13 +8032,14 @@ mod tests {
             paired_at_unix: 1_700_000_000,
         };
 
-        // Default AirPlay2SessionConfig::new -> TimingProtocolPreference::NtpWithPtpFallback
-        // and `preferred_video_cipher = None` (exercises cipher-probe `CodecData` + `IDR` pair!).
-        let cfg = AirPlay2SessionConfig::new(dev, AirPlay2Auth::PairedCredential(cred));
+        // Default AirPlay2SessionConfig::new -> TimingProtocolPreference::PtpWithNtpFallback;
+        // explicitly select NtpWithPtpFallback here to exercise NTP primary timing + cipher-probe.
+        let mut cfg = AirPlay2SessionConfig::new(dev, AirPlay2Auth::PairedCredential(cred));
         assert_eq!(
             cfg.timing_protocol,
-            TimingProtocolPreference::NtpWithPtpFallback
+            TimingProtocolPreference::PtpWithNtpFallback
         );
+        cfg.timing_protocol = TimingProtocolPreference::NtpWithPtpFallback;
         assert!(cfg.preferred_video_cipher.is_none());
         let mut session = AirPlay2Session::new(cfg);
         let _ = session.poll_output();
@@ -8963,7 +8967,7 @@ mod tests {
         // ====================================================================
         // Part A: 4.5-HOUR (`16,200 s`) regression test closing the `0.000 ppm`
         // test hole when `POST /feedback` omits `X-Apple-RequestReceivedTimestamp`:
-        // - Default `NtpWithPtpFallback` tries Phase 1 `"NTP"` (`CSeq 2`) -> rejected with `461`.
+        // - Explicit `NtpWithPtpFallback` tries Phase 1 `"NTP"` (`CSeq 2`) -> rejected with `461`.
         // - Closes `TimingUdp` and seamlessly retries Phase 1 `"PTP"` (`CSeq 3`) on the exact same
         //   RTSP session URI (`ClockID == 0`, empty `timingPeerList`, `0` bytes on `EventTcp`).
         // - Receiver crystal runs `+64 ppm` fast vs sender `CLOCK_MONOTONIC` while PipeWire runs
@@ -9008,8 +9012,13 @@ mod tests {
             paired_at_unix: 1_700_000_000,
         };
 
-        let cfg =
+        let mut cfg =
             AirPlay2SessionConfig::new(dev.clone(), AirPlay2Auth::PairedCredential(cred.clone()));
+        assert_eq!(
+            cfg.timing_protocol,
+            TimingProtocolPreference::PtpWithNtpFallback
+        );
+        cfg.timing_protocol = TimingProtocolPreference::NtpWithPtpFallback;
         assert!(cfg.preferred_video_cipher.is_none());
         let mut session = AirPlay2Session::new(cfg);
         let _ = session.poll_output();
@@ -9612,6 +9621,7 @@ mod tests {
         // (while non-`200` on `POST /feedback` still fails cleanly).
         // ====================================================================
         let mut cfg_b = AirPlay2SessionConfig::new(dev, AirPlay2Auth::PairedCredential(cred));
+        cfg_b.timing_protocol = TimingProtocolPreference::NtpWithPtpFallback;
         cfg_b.preferred_video_cipher = Some(MirrorCipherMode::HapDataStreamChaCha);
         let mut session_b = AirPlay2Session::new(cfg_b);
         let _ = session_b.poll_output();
@@ -10370,14 +10380,15 @@ mod tests {
                 paired_at_unix: 1_700_000_000,
             };
 
-            // Default NtpWithPtpFallback: previously maybe_start_audio_and_clock left TimingMode::Ntp
-            // when fallback_to_ntp(LocalPtpSyncFailed | ReceiverRejectedPtpSetup) ran before Phase 2.
-            let cfg =
+            // Default is PtpWithNtpFallback; explicitly test NtpWithPtpFallback where previously
+            // maybe_start_audio_and_clock left TimingMode::Ntp when fallback_to_ntp ran before Phase 2.
+            let mut cfg =
                 AirPlay2SessionConfig::new_audio_only(dev, AirPlay2Auth::PairedCredential(cred));
             assert_eq!(
                 cfg.timing_protocol,
-                TimingProtocolPreference::NtpWithPtpFallback
+                TimingProtocolPreference::PtpWithNtpFallback
             );
+            cfg.timing_protocol = TimingProtocolPreference::NtpWithPtpFallback;
             let mut session = AirPlay2Session::new(cfg);
             let _ = drain_all_outputs(&mut session);
 
@@ -10669,12 +10680,13 @@ mod tests {
         let paired_dbg = format!("{auth_with_cred:?}");
         assert!(paired_dbg.contains("[REDACTED]") && !paired_dbg.contains(&"aa".repeat(32)));
 
-        // 3. AirPlay2Session exposes an internal PairVerify deadline via poll_timeout() and
-        //    errors with a timeout when handle_timeout() fires.
+        // 3. AirPlay2Session exposes an internal PairVerify deadline via poll_timeout() with a
+        //    10 s floor (and honors larger custom rtsp_step_timeout_ns values), erroring when
+        //    handle_timeout() fires.
         let mut rng = DeterministicRng::new(0x9988_7766);
         let mut session = AirPlay2Session::new(AirPlay2SessionConfig::new(
-            device,
-            AirPlay2Auth::PairedCredential(cred),
+            device.clone(),
+            AirPlay2Auth::PairedCredential(cred.clone()),
         ));
         let _ = drain_all_outputs(&mut session);
         session
@@ -10690,11 +10702,59 @@ mod tests {
         let pv_deadline = session
             .poll_timeout()
             .expect("PairVerify phase must expose an internal poll_timeout deadline");
-        assert!(pv_deadline > 1_000_000_000);
+        assert_eq!(
+            pv_deadline,
+            1_000_000_000 + 10_000_000_000,
+            "default PairVerify deadline must apply the 10 s floor"
+        );
         let err = session
             .handle_timeout(pv_deadline, &mut rng)
             .expect_err("PairVerify stall past deadline must fail");
         assert!(is_handshake_timeout_error(&err));
         assert!(session.is_closed());
+
+        // Custom rtsp_step_timeout_ns > 10 s extends PairVerify deadline; < 10 s keeps 10 s floor.
+        let mut slow_session = AirPlay2Session::new(
+            AirPlay2SessionConfig::new(
+                device.clone(),
+                AirPlay2Auth::PairedCredential(cred.clone()),
+            )
+            .with_rtsp_step_timeout_ns(15_000_000_000),
+        );
+        let _ = drain_all_outputs(&mut slow_session);
+        slow_session
+            .handle_input(
+                2_000_000_000,
+                ProtocolInput::TcpConnected {
+                    channel: ChannelId::ControlTcp,
+                    local_ip: Some([192, 0, 2, 10]),
+                },
+                &mut rng,
+            )
+            .expect("start slow pair-verify");
+        assert_eq!(
+            slow_session.poll_timeout(),
+            Some(2_000_000_000 + 15_000_000_000)
+        );
+
+        let mut short_session = AirPlay2Session::new(
+            AirPlay2SessionConfig::new(device, AirPlay2Auth::PairedCredential(cred))
+                .with_rtsp_step_timeout_ns(4_000_000_000),
+        );
+        let _ = drain_all_outputs(&mut short_session);
+        short_session
+            .handle_input(
+                3_000_000_000,
+                ProtocolInput::TcpConnected {
+                    channel: ChannelId::ControlTcp,
+                    local_ip: Some([192, 0, 2, 10]),
+                },
+                &mut rng,
+            )
+            .expect("start short pair-verify");
+        assert_eq!(
+            short_session.poll_timeout(),
+            Some(3_000_000_000 + 10_000_000_000)
+        );
     }
 }

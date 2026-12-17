@@ -3422,7 +3422,8 @@ fn test_sans_io_ntp_timing_0xd3_strict_monotonicity_nack_isolation_and_multi_hou
         paired_at_unix: 0,
     };
 
-    let cfg = AirPlay2SessionConfig::new(device, AirPlay2Auth::PairedCredential(cred));
+    let cfg = AirPlay2SessionConfig::new(device, AirPlay2Auth::PairedCredential(cred))
+        .with_timing_protocol(throwbeam_core::TimingProtocolPreference::NtpWithPtpFallback);
     let mut session = AirPlay2Session::new(cfg);
     let _ = session.poll_output(); // initial ConnectTcp(ControlTcp)
     let mut rng = DeterministicRng::new(0x2026_1201_00D4_00D3);
@@ -3953,10 +3954,10 @@ fn test_phase1_ntp_timing_port_hole_punch_and_safe_0xd3_ignore_in_airplay2_sessi
         paired_at_unix: 0,
     };
 
-    let mut session = AirPlay2Session::new(AirPlay2SessionConfig::new(
-        device,
-        AirPlay2Auth::PairedCredential(cred),
-    ));
+    let mut session = AirPlay2Session::new(
+        AirPlay2SessionConfig::new(device, AirPlay2Auth::PairedCredential(cred))
+            .with_timing_protocol(throwbeam_core::TimingProtocolPreference::NtpWithPtpFallback),
+    );
     let _ = session.poll_output(); // ConnectTcp(ControlTcp)
     let mut rng = DeterministicRng::new(0x00D2_00D3_0000_6023);
     let now_ns: TimestampNs = 200_000_000;

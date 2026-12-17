@@ -164,7 +164,7 @@ impl Default for TimingDiagnostics {
             UdpPortProbeStatus::RestrictedPrivileged,
             UdpPortProbeStatus::RestrictedPrivileged,
             None,
-            TimingProtocolPreference::NtpWithPtpFallback,
+            TimingProtocolPreference::default(),
         )
     }
 }
@@ -410,8 +410,14 @@ pub fn classify_timing_diagnostics(
                 true,
                 format!("{port_cause}; configured for NTP-only timing"),
             ),
-            TimingProtocolPreference::NtpWithPtpFallback
-            | TimingProtocolPreference::PtpWithNtpFallback => (
+            TimingProtocolPreference::PtpWithNtpFallback => (
+                "ntp_fallback".to_string(),
+                true,
+                format!(
+                    "{port_cause}; ThrowBeam uses outbound unprivileged port-override PTP with automatic NTP timing fallback"
+                ),
+            ),
+            TimingProtocolPreference::NtpWithPtpFallback => (
                 "ntp_fallback".to_string(),
                 true,
                 format!(
@@ -2309,13 +2315,19 @@ Safe: 127.0.0.1:7000 and 1920x1080@60 VAEntrypointEncSliceLP";
 
     #[test]
     fn test_classify_timing_diagnostics_ptp_available_and_ntp_fallbacks() {
+        let default_diag = TimingDiagnostics::default();
+        assert_eq!(default_diag.configured_preference, "ptp_with_ntp_fallback");
+        assert!(default_diag.summary.contains("port-override PTP"));
+        assert!(default_diag.summary.contains("NTP timing fallback"));
+
         let ptp_ok = classify_timing_diagnostics(
             UdpPortProbeStatus::Bindable,
             UdpPortProbeStatus::Bindable,
             Some(0),
-            TimingProtocolPreference::NtpWithPtpFallback,
+            TimingProtocolPreference::PtpWithNtpFallback,
         );
         assert!(ptp_ok.ptp_ports_available);
+        assert_eq!(ptp_ok.configured_preference, "ptp_with_ntp_fallback");
         assert_eq!(ptp_ok.effective_mode, "ptp_available");
         assert!(!ptp_ok.ntp_fallback_active);
         assert!(ptp_ok.summary.contains("319/320"));
@@ -2339,9 +2351,11 @@ Safe: 127.0.0.1:7000 and 1920x1080@60 VAEntrypointEncSliceLP";
             TimingProtocolPreference::PtpWithNtpFallback,
         );
         assert!(!restricted.ptp_ports_available);
+        assert_eq!(restricted.configured_preference, "ptp_with_ntp_fallback");
         assert_eq!(restricted.effective_mode, "ntp_fallback");
         assert!(restricted.ntp_fallback_active);
         assert!(restricted.summary.contains("privileged ports < 1024"));
+        assert!(restricted.summary.contains("port-override PTP"));
         assert!(restricted.summary.contains("NTP timing fallback"));
 
         let busy = classify_timing_diagnostics(
