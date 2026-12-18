@@ -1122,7 +1122,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
         }
         surf_congested.maybe_save_png(preview_ref, "10_abr_congested_ntp_fallback.png");
 
-        // 11_quality_720p60_min_width_408.png (408x1020)
+        // 11_quality_720p60_min_width_408.png (408x1060)
         let mut snap_720 = snap_live.clone();
         snap_720.quality_preset = StreamQualityPreset::Hd60;
         snap_720.current_bitrate_bps = 6_800_000;
@@ -1132,7 +1132,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
         snap_720.telemetry.canvas_width = 1280;
         snap_720.telemetry.canvas_height = 720;
 
-        let mut surf_720 = HeadlessWaylandSurface::new(408, 1020, 1.0, AP_BG_BACKDROP);
+        let mut surf_720 = HeadlessWaylandSurface::new(408, 1060, 1.0, AP_BG_BACKDROP);
         surf_720.step_and_verify_damage(
             &[],
             mouse::Cursor::Unavailable,
@@ -1169,7 +1169,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                 })
             },
         );
-        for y in 20..1000usize {
+        for y in 20..1040usize {
             for x in 398..408usize {
                 let px = surf_720.buffer[y * 408 + x];
                 let r = ((px >> 16) & 0xFF) as u8;
@@ -1179,7 +1179,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                 );
             }
         }
-        for y in 1016..1020usize {
+        for y in 1056..1060usize {
             for x in 0..408usize {
                 let px = surf_720.buffer[y * 408 + x];
                 let r = ((px >> 16) & 0xFF) as u8;
