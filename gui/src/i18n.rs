@@ -500,16 +500,16 @@ impl Locale {
         }
     }
 
-    pub const fn tray_refresh_displays(self) -> &'static str {
+    pub const fn tray_refresh_receivers(self) -> &'static str {
         match self {
-            Self::En => "Refresh Displays",
-            Self::Es => "Actualizar pantallas",
-            Self::Fr => "Actualiser les écrans",
-            Self::De => "Bildschirme aktualisieren",
-            Self::Pt => "Atualizar telas",
-            Self::It => "Aggiorna schermi",
-            Self::Zh => "刷新显示器列表",
-            Self::Ja => "ディスプレイを再検索",
+            Self::En => "Refresh Receivers",
+            Self::Es => "Actualizar receptores",
+            Self::Fr => "Actualiser les récepteurs",
+            Self::De => "Empfänger aktualisieren",
+            Self::Pt => "Atualizar receptores",
+            Self::It => "Aggiorna ricevitori",
+            Self::Zh => "刷新接收器",
+            Self::Ja => "レシーバーを再検索",
         }
     }
 
@@ -2127,6 +2127,70 @@ impl Locale {
             Self::Ja => "NTP フォールバック",
         }
     }
+
+    // ========================================================================
+    // Login Autostart Controls
+    // ========================================================================
+
+    /// Primary setting / menu label for starting ThrowBeam automatically on login.
+    #[allow(dead_code)]
+    pub const fn start_at_login(self) -> &'static str {
+        match self {
+            Self::En => "Start at Login",
+            Self::Es => "Iniciar al arrancar",
+            Self::Fr => "Lancer à la connexion",
+            Self::De => "Bei Anmeldung starten",
+            Self::Pt => "Iniciar com o sistema",
+            Self::It => "Avvia all’accesso",
+            Self::Zh => "登录时启动",
+            Self::Ja => "ログイン時に起動",
+        }
+    }
+
+    /// Concise subtitle explaining login autostart in the 408 px Control Sheet.
+    #[allow(dead_code)]
+    pub const fn start_at_login_hint(self) -> &'static str {
+        match self {
+            Self::En => "Keep ThrowBeam ready in the top bar",
+            Self::Es => "Mantén ThrowBeam en la barra superior",
+            Self::Fr => "Garder ThrowBeam prêt dans la barre",
+            Self::De => "ThrowBeam in der oberen Leiste halten",
+            Self::Pt => "Manter o ThrowBeam na barra superior",
+            Self::It => "Tieni ThrowBeam nella barra superiore",
+            Self::Zh => "在顶部栏保持 ThrowBeam 就绪",
+            Self::Ja => "トップバーに ThrowBeam を常駐",
+        }
+    }
+
+    /// Compact enabled-state toggle label for login autostart.
+    #[allow(dead_code)]
+    pub const fn autostart_on(self) -> &'static str {
+        match self {
+            Self::En => "On",
+            Self::Es => "Activo",
+            Self::Fr => "Activé",
+            Self::De => "Ein",
+            Self::Pt => "Ativo",
+            Self::It => "Attivo",
+            Self::Zh => "开启",
+            Self::Ja => "オン",
+        }
+    }
+
+    /// Compact disabled-state toggle label for login autostart.
+    #[allow(dead_code)]
+    pub const fn autostart_off(self) -> &'static str {
+        match self {
+            Self::En => "Off",
+            Self::Es => "Inactivo",
+            Self::Fr => "Désactivé",
+            Self::De => "Aus",
+            Self::Pt => "Inativo",
+            Self::It => "Inattivo",
+            Self::Zh => "关闭",
+            Self::Ja => "オフ",
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2359,8 +2423,8 @@ mod tests {
                 ("tray_disconnect", loc.tray_disconnect().to_string()),
                 ("connect_by_ip", loc.connect_by_ip().to_string()),
                 (
-                    "tray_refresh_displays",
-                    loc.tray_refresh_displays().to_string(),
+                    "tray_refresh_receivers",
+                    loc.tray_refresh_receivers().to_string(),
                 ),
                 ("tray_controls", loc.tray_controls().to_string()),
                 ("tray_language", loc.tray_language().to_string()),
@@ -2672,6 +2736,10 @@ mod tests {
                     "timing_short_ntp_fallback",
                     loc.timing_short_ntp_fallback().to_string(),
                 ),
+                ("start_at_login", loc.start_at_login().to_string()),
+                ("start_at_login_hint", loc.start_at_login_hint().to_string()),
+                ("autostart_on", loc.autostart_on().to_string()),
+                ("autostart_off", loc.autostart_off().to_string()),
             ];
 
             for mode in CaptureModeChoice::ALL {
@@ -2892,7 +2960,50 @@ mod tests {
                     Locale::En.searching_for_receivers()
                 );
                 assert_ne!(loc.no_receivers_found(), Locale::En.no_receivers_found());
+                assert_ne!(
+                    loc.tray_refresh_receivers(),
+                    Locale::En.tray_refresh_receivers()
+                );
+                assert_ne!(loc.start_at_login(), Locale::En.start_at_login());
+                assert_ne!(loc.start_at_login_hint(), Locale::En.start_at_login_hint());
+                assert_ne!(loc.autostart_on(), Locale::En.autostart_on());
+                assert_ne!(loc.autostart_off(), Locale::En.autostart_off());
             }
+        }
+    }
+
+    #[test]
+    fn test_autostart_and_refresh_receivers_translations() {
+        assert_eq!(Locale::En.tray_refresh_receivers(), "Refresh Receivers");
+        assert_eq!(Locale::En.start_at_login(), "Start at Login");
+        assert_eq!(
+            Locale::En.start_at_login_hint(),
+            "Keep ThrowBeam ready in the top bar"
+        );
+        assert_eq!(Locale::En.autostart_on(), "On");
+        assert_eq!(Locale::En.autostart_off(), "Off");
+
+        for &loc in Locale::all() {
+            assert_ne!(
+                loc.autostart_on(),
+                loc.autostart_off(),
+                "autostart on/off labels must be distinct in {loc:?}"
+            );
+            assert!(
+                loc.autostart_on().chars().count() <= 10,
+                "autostart_on too wide in {loc:?}: {}",
+                loc.autostart_on()
+            );
+            assert!(
+                loc.autostart_off().chars().count() <= 10,
+                "autostart_off too wide in {loc:?}: {}",
+                loc.autostart_off()
+            );
+            assert!(
+                loc.start_at_login_hint().chars().count() <= 44,
+                "start_at_login_hint too wide for 408 px Control Sheet in {loc:?}: {}",
+                loc.start_at_login_hint()
+            );
         }
     }
 }
