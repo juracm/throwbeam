@@ -440,7 +440,7 @@ jobs:
           cat release-body.md
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           body_path: dist/release-body.md
           generate_release_notes: true
