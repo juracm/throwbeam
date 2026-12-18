@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::Arc;
 
-use ksni::menu::{Disposition, StandardItem, SubMenu};
+use ksni::menu::{CheckmarkItem, Disposition, StandardItem, SubMenu};
 use ksni::{Icon, MenuItem, Status, ToolTip, Tray, TrayMethods};
 use throwbeam_core::{CaptureTargetMode, DiscoveredDevice};
 use tokio::sync::mpsc;
@@ -174,6 +174,7 @@ pub enum TrayCommand {
     OpenInspector {
         xdg_token: Option<String>,
     },
+    SetAutostart(bool),
     SetLocale(Locale),
     Quit,
 }
@@ -261,6 +262,8 @@ pub struct ThrowBeamTray {
     pub active_mode: CaptureModeChoice,
     pub is_casting: bool,
     pub status_line: String,
+    pub autostart_enabled: bool,
+    pub autostart_busy: bool,
     pub cmd_tx: mpsc::UnboundedSender<TrayCommand>,
     idle_icons: Arc<Vec<Icon>>,
     active_icons: Arc<Vec<Icon>>,
@@ -278,6 +281,8 @@ impl ThrowBeamTray {
             active_mode: CaptureModeChoice::PrimaryMonitor,
             is_casting: false,
             status_line: locale.tray_status_ready().to_string(),
+            autostart_enabled: false,
+            autostart_busy: false,
             cmd_tx,
             idle_icons: Arc::new(vec![
                 render_tray_icon_sized(48, false),
@@ -518,7 +523,24 @@ impl Tray for ThrowBeamTray {
             .into(),
         );
 
-        // 5. Compact Language Submenu (live switcher for both tray & Control Sheet)
+        // 5. Login Autostart Checkmark Toggle (non-blocking XDG / Flatpak Background portal)
+        items.push(
+            CheckmarkItem {
+                label: self.locale.start_at_login().to_string(),
+                checked: self.autostart_enabled,
+                enabled: !self.autostart_busy,
+                activate: Box::new(|tray: &mut Self| {
+                    if !tray.autostart_busy {
+                        let target = !tray.autostart_enabled;
+                        let _ = tray.cmd_tx.send(TrayCommand::SetAutostart(target));
+                    }
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        // 6. Compact Language Submenu (live switcher for both tray & Control Sheet)
         let lang_items: Vec<MenuItem<Self>> = Locale::all()
             .iter()
             .copied()
@@ -603,22 +625,20 @@ fn is_sandboxed_dbus_env() -> bool {
 pub async fn spawn_tray_service(
     cmd_tx: mpsc::UnboundedSender<TrayCommand>,
     locale: Locale,
+    autostart_enabled: bool,
 ) -> Result<ksni::Handle<ThrowBeamTray>, ksni::Error> {
+    let make_tray = |tx| {
+        let mut tray = ThrowBeamTray::new(tx, locale);
+        tray.autostart_enabled = autostart_enabled;
+        tray
+    };
     if is_sandboxed_dbus_env() {
-        return ThrowBeamTray::new(cmd_tx, locale)
-            .disable_dbus_name(true)
-            .spawn()
-            .await;
+        return make_tray(cmd_tx).disable_dbus_name(true).spawn().await;
     }
 
-    match ThrowBeamTray::new(cmd_tx.clone(), locale).spawn().await {
+    match make_tray(cmd_tx.clone()).spawn().await {
         Ok(handle) => Ok(handle),
-        Err(_) => {
-            ThrowBeamTray::new(cmd_tx, locale)
-                .disable_dbus_name(true)
-                .spawn()
-                .await
-        }
+        Err(_) => make_tray(cmd_tx).disable_dbus_name(true).spawn().await,
     }
 }
 
@@ -2294,6 +2314,11 @@ mod tests {
                             }
                         }
                     }
+                    MenuItem::Checkmark(c) => {
+                        assert!(!c.label.trim().is_empty());
+                        assert!(!c.label.to_ascii_lowercase().contains("airplay"));
+                        assert!(!c.label.to_ascii_lowercase().contains("apple"));
+                    }
                     _ => {}
                 }
             }
@@ -2351,6 +2376,102 @@ mod tests {
             Some(OsStr::new("/snap/throwbeam/1")),
             Some(OsStr::new("")),
         ));
+    }
+
+    #[test]
+    fn test_tray_menu_start_at_login_checkmark_state_and_activation() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut tray = ThrowBeamTray::new(tx, Locale::En);
+        assert!(
+            !tray.autostart_enabled && !tray.autostart_busy,
+            "ThrowBeamTray::new must default autostart flags to false without touching disk"
+        );
+
+        // Verify Start at Login checkmark sits right above Language and Quit
+        let mut menu = tray.menu();
+        let checkmark_idx = menu
+            .iter()
+            .position(|item| matches!(item, MenuItem::Checkmark(c) if c.label == "Start at Login"))
+            .expect("Start at Login CheckmarkItem must be present");
+        let lang_idx = menu
+            .iter()
+            .position(|item| matches!(item, MenuItem::SubMenu(s) if s.label == "Language"))
+            .expect("Language submenu must be present");
+        let quit_idx = menu
+            .iter()
+            .position(|item| matches!(item, MenuItem::Standard(s) if s.label == "Quit ThrowBeam"))
+            .expect("Quit item must be present");
+        assert_eq!(
+            checkmark_idx + 1,
+            lang_idx,
+            "Start at Login checkmark must sit directly above Language"
+        );
+        assert!(
+            lang_idx < quit_idx,
+            "Start at Login and Language must sit above Quit"
+        );
+
+        // Disabled -> unchecked & enabled; activating requests SetAutostart(true)
+        let MenuItem::Checkmark(ref mut item_off) = menu[checkmark_idx] else {
+            panic!("expected CheckmarkItem");
+        };
+        assert!(!item_off.checked);
+        assert!(item_off.enabled);
+        (item_off.activate)(&mut tray);
+        assert!(matches!(
+            rx.try_recv().expect("SetAutostart(true) emitted"),
+            TrayCommand::SetAutostart(true)
+        ));
+
+        // Enabled -> checked & enabled; activating requests SetAutostart(false)
+        tray.autostart_enabled = true;
+        let mut menu_on = tray.menu();
+        let item_on = menu_on
+            .iter_mut()
+            .find_map(|item| match item {
+                MenuItem::Checkmark(c) if c.label == "Start at Login" => Some(c),
+                _ => None,
+            })
+            .expect("Start at Login CheckmarkItem present when enabled");
+        assert!(item_on.checked);
+        assert!(item_on.enabled);
+        (item_on.activate)(&mut tray);
+        assert!(matches!(
+            rx.try_recv().expect("SetAutostart(false) emitted"),
+            TrayCommand::SetAutostart(false)
+        ));
+
+        // Busy -> disabled & activating does not enqueue a duplicate command
+        tray.autostart_busy = true;
+        let mut menu_busy = tray.menu();
+        let item_busy = menu_busy
+            .iter_mut()
+            .find_map(|item| match item {
+                MenuItem::Checkmark(c) if c.label == "Start at Login" => Some(c),
+                _ => None,
+            })
+            .expect("Start at Login CheckmarkItem present when busy");
+        assert!(item_busy.checked);
+        assert!(!item_busy.enabled);
+        (item_busy.activate)(&mut tray);
+        assert!(
+            rx.try_recv().is_err(),
+            "busy Start at Login item must not emit duplicate commands"
+        );
+
+        // Localized across all 8 locales
+        tray.autostart_busy = false;
+        for &loc in Locale::all() {
+            tray.locale = loc;
+            let loc_menu = tray.menu();
+            assert!(
+                loc_menu.iter().any(|item| matches!(
+                    item,
+                    MenuItem::Checkmark(c) if c.label == loc.start_at_login() && c.checked
+                )),
+                "localized Start at Login checkmark missing for {loc:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2413,7 +2534,7 @@ mod tests {
 
         // 2. Prove the fix: spawn_tray_service registers a unique bus name (`:1.<n>`) with StatusNotifierWatcher.
         let (tx_ok, _rx_ok) = mpsc::unbounded_channel();
-        let handle = spawn_tray_service(tx_ok, Locale::En)
+        let handle = spawn_tray_service(tx_ok, Locale::En, false)
             .await
             .expect("spawn_tray_service must succeed through xdg-dbus-proxy");
         tokio::time::sleep(Duration::from_millis(200)).await;

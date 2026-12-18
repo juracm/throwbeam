@@ -423,6 +423,9 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     volume_muted: false,
                     diagnostics_expanded: false,
                     doctor_copy_status: None,
+                    autostart_enabled: false,
+                    autostart_busy: false,
+                    autostart_error: None,
                     on_select_mode: |_| (),
                     on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
@@ -430,6 +433,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     on_toggle_mute: (),
                     on_max_volume: (),
                     on_toggle_diagnostics: (),
+                    on_toggle_autostart: |_| (),
                     on_stop: (),
                     on_refresh_discovery: (),
                     on_open_direct_ip: (),
@@ -463,6 +467,9 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     volume_muted: false,
                     diagnostics_expanded: false,
                     doctor_copy_status: None,
+                    autostart_enabled: false,
+                    autostart_busy: false,
+                    autostart_error: None,
                     on_select_mode: |_| (),
                     on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
@@ -470,6 +477,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     on_toggle_mute: (),
                     on_max_volume: (),
                     on_toggle_diagnostics: (),
+                    on_toggle_autostart: |_| (),
                     on_stop: (),
                     on_refresh_discovery: (),
                     on_open_direct_ip: (),
@@ -503,6 +511,9 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     volume_muted: false,
                     diagnostics_expanded: false,
                     doctor_copy_status: None,
+                    autostart_enabled: false,
+                    autostart_busy: false,
+                    autostart_error: None,
                     on_select_mode: |_| (),
                     on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
@@ -510,6 +521,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     on_toggle_mute: (),
                     on_max_volume: (),
                     on_toggle_diagnostics: (),
+                    on_toggle_autostart: |_| (),
                     on_stop: (),
                     on_refresh_discovery: (),
                     on_open_direct_ip: (),
@@ -543,6 +555,9 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     volume_muted: false,
                     diagnostics_expanded: false,
                     doctor_copy_status: None,
+                    autostart_enabled: false,
+                    autostart_busy: false,
+                    autostart_error: None,
                     on_select_mode: |_| (),
                     on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
@@ -550,6 +565,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     on_toggle_mute: (),
                     on_max_volume: (),
                     on_toggle_diagnostics: (),
+                    on_toggle_autostart: |_| (),
                     on_stop: (),
                     on_refresh_discovery: (),
                     on_open_direct_ip: (),
@@ -560,6 +576,71 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
         );
         assert_squircle_corners_unbled(&surf_err.buffer, 476, "02c_error_sheet");
         surf_err.maybe_save_png(preview_ref, "02c_error_sheet.png");
+
+        // 2d. Idle sheet with expanded drawer showing Start at Login toggle enabled (#0A84FF On pill)
+        let mut surf_idle_drawer = HeadlessWaylandSurface::new(476, 940, 1.0, AP_BG_BACKDROP);
+        surf_idle_drawer.step_and_verify_damage(
+            &[],
+            mouse::Cursor::Unavailable,
+            &theme,
+            "idle_drawer_autostart",
+            || {
+                view_inspector(InspectorViewProps {
+                    locale: Locale::En,
+                    snapshot: &snap_idle,
+                    tray_available: true,
+                    discovered_devices: &devices,
+                    preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                    quality_preset: StreamQualityPreset::Auto,
+                    volume_level: 0.72,
+                    volume_muted: false,
+                    diagnostics_expanded: true,
+                    doctor_copy_status: None,
+                    autostart_enabled: true,
+                    autostart_busy: false,
+                    autostart_error: None,
+                    on_select_mode: |_| (),
+                    on_select_quality: |_| (),
+                    on_cast_mode: |_, _| (),
+                    on_volume_changed: |_| (),
+                    on_toggle_mute: (),
+                    on_max_volume: (),
+                    on_toggle_diagnostics: (),
+                    on_toggle_autostart: |_| (),
+                    on_stop: (),
+                    on_refresh_discovery: (),
+                    on_open_direct_ip: (),
+                    on_copy_doctor: (),
+                    on_quit: (),
+                })
+            },
+        );
+        assert_squircle_corners_unbled(&surf_idle_drawer.buffer, 476, "02d_idle_drawer_autostart");
+        assert!(
+            surf_idle_drawer.count_primary_blue_rows() >= 18,
+            "idle drawer Start at Login 'On' pill must render in vibrant #0A84FF blue"
+        );
+        for y in 20..920usize {
+            for x in 468..476usize {
+                let px = surf_idle_drawer.buffer[y * 476 + x];
+                let r = ((px >> 16) & 0xFF) as u8;
+                assert!(
+                    r < 42,
+                    "idle drawer autostart overflowed right margin at ({x}, {y}): pixel=0x{px:08X} (r={r})"
+                );
+            }
+        }
+        for y in 936..940usize {
+            for x in 0..476usize {
+                let px = surf_idle_drawer.buffer[y * 476 + x];
+                let r = ((px >> 16) & 0xFF) as u8;
+                assert!(
+                    r < 28,
+                    "idle drawer bottom clipped at ({x}, {y}): pixel=0x{px:08X} (r={r})"
+                );
+            }
+        }
+        surf_idle_drawer.maybe_save_png(preview_ref, "02d_idle_drawer_autostart.png");
     }
 
     // 3. Long receiver name overflow attack (46 chars + unbroken hostname)
@@ -602,6 +683,9 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     volume_muted: false,
                     diagnostics_expanded: false,
                     doctor_copy_status: None,
+                    autostart_enabled: false,
+                    autostart_busy: false,
+                    autostart_error: None,
                     on_select_mode: |_| (),
                     on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
@@ -609,6 +693,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     on_toggle_mute: (),
                     on_max_volume: (),
                     on_toggle_diagnostics: (),
+                    on_toggle_autostart: |_| (),
                     on_stop: (),
                     on_refresh_discovery: (),
                     on_open_direct_ip: (),
@@ -631,9 +716,9 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
         surf.maybe_save_png(preview_ref, "03_long_names_attack.png");
     }
 
-    // 4. Expanded diagnostics (476x990 with live ABR bitrate + PTP badge + bottom capsules)
+    // 4. Expanded diagnostics (476x1040 with live ABR bitrate + PTP badge + copy toast + Start at Login + bottom capsules)
     {
-        let mut surf = HeadlessWaylandSurface::new(476, 990, 1.0, AP_BG_BACKDROP);
+        let mut surf = HeadlessWaylandSurface::new(476, 1040, 1.0, AP_BG_BACKDROP);
         surf.step_and_verify_damage(
             &[],
             mouse::Cursor::Unavailable,
@@ -651,6 +736,9 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     volume_muted: true,
                     diagnostics_expanded: true,
                     doctor_copy_status: Some("Copied diagnostic report to clipboard."),
+                    autostart_enabled: false,
+                    autostart_busy: false,
+                    autostart_error: None,
                     on_select_mode: |_| (),
                     on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
@@ -658,6 +746,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     on_toggle_mute: (),
                     on_max_volume: (),
                     on_toggle_diagnostics: (),
+                    on_toggle_autostart: |_| (),
                     on_stop: (),
                     on_refresh_discovery: (),
                     on_open_direct_ip: (),
@@ -667,13 +756,23 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
             },
         );
         // Verify right-edge scrollbar thumb is subtle/recessed at rest (never bright AP_SHEET_BORDER)
-        for y in 20..880usize {
+        for y in 20..1020usize {
             for x in 468..476usize {
                 let px = surf.buffer[y * 476 + x];
                 let r = ((px >> 16) & 0xFF) as u8;
                 assert!(
                     r < 42,
                     "idle scrollbar rail was too bright at ({x}, {y}): pixel=0x{px:08X} (r={r})"
+                );
+            }
+        }
+        for y in 1036..1040usize {
+            for x in 0..476usize {
+                let px = surf.buffer[y * 476 + x];
+                let r = ((px >> 16) & 0xFF) as u8;
+                assert!(
+                    r < 28,
+                    "diagnostics_expanded bottom clipped at ({x}, {y}): pixel=0x{px:08X} (r={r})"
                 );
             }
         }
@@ -789,6 +888,9 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     volume_muted: false,
                     diagnostics_expanded: true,
                     doctor_copy_status: None,
+                    autostart_enabled: true,
+                    autostart_busy: false,
+                    autostart_error: None,
                     on_select_mode: |_| (),
                     on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
@@ -796,6 +898,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     on_toggle_mute: (),
                     on_max_volume: (),
                     on_toggle_diagnostics: (),
+                    on_toggle_autostart: |_| (),
                     on_stop: (),
                     on_refresh_discovery: (),
                     on_open_direct_ip: (),
@@ -871,6 +974,9 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     volume_muted: false,
                     diagnostics_expanded: false,
                     doctor_copy_status: None,
+                    autostart_enabled: false,
+                    autostart_busy: false,
+                    autostart_error: None,
                     on_select_mode: |_| (),
                     on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
@@ -878,6 +984,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     on_toggle_mute: (),
                     on_max_volume: (),
                     on_toggle_diagnostics: (),
+                    on_toggle_autostart: |_| (),
                     on_stop: (),
                     on_refresh_discovery: (),
                     on_open_direct_ip: (),
@@ -889,8 +996,8 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
         assert_squircle_corners_unbled(&surf_audio.buffer, 476, "09_audio_only_streaming");
         surf_audio.maybe_save_png(preview_ref, "09_audio_only_streaming.png");
 
-        // 09b_audio_only_diagnostics.png (476x860)
-        let mut surf_audio_diag = HeadlessWaylandSurface::new(476, 860, 1.0, AP_BG_BACKDROP);
+        // 09b_audio_only_diagnostics.png (476x880)
+        let mut surf_audio_diag = HeadlessWaylandSurface::new(476, 880, 1.0, AP_BG_BACKDROP);
         surf_audio_diag.step_and_verify_damage(
             &[],
             mouse::Cursor::Unavailable,
@@ -908,6 +1015,9 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     volume_muted: false,
                     diagnostics_expanded: true,
                     doctor_copy_status: None,
+                    autostart_enabled: true,
+                    autostart_busy: false,
+                    autostart_error: None,
                     on_select_mode: |_| (),
                     on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
@@ -915,6 +1025,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     on_toggle_mute: (),
                     on_max_volume: (),
                     on_toggle_diagnostics: (),
+                    on_toggle_autostart: |_| (),
                     on_stop: (),
                     on_refresh_discovery: (),
                     on_open_direct_ip: (),
@@ -923,13 +1034,23 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                 })
             },
         );
-        for y in 20..840usize {
+        for y in 20..860usize {
             for x in 468..476usize {
                 let px = surf_audio_diag.buffer[y * 476 + x];
                 let r = ((px >> 16) & 0xFF) as u8;
                 assert!(
                     r < 42,
                     "audio-only diagnostics overflowed at ({x}, {y}): pixel=0x{px:08X} (r={r})"
+                );
+            }
+        }
+        for y in 876..880usize {
+            for x in 0..476usize {
+                let px = surf_audio_diag.buffer[y * 476 + x];
+                let r = ((px >> 16) & 0xFF) as u8;
+                assert!(
+                    r < 28,
+                    "audio-only diagnostics bottom clipped at ({x}, {y}): pixel=0x{px:08X} (r={r})"
                 );
             }
         }
@@ -970,6 +1091,9 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     volume_muted: false,
                     diagnostics_expanded: true,
                     doctor_copy_status: None,
+                    autostart_enabled: true,
+                    autostart_busy: false,
+                    autostart_error: None,
                     on_select_mode: |_| (),
                     on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
@@ -977,6 +1101,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     on_toggle_mute: (),
                     on_max_volume: (),
                     on_toggle_diagnostics: (),
+                    on_toggle_autostart: |_| (),
                     on_stop: (),
                     on_refresh_discovery: (),
                     on_open_direct_ip: (),
@@ -997,7 +1122,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
         }
         surf_congested.maybe_save_png(preview_ref, "10_abr_congested_ntp_fallback.png");
 
-        // 11_quality_720p60_min_width_408.png (408x990)
+        // 11_quality_720p60_min_width_408.png (408x1020)
         let mut snap_720 = snap_live.clone();
         snap_720.quality_preset = StreamQualityPreset::Hd60;
         snap_720.current_bitrate_bps = 6_800_000;
@@ -1007,7 +1132,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
         snap_720.telemetry.canvas_width = 1280;
         snap_720.telemetry.canvas_height = 720;
 
-        let mut surf_720 = HeadlessWaylandSurface::new(408, 990, 1.0, AP_BG_BACKDROP);
+        let mut surf_720 = HeadlessWaylandSurface::new(408, 1020, 1.0, AP_BG_BACKDROP);
         surf_720.step_and_verify_damage(
             &[],
             mouse::Cursor::Unavailable,
@@ -1025,6 +1150,9 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     volume_muted: false,
                     diagnostics_expanded: true,
                     doctor_copy_status: None,
+                    autostart_enabled: true,
+                    autostart_busy: false,
+                    autostart_error: None,
                     on_select_mode: |_| (),
                     on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
@@ -1032,6 +1160,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     on_toggle_mute: (),
                     on_max_volume: (),
                     on_toggle_diagnostics: (),
+                    on_toggle_autostart: |_| (),
                     on_stop: (),
                     on_refresh_discovery: (),
                     on_open_direct_ip: (),
@@ -1040,13 +1169,23 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                 })
             },
         );
-        for y in 20..880usize {
+        for y in 20..1000usize {
             for x in 398..408usize {
                 let px = surf_720.buffer[y * 408 + x];
                 let r = ((px >> 16) & 0xFF) as u8;
                 assert!(
                     r < 42,
                     "720p60 min-width 408px overflowed at ({x}, {y}): pixel=0x{px:08X} (r={r})"
+                );
+            }
+        }
+        for y in 1016..1020usize {
+            for x in 0..408usize {
+                let px = surf_720.buffer[y * 408 + x];
+                let r = ((px >> 16) & 0xFF) as u8;
+                assert!(
+                    r < 28,
+                    "720p60 min-width 408px bottom clipped at ({x}, {y}): pixel=0x{px:08X} (r={r})"
                 );
             }
         }
@@ -1061,6 +1200,9 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
         let mut cur_muted = false;
         let mut cur_expanded = false;
         let mut cur_preset = StreamQualityPreset::Auto;
+        let mut cur_autostart_enabled = false;
+        let mut cur_autostart_busy = false;
+        let mut cur_autostart_error: Option<&str> = None;
 
         surf.step_and_verify_damage(
             &[],
@@ -1079,6 +1221,9 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     volume_muted: cur_muted,
                     diagnostics_expanded: cur_expanded,
                     doctor_copy_status: None,
+                    autostart_enabled: cur_autostart_enabled,
+                    autostart_busy: cur_autostart_busy,
+                    autostart_error: cur_autostart_error,
                     on_select_mode: |_| (),
                     on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
@@ -1086,6 +1231,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                     on_toggle_mute: (),
                     on_max_volume: (),
                     on_toggle_diagnostics: (),
+                    on_toggle_autostart: |_| (),
                     on_stop: (),
                     on_refresh_discovery: (),
                     on_open_direct_ip: (),
@@ -1137,10 +1283,18 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                 cur_muted = false;
             } else if step == 10 {
                 cur_expanded = true;
+            } else if step == 11 {
+                cur_autostart_busy = true;
             } else if step == 12 {
                 cur_snap.timing_mode = Some(TimingMode::NtpFallback);
                 cur_snap.timing_protocol = Some(TimingProtocol::Ntp);
                 cur_snap.timing_fallback_reason = Some(TimingFallbackReason::LocalPtpSyncFailed);
+                cur_autostart_busy = false;
+                cur_autostart_enabled = true;
+            } else if step == 14 {
+                cur_autostart_error = Some("Desktop portal denied permission");
+            } else if step == 15 {
+                cur_autostart_error = None;
             } else if step == 16 {
                 cur_expanded = false;
             }
@@ -1165,6 +1319,9 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                         volume_muted: cur_muted,
                         diagnostics_expanded: cur_expanded,
                         doctor_copy_status: None,
+                        autostart_enabled: cur_autostart_enabled,
+                        autostart_busy: cur_autostart_busy,
+                        autostart_error: cur_autostart_error,
                         on_select_mode: |_| (),
                         on_select_quality: |_| (),
                         on_cast_mode: |_, _| (),
@@ -1172,6 +1329,7 @@ fn test_headless_tiny_skia_rasterization_and_partial_damage_equivalence() {
                         on_toggle_mute: (),
                         on_max_volume: (),
                         on_toggle_diagnostics: (),
+                        on_toggle_autostart: |_| (),
                         on_stop: (),
                         on_refresh_discovery: (),
                         on_open_direct_ip: (),
@@ -1229,54 +1387,115 @@ fn test_headless_tiny_skia_all_eight_locales_no_overflow_or_damage_corruption() 
     snap_live.telemetry.audio_peak_level_permille = 680;
 
     for &loc in Locale::all() {
-        let mut surf = HeadlessWaylandSurface::new(408, 900, 1.0, AP_BG_BACKDROP);
-        surf.step_and_verify_damage(
-            &[],
-            mouse::Cursor::Unavailable,
-            &theme,
-            &format!("locale_sheet_{}", loc.code()),
-            || {
-                view_inspector(InspectorViewProps {
-                    locale: loc,
-                    snapshot: &snap_live,
-                    tray_available: true,
-                    discovered_devices: &devices,
-                    preferred_mode: CaptureModeChoice::SingleWindow,
-                    quality_preset: StreamQualityPreset::FullHd60,
-                    volume_level: 0.60,
-                    volume_muted: false,
-                    diagnostics_expanded: true,
-                    doctor_copy_status: Some(loc.doctor_copy_copied()),
-                    on_select_mode: |_| (),
-                    on_select_quality: |_| (),
-                    on_cast_mode: |_, _| (),
-                    on_volume_changed: |_| (),
-                    on_toggle_mute: (),
-                    on_max_volume: (),
-                    on_toggle_diagnostics: (),
-                    on_stop: (),
-                    on_refresh_discovery: (),
-                    on_open_direct_ip: (),
-                    on_copy_doctor: (),
-                    on_quit: (),
-                })
-            },
-        );
-        // Right outer backdrop margin (x = 398..408) must stay free of text overflow
-        for y in 20..880usize {
-            for x in 398..408usize {
-                let px = surf.buffer[y * 408 + x];
-                let r = ((px >> 16) & 0xFF) as u8;
-                assert!(
-                    r < 42,
-                    "locale {} overflowed right margin at ({x}, {y}): pixel=0x{px:08X} (r={r})",
+        for autostart_on in [false, true] {
+            let mut surf = HeadlessWaylandSurface::new(408, 990, 1.0, AP_BG_BACKDROP);
+            surf.step_and_verify_damage(
+                &[],
+                mouse::Cursor::Unavailable,
+                &theme,
+                &format!("locale_sheet_{}_autostart_{autostart_on}", loc.code()),
+                || {
+                    view_inspector(InspectorViewProps {
+                        locale: loc,
+                        snapshot: &snap_live,
+                        tray_available: true,
+                        discovered_devices: &devices,
+                        preferred_mode: CaptureModeChoice::SingleWindow,
+                        quality_preset: StreamQualityPreset::FullHd60,
+                        volume_level: 0.60,
+                        volume_muted: false,
+                        diagnostics_expanded: true,
+                        doctor_copy_status: Some(loc.doctor_copy_copied()),
+                        autostart_enabled: autostart_on,
+                        autostart_busy: false,
+                        autostart_error: None,
+                        on_select_mode: |_| (),
+                        on_select_quality: |_| (),
+                        on_cast_mode: |_, _| (),
+                        on_volume_changed: |_| (),
+                        on_toggle_mute: (),
+                        on_max_volume: (),
+                        on_toggle_diagnostics: (),
+                        on_toggle_autostart: |_| (),
+                        on_stop: (),
+                        on_refresh_discovery: (),
+                        on_open_direct_ip: (),
+                        on_copy_doctor: (),
+                        on_quit: (),
+                    })
+                },
+            );
+            // Right outer backdrop margin (x = 398..408) must stay free of text overflow
+            for y in 20..970usize {
+                for x in 398..408usize {
+                    let px = surf.buffer[y * 408 + x];
+                    let r = ((px >> 16) & 0xFF) as u8;
+                    assert!(
+                        r < 42,
+                        "locale {} (autostart={autostart_on}) overflowed right margin at ({x}, {y}): pixel=0x{px:08X} (r={r})",
+                        loc.code()
+                    );
+                }
+            }
+        }
+
+        // Idle sheet with expanded drawer (Start at Login visible) across all 8 locales at 408px
+        let snap_idle = InspectorSnapshot::default();
+        for autostart_on in [false, true] {
+            let mut surf_idle_exp = HeadlessWaylandSurface::new(408, 940, 1.0, AP_BG_BACKDROP);
+            surf_idle_exp.step_and_verify_damage(
+                &[],
+                mouse::Cursor::Unavailable,
+                &theme,
+                &format!(
+                    "locale_idle_expanded_{}_autostart_{autostart_on}",
                     loc.code()
-                );
+                ),
+                || {
+                    view_inspector(InspectorViewProps {
+                        locale: loc,
+                        snapshot: &snap_idle,
+                        tray_available: true,
+                        discovered_devices: &devices,
+                        preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                        quality_preset: StreamQualityPreset::Auto,
+                        volume_level: 0.72,
+                        volume_muted: false,
+                        diagnostics_expanded: true,
+                        doctor_copy_status: None,
+                        autostart_enabled: autostart_on,
+                        autostart_busy: false,
+                        autostart_error: None,
+                        on_select_mode: |_| (),
+                        on_select_quality: |_| (),
+                        on_cast_mode: |_, _| (),
+                        on_volume_changed: |_| (),
+                        on_toggle_mute: (),
+                        on_max_volume: (),
+                        on_toggle_diagnostics: (),
+                        on_toggle_autostart: |_| (),
+                        on_stop: (),
+                        on_refresh_discovery: (),
+                        on_open_direct_ip: (),
+                        on_copy_doctor: (),
+                        on_quit: (),
+                    })
+                },
+            );
+            for y in 20..920usize {
+                for x in 398..408usize {
+                    let px = surf_idle_exp.buffer[y * 408 + x];
+                    let r = ((px >> 16) & 0xFF) as u8;
+                    assert!(
+                        r < 42,
+                        "locale {} idle expanded (autostart={autostart_on}) overflowed right margin at ({x}, {y}): pixel=0x{px:08X} (r={r})",
+                        loc.code()
+                    );
+                }
             }
         }
 
         // Idle sheet with mixed displays + speaker and empty discovery states at 408px min-width
-        let snap_idle = InspectorSnapshot::default();
         for (list_tag, list_devs) in [("populated", devices.as_slice()), ("empty", &[][..])] {
             for (state_tag, disc_state) in [
                 ("ready", crate::tray::DiscoveryState::Ready),
@@ -1301,6 +1520,9 @@ fn test_headless_tiny_skia_all_eight_locales_no_overflow_or_damage_corruption() 
                                 volume_muted: false,
                                 diagnostics_expanded: false,
                                 doctor_copy_status: None,
+                                autostart_enabled: false,
+                                autostart_busy: false,
+                                autostart_error: None,
                                 on_select_mode: |_| (),
                                 on_select_quality: |_| (),
                                 on_cast_mode: |_, _| (),
@@ -1308,6 +1530,7 @@ fn test_headless_tiny_skia_all_eight_locales_no_overflow_or_damage_corruption() 
                                 on_toggle_mute: (),
                                 on_max_volume: (),
                                 on_toggle_diagnostics: (),
+                                on_toggle_autostart: |_| (),
                                 on_stop: (),
                                 on_refresh_discovery: (),
                                 on_open_direct_ip: (),
@@ -1513,6 +1736,9 @@ fn test_headless_tiny_skia_v02_showcase_continuity() {
                     volume_muted: false,
                     diagnostics_expanded: false,
                     doctor_copy_status: None,
+                    autostart_enabled: false,
+                    autostart_busy: false,
+                    autostart_error: None,
                     on_select_mode: |_| (),
                     on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
@@ -1520,6 +1746,7 @@ fn test_headless_tiny_skia_v02_showcase_continuity() {
                     on_toggle_mute: (),
                     on_max_volume: (),
                     on_toggle_diagnostics: (),
+                    on_toggle_autostart: |_| (),
                     on_stop: (),
                     on_refresh_discovery: (),
                     on_open_direct_ip: (),
@@ -1552,6 +1779,9 @@ fn test_headless_tiny_skia_v02_showcase_continuity() {
                     volume_muted: false,
                     diagnostics_expanded: false,
                     doctor_copy_status: None,
+                    autostart_enabled: false,
+                    autostart_busy: false,
+                    autostart_error: None,
                     on_select_mode: |_| (),
                     on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
@@ -1559,6 +1789,7 @@ fn test_headless_tiny_skia_v02_showcase_continuity() {
                     on_toggle_mute: (),
                     on_max_volume: (),
                     on_toggle_diagnostics: (),
+                    on_toggle_autostart: |_| (),
                     on_stop: (),
                     on_refresh_discovery: (),
                     on_open_direct_ip: (),
@@ -1591,6 +1822,9 @@ fn test_headless_tiny_skia_v02_showcase_continuity() {
                     volume_muted: false,
                     diagnostics_expanded: false,
                     doctor_copy_status: None,
+                    autostart_enabled: false,
+                    autostart_busy: false,
+                    autostart_error: None,
                     on_select_mode: |_| (),
                     on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
@@ -1598,6 +1832,7 @@ fn test_headless_tiny_skia_v02_showcase_continuity() {
                     on_toggle_mute: (),
                     on_max_volume: (),
                     on_toggle_diagnostics: (),
+                    on_toggle_autostart: |_| (),
                     on_stop: (),
                     on_refresh_discovery: (),
                     on_open_direct_ip: (),
@@ -1630,6 +1865,9 @@ fn test_headless_tiny_skia_v02_showcase_continuity() {
                     volume_muted: false,
                     diagnostics_expanded: true,
                     doctor_copy_status: None,
+                    autostart_enabled: true,
+                    autostart_busy: false,
+                    autostart_error: None,
                     on_select_mode: |_| (),
                     on_select_quality: |_| (),
                     on_cast_mode: |_, _| (),
@@ -1637,6 +1875,7 @@ fn test_headless_tiny_skia_v02_showcase_continuity() {
                     on_toggle_mute: (),
                     on_max_volume: (),
                     on_toggle_diagnostics: (),
+                    on_toggle_autostart: |_| (),
                     on_stop: (),
                     on_refresh_discovery: (),
                     on_open_direct_ip: (),
@@ -1653,6 +1892,16 @@ fn test_headless_tiny_skia_v02_showcase_continuity() {
                 assert!(
                     r < 42,
                     "showcase diagnostics right margin overflowed at ({x}, {y}): pixel=0x{px:08X} (r={r})"
+                );
+            }
+        }
+        for y in 986..990usize {
+            for x in 0..476usize {
+                let px = surf.buffer[y * 476 + x];
+                let r = ((px >> 16) & 0xFF) as u8;
+                assert!(
+                    r < 28,
+                    "showcase diagnostics bottom clipped at ({x}, {y}): pixel=0x{px:08X} (r={r})"
                 );
             }
         }

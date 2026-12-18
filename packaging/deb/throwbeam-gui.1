@@ -3,7 +3,7 @@
 throwbeam-gui \- Wayland top-bar tray and Control Sheet for ThrowBeam wireless display and audio casting
 .SH SYNOPSIS
 .B throwbeam-gui
-[\fB\-\-inspector\fR | \fB\-\-controls\fR]
+[\fB\-\-inspector\fR | \fB\-\-controls\fR | \fB\-\-background\fR | \fB\-\-tray\fR]
 [\fB\-\-lang\fR \fICODE\fR]
 .br
 .B throwbeam-gui
@@ -30,14 +30,21 @@ preset selector
 driving closed-loop Adaptive Bitrate (ABR), integrated PipeWire/PulseAudio and
 audio-only receiver volume control, and an expandable Stream Diagnostics drawer
 displaying live ABR bitrate/adaptation telemetry, active clock-sync status
-(NTP, PTP, or NTP fallback), and privacy-redacted Copy Report export.
+(NTP, PTP, or NTP fallback), privacy-redacted Copy Report export, and a
+Start at Login background-autostart toggle (also available in the top-bar tray
+menu).
 .PP
 When no
 .I org.kde.StatusNotifierWatcher
 service is available (for example, on vanilla GNOME without an AppIndicator
 extension),
 .B throwbeam-gui
-automatically opens the Control Sheet window on startup.
+automatically opens the Control Sheet window on startup unless launched with
+.B \-\-background
+(or
+.BR \-\-tray ),
+in which case it stays quiet in the background and retries tray registration
+while keeping single-instance activation active.
 .PP
 .B Single-instance activation:
 only one
@@ -48,12 +55,38 @@ again (for example from an application launcher or terminal) activates the
 existing instance over a per-user Unix domain socket
 .RI ( $XDG_RUNTIME_DIR/throwbeam/gui.sock )
 and opens or raises its Control Sheet instead of spawning a duplicate tray
-daemon.
+daemon. Launching a secondary instance with
+.B \-\-background
+or
+.B \-\-tray
+exits quietly without opening the Control Sheet.
 .SH OPTIONS
 .TP
 .BR \-\-inspector ", " \-\-controls
 Open the ThrowBeam Control Sheet immediately on launch (or raise the Control
 Sheet in an already-running instance).
+Cannot be combined with
+.B \-\-background
+or
+.BR \-\-tray .
+.TP
+.BR \-\-background ", " \-\-tray
+Start quietly as a background top-bar tray daemon without auto-opening the
+Control Sheet on startup, even if
+.I org.kde.StatusNotifierWatcher
+is not yet available during early desktop login (retrying tray registration in
+the background for up to 60 seconds while keeping the single-instance socket
+active).
+If another
+.B throwbeam-gui
+instance is already running, forwards
+.B \-\-lang
+only if explicitly specified, does not open the Control Sheet, and exits
+quietly.
+Cannot be combined with
+.B \-\-inspector
+or
+.BR \-\-controls .
 .TP
 .BI \-\-lang " CODE"
 Override the UI language instead of detecting it automatically from the desktop

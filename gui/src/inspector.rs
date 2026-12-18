@@ -768,6 +768,50 @@ pub fn bottom_capsule_button_style(_theme: &Theme, status: button::Status) -> bu
     }
 }
 
+/// Compact pill toggle button for the `Start at Login` preference row inside the expandable drawer.
+pub fn autostart_toggle_pill_style(
+    enabled: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let (bg, fg, border_color) = if enabled {
+            match status {
+                button::Status::Hovered => (AP_BLUE_HOVER, Color::WHITE, AP_BLUE_HOVER),
+                button::Status::Pressed => (AP_BLUE_PRESSED, Color::WHITE, AP_BLUE_PRESSED),
+                button::Status::Disabled => (
+                    mix_rgb(AP_FLOATING_IDLE, AP_BLUE, 0.48),
+                    AP_TEXT_PRIMARY,
+                    mix_rgb(AP_FLOATING_IDLE, AP_BLUE, 0.65),
+                ),
+                button::Status::Active => (AP_BLUE, Color::WHITE, AP_BLUE),
+            }
+        } else {
+            match status {
+                button::Status::Hovered => (
+                    AP_PILL_HOVER,
+                    AP_TEXT_PRIMARY,
+                    mix_rgb(AP_PILL_BORDER, Color::WHITE, 0.20),
+                ),
+                button::Status::Pressed => (AP_PILL_PRESSED, AP_TEXT_PRIMARY, AP_PILL_BORDER),
+                button::Status::Disabled => {
+                    (AP_TROUGH_DARK, AP_TEXT_SECONDARY, AP_FLOATING_IDLE_BORDER)
+                }
+                button::Status::Active => (AP_PILL_IDLE, AP_TEXT_PRIMARY, AP_PILL_BORDER),
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            shadow: Shadow::default(),
+            ..Default::default()
+        }
+    }
+}
+
 /// Primary blue capsule button (used in modals & primary confirmations).
 pub fn pill_button_primary(_theme: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
@@ -869,6 +913,9 @@ pub struct InspectorViewProps<'a, Message> {
     pub volume_muted: bool,
     pub diagnostics_expanded: bool,
     pub doctor_copy_status: Option<&'a str>,
+    pub autostart_enabled: bool,
+    pub autostart_busy: bool,
+    pub autostart_error: Option<&'a str>,
     pub on_select_mode: fn(CaptureModeChoice) -> Message,
     pub on_select_quality: fn(StreamQualityPreset) -> Message,
     pub on_cast_mode: fn(DiscoveredDevice, CaptureModeChoice) -> Message,
@@ -876,6 +923,7 @@ pub struct InspectorViewProps<'a, Message> {
     pub on_toggle_mute: Message,
     pub on_max_volume: Message,
     pub on_toggle_diagnostics: Message,
+    pub on_toggle_autostart: fn(bool) -> Message,
     pub on_stop: Message,
     pub on_refresh_discovery: Message,
     pub on_open_direct_ip: Message,
@@ -1775,7 +1823,7 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
             metric_kv_row(locale.diag_pipeline(), pipeline_badge),
             metric_kv_row(locale.diag_canvas_encode(), res_str),
         ]
-        .spacing(6);
+        .spacing(5);
 
         if !snap.audio_only {
             let bitrate_row = if snap.current_bitrate_bps > 0 {
@@ -1854,9 +1902,60 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
             diag_col = diag_col.push(text(copy_msg).size(12).color(AP_GREEN));
         }
 
+        let autostart_pill_label = if props.autostart_enabled {
+            locale.autostart_on()
+        } else {
+            locale.autostart_off()
+        };
+        let autostart_row = row![
+            container(
+                column![
+                    text(locale.start_at_login())
+                        .size(13)
+                        .color(AP_TEXT_PRIMARY)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    text(locale.start_at_login_hint())
+                        .size(11)
+                        .color(AP_TEXT_SECONDARY)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .clip(true),
+            button(
+                text(autostart_pill_label)
+                    .size(12)
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding([4, 13])
+            .style(autostart_toggle_pill_style(props.autostart_enabled))
+            .on_press_maybe(
+                (!props.autostart_busy)
+                    .then(|| (props.on_toggle_autostart)(!props.autostart_enabled)),
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        diag_col = diag_col
+            .push(rule::horizontal(1).style(subtle_rule_style))
+            .push(autostart_row);
+
+        if let Some(err_msg) = props.autostart_error {
+            let muted_red = mix_rgb(AP_FLOATING_IDLE, AP_RED, 0.78);
+            diag_col = diag_col.push(
+                text(ellipsize_chars(err_msg, 120))
+                    .size(11)
+                    .color(muted_red)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            );
+        }
+
         sheet_stack = sheet_stack.push(
             container(diag_col)
-                .padding([14, 16])
+                .padding([12, 16])
                 .width(Length::Fill)
                 .style(glass_card_style),
         );
@@ -2125,6 +2224,8 @@ mod tests {
             assert_tiny_skia_safe_button(floating_status_card_button_style(false)(&theme, status));
             assert_tiny_skia_safe_button(floating_status_card_button_style(true)(&theme, status));
             assert_tiny_skia_safe_button(bottom_capsule_button_style(&theme, status));
+            assert_tiny_skia_safe_button(autostart_toggle_pill_style(false)(&theme, status));
+            assert_tiny_skia_safe_button(autostart_toggle_pill_style(true)(&theme, status));
             assert_tiny_skia_safe_button(pill_button_primary(&theme, status));
             assert_tiny_skia_safe_button(pill_button_active_live(&theme, status));
             assert_tiny_skia_safe_button(pill_button_secondary(&theme, status));
@@ -2377,6 +2478,9 @@ mod tests {
                         volume_muted: muted,
                         diagnostics_expanded: expanded,
                         doctor_copy_status: Some("Copied diagnostic report to clipboard."),
+                        autostart_enabled: false,
+                        autostart_busy: false,
+                        autostart_error: None,
                         on_select_mode: |_| (),
                         on_select_quality: |_| (),
                         on_cast_mode: |_, _| (),
@@ -2384,6 +2488,7 @@ mod tests {
                         on_toggle_mute: (),
                         on_max_volume: (),
                         on_toggle_diagnostics: (),
+                        on_toggle_autostart: |_| (),
                         on_stop: (),
                         on_refresh_discovery: (),
                         on_open_direct_ip: (),
@@ -2401,6 +2506,9 @@ mod tests {
                         volume_muted: muted,
                         diagnostics_expanded: expanded,
                         doctor_copy_status: None,
+                        autostart_enabled: true,
+                        autostart_busy: false,
+                        autostart_error: Some("Background portal permission denied."),
                         on_select_mode: |_| (),
                         on_select_quality: |_| (),
                         on_cast_mode: |_, _| (),
@@ -2408,6 +2516,7 @@ mod tests {
                         on_toggle_mute: (),
                         on_max_volume: (),
                         on_toggle_diagnostics: (),
+                        on_toggle_autostart: |_| (),
                         on_stop: (),
                         on_refresh_discovery: (),
                         on_open_direct_ip: (),
@@ -2446,6 +2555,9 @@ mod tests {
                         volume_muted: false,
                         diagnostics_expanded: true,
                         doctor_copy_status: None,
+                        autostart_enabled: true,
+                        autostart_busy: true,
+                        autostart_error: None,
                         on_select_mode: |_| (),
                         on_select_quality: |_| (),
                         on_cast_mode: |_, _| (),
@@ -2453,6 +2565,7 @@ mod tests {
                         on_toggle_mute: (),
                         on_max_volume: (),
                         on_toggle_diagnostics: (),
+                        on_toggle_autostart: |_| (),
                         on_stop: (),
                         on_refresh_discovery: (),
                         on_open_direct_ip: (),

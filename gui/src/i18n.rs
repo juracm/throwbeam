@@ -2133,7 +2133,6 @@ impl Locale {
     // ========================================================================
 
     /// Primary setting / menu label for starting ThrowBeam automatically on login.
-    #[allow(dead_code)]
     pub const fn start_at_login(self) -> &'static str {
         match self {
             Self::En => "Start at Login",
@@ -2148,7 +2147,6 @@ impl Locale {
     }
 
     /// Concise subtitle explaining login autostart in the 408 px Control Sheet.
-    #[allow(dead_code)]
     pub const fn start_at_login_hint(self) -> &'static str {
         match self {
             Self::En => "Keep ThrowBeam ready in the top bar",
@@ -2163,7 +2161,6 @@ impl Locale {
     }
 
     /// Compact enabled-state toggle label for login autostart.
-    #[allow(dead_code)]
     pub const fn autostart_on(self) -> &'static str {
         match self {
             Self::En => "On",
@@ -2178,7 +2175,6 @@ impl Locale {
     }
 
     /// Compact disabled-state toggle label for login autostart.
-    #[allow(dead_code)]
     pub const fn autostart_off(self) -> &'static str {
         match self {
             Self::En => "Off",

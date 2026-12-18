@@ -41,7 +41,7 @@ use throwbeam_core::{
 };
 use throwbeam_linux::{
     collect_doctor_report, discover_avahi_receivers, is_status_notifier_watcher_available,
-    THROWBEAM_VIRTUAL_SINK_NAME,
+    read_autostart_state, set_autostart_enabled, AutostartState, THROWBEAM_VIRTUAL_SINK_NAME,
 };
 use tokio::sync::mpsc;
 
@@ -59,6 +59,8 @@ use crate::tray::{
 const THROWBEAM_APP_ID: &str = "com.throwbeam.ThrowBeam";
 const SINGLE_INSTANCE_IPC_TIMEOUT: Duration = Duration::from_millis(500);
 const SINGLE_INSTANCE_MAX_LINE_BYTES: usize = 256;
+const TRAY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const TRAY_RETRY_MAX_ATTEMPTS: usize = 30;
 
 /// RAII cleanup guard owned exclusively by the primary GUI process.
 /// Removes the Unix domain socket when the owning primary process exits.
@@ -427,6 +429,7 @@ enum Message {
         tray_available: bool,
         tray_handle: Option<TrayHandle>,
     },
+    TrayRetryCompleted(Option<TrayHandle>),
     Tray(TrayCommand),
     Engine(EngineEvent),
     DiscoveryUpdated(Result<Vec<DiscoveredDevice>, String>),
@@ -435,6 +438,8 @@ enum Message {
     SelectCaptureMode(CaptureModeChoice),
     SelectQualityPreset(StreamQualityPreset),
     ToggleDiagnostics,
+    SetAutostart(bool),
+    AutostartUpdated(Result<AutostartState, String>),
     VolumeChanged(f32),
     ToggleVolumeMute,
     MaxVolumeRequested,
@@ -885,11 +890,53 @@ enum DoctorCopyState {
     Copied,
 }
 
+/// Bounded background tray attachment retry helper for early desktop login (`--background`).
+///
+/// Retries every `interval` up to `max_attempts` times until `check_watcher` succeeds and
+/// `spawn_tray` attaches cleanly, stopping immediately if `quit_rx` signals shutdown.
+async fn retry_attach_tray_with<CheckFut, SpawnFut, H>(
+    interval: Duration,
+    max_attempts: usize,
+    mut quit_rx: tokio::sync::watch::Receiver<bool>,
+    mut check_watcher: impl FnMut() -> CheckFut,
+    mut spawn_tray: impl FnMut() -> SpawnFut,
+) -> Option<H>
+where
+    CheckFut: std::future::Future<Output = bool>,
+    SpawnFut: std::future::Future<Output = Result<H, String>>,
+{
+    for _ in 0..max_attempts {
+        if *quit_rx.borrow() {
+            return None;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            changed = quit_rx.changed() => {
+                if changed.is_err() || *quit_rx.borrow() {
+                    return None;
+                }
+            }
+        }
+        if *quit_rx.borrow() {
+            return None;
+        }
+        if check_watcher().await {
+            if let Ok(handle) = spawn_tray().await {
+                return Some(handle);
+            }
+        }
+    }
+    None
+}
+
 struct ThrowBeamApp {
     locale: Locale,
     windows: BTreeMap<window::Id, WindowKind>,
     tray_available: bool,
     tray_handle: Option<TrayHandle>,
+    tray_retry_active: bool,
+    tray_cmd_tx: mpsc::UnboundedSender<TrayCommand>,
+    quit_tx: tokio::sync::watch::Sender<bool>,
     tray_sync_seq: u64,
     tray_applied_seq: Arc<AtomicU64>,
     tray_update_lock: Arc<tokio::sync::Mutex<()>>,
@@ -904,6 +951,9 @@ struct ThrowBeamApp {
     preferred_mode: CaptureModeChoice,
     quality_preset: StreamQualityPreset,
     diagnostics_expanded: bool,
+    autostart_enabled: bool,
+    autostart_busy: bool,
+    autostart_error: Option<String>,
     volume_level: f32,
     last_audible_volume: f32,
     volume_muted: bool,
@@ -922,26 +972,34 @@ struct ThrowBeamApp {
     tray_rx_slot: Arc<Mutex<Option<mpsc::UnboundedReceiver<TrayCommand>>>>,
     engine_rx_slot: Arc<Mutex<Option<mpsc::UnboundedReceiver<EngineEvent>>>>,
     open_inspector_on_boot: bool,
+    start_in_background: bool,
 }
 
 impl ThrowBeamApp {
     fn boot_with_flags(
         open_inspector_on_boot: bool,
+        start_in_background: bool,
         locale: Locale,
+        initial_autostart_enabled: bool,
         ipc_listener: Option<UnixListener>,
     ) -> (Self, Task<Message>) {
         let (tray_cmd_tx, tray_cmd_rx) = mpsc::unbounded_channel();
         if let Some(listener) = ipc_listener {
             spawn_single_instance_ipc_listener(listener, tray_cmd_tx.clone());
         }
+        let (quit_tx, _quit_rx) = tokio::sync::watch::channel(false);
         let (engine_ev_tx, engine_ev_rx) = mpsc::unbounded_channel();
         let engine = Arc::new(CastEngineController::new(engine_ev_tx));
+        let boot_tray_tx = tray_cmd_tx.clone();
 
         let mut app = Self {
             locale,
             windows: BTreeMap::new(),
             tray_available: false,
             tray_handle: None,
+            tray_retry_active: false,
+            tray_cmd_tx,
+            quit_tx,
             tray_sync_seq: 0,
             tray_applied_seq: Arc::new(AtomicU64::new(0)),
             tray_update_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -956,6 +1014,9 @@ impl ThrowBeamApp {
             preferred_mode: CaptureModeChoice::PrimaryMonitor,
             quality_preset: StreamQualityPreset::Auto,
             diagnostics_expanded: false,
+            autostart_enabled: initial_autostart_enabled,
+            autostart_busy: false,
+            autostart_error: None,
             volume_level: 0.75,
             last_audible_volume: 0.75,
             volume_muted: false,
@@ -974,18 +1035,26 @@ impl ThrowBeamApp {
             tray_rx_slot: Arc::new(Mutex::new(Some(tray_cmd_rx))),
             engine_rx_slot: Arc::new(Mutex::new(Some(engine_ev_rx))),
             open_inspector_on_boot,
+            start_in_background,
         };
 
         let boot_task = Task::perform(
             async move {
                 let sni_present = is_status_notifier_watcher_available().await;
                 let handle = if sni_present {
-                    match spawn_tray_service(tray_cmd_tx, locale).await {
+                    match spawn_tray_service(boot_tray_tx, locale, initial_autostart_enabled).await
+                    {
                         Ok(h) => Some(TrayHandle(Arc::new(h))),
                         Err(err) => {
-                            eprintln!(
-                                "[ThrowBeam] Tray service unavailable ({err}); opening Control Sheet directly."
-                            );
+                            if start_in_background {
+                                eprintln!(
+                                    "[ThrowBeam] Tray service not ready yet ({err}); retrying in background."
+                                );
+                            } else {
+                                eprintln!(
+                                    "[ThrowBeam] Tray service unavailable ({err}); opening Control Sheet directly."
+                                );
+                            }
                             None
                         }
                     }
@@ -1004,6 +1073,62 @@ impl ThrowBeamApp {
         let discover_task = app.start_discovery_scan(Instant::now());
 
         (app, Task::batch([boot_task, discover_task]))
+    }
+
+    fn spawn_tray_retry_task(&mut self) -> Task<Message> {
+        if self.quitting || self.tray_available || self.tray_retry_active {
+            return Task::none();
+        }
+        self.tray_retry_active = true;
+        let tray_cmd_tx = self.tray_cmd_tx.clone();
+        let locale = self.locale;
+        let autostart_enabled = self.autostart_enabled;
+        let quit_rx = self.quit_tx.subscribe();
+        Task::perform(
+            async move {
+                let quit_check = quit_rx.clone();
+                let handle = retry_attach_tray_with(
+                    TRAY_RETRY_INTERVAL,
+                    TRAY_RETRY_MAX_ATTEMPTS,
+                    quit_rx,
+                    is_status_notifier_watcher_available,
+                    || {
+                        let tx = tray_cmd_tx.clone();
+                        async move {
+                            spawn_tray_service(tx, locale, autostart_enabled)
+                                .await
+                                .map(|h| TrayHandle(Arc::new(h)))
+                                .map_err(|e| e.to_string())
+                        }
+                    },
+                )
+                .await;
+                if let Some(h) = handle {
+                    if *quit_check.borrow() {
+                        h.0.shutdown().await;
+                        return None;
+                    }
+                    Some(h)
+                } else {
+                    None
+                }
+            },
+            Message::TrayRetryCompleted,
+        )
+    }
+
+    fn start_set_autostart(&mut self, enabled: bool) -> Task<Message> {
+        if self.quitting || self.autostart_busy {
+            return Task::none();
+        }
+        self.autostart_busy = true;
+        self.autostart_error = None;
+        let sync = self.sync_tray_task();
+        let task = Task::perform(
+            async move { set_autostart_enabled(enabled).await },
+            Message::AutostartUpdated,
+        );
+        Task::batch([sync, task])
     }
 
     fn has_inspector_window(&self) -> bool {
@@ -1155,6 +1280,8 @@ impl ThrowBeamApp {
         let is_casting = self.is_casting_active();
         let active_device_id = self.snapshot.active_device_id.clone();
         let active_mode = self.snapshot.active_mode;
+        let autostart_enabled = self.autostart_enabled;
+        let autostart_busy = self.autostart_busy;
         let active_target_name = if is_casting {
             Some(self.snapshot.target_name.clone())
         } else {
@@ -1193,6 +1320,8 @@ impl ThrowBeamApp {
                         tray.active_mode = active_mode;
                         tray.is_casting = is_casting;
                         tray.status_line = status_line;
+                        tray.autostart_enabled = autostart_enabled;
+                        tray.autostart_busy = autostart_busy;
                     })
                     .await;
             },
@@ -1298,6 +1427,8 @@ impl ThrowBeamApp {
             return Task::none();
         }
         self.quitting = true;
+        self.tray_retry_active = false;
+        let _ = self.quit_tx.send(true);
         let close_all = self.close_windows_matching(|_| true);
         let engine = Arc::clone(&self.engine);
         let tray_handle = self.tray_handle.take();
@@ -1323,11 +1454,43 @@ impl ThrowBeamApp {
                 self.tray_available = tray_available;
                 self.tray_handle = tray_handle;
                 let sync = self.sync_tray_task();
+                if self.start_in_background {
+                    if !tray_available {
+                        let retry = self.spawn_tray_retry_task();
+                        return Task::batch([sync, retry]);
+                    }
+                    return sync;
+                }
                 if !tray_available || self.open_inspector_on_boot {
                     let open = self.open_inspector_window(None);
                     return Task::batch([sync, open]);
                 }
                 sync
+            }
+            Message::TrayRetryCompleted(maybe_handle) => {
+                self.tray_retry_active = false;
+                let Some(handle) = maybe_handle else {
+                    return Task::none();
+                };
+                if self.quitting {
+                    return Task::perform(
+                        async move {
+                            handle.0.shutdown().await;
+                        },
+                        |()| Message::NoOp,
+                    );
+                }
+                if self.tray_handle.is_none() {
+                    self.tray_available = true;
+                    self.tray_handle = Some(handle);
+                    return self.sync_tray_task();
+                }
+                Task::perform(
+                    async move {
+                        handle.0.shutdown().await;
+                    },
+                    |()| Message::NoOp,
+                )
             }
             Message::Tray(cmd) => match cmd {
                 TrayCommand::CastWithMode { device, mode } => {
@@ -1373,6 +1536,7 @@ impl ThrowBeamApp {
                     Task::batch([open_task.map(|_| Message::NoOp), attention])
                 }
                 TrayCommand::OpenInspector { xdg_token } => self.open_inspector_window(xdg_token),
+                TrayCommand::SetAutostart(enabled) => self.start_set_autostart(enabled),
                 TrayCommand::SetLocale(locale) => {
                     if self.locale != locale {
                         self.locale = locale;
@@ -1423,6 +1587,21 @@ impl ThrowBeamApp {
             Message::ToggleDiagnostics => {
                 self.diagnostics_expanded = !self.diagnostics_expanded;
                 Task::none()
+            }
+            Message::SetAutostart(enabled) => self.start_set_autostart(enabled),
+            Message::AutostartUpdated(res) => {
+                self.autostart_busy = false;
+                match res {
+                    Ok(state) => {
+                        self.autostart_enabled = state.enabled;
+                        self.autostart_error = None;
+                    }
+                    Err(err) => {
+                        eprintln!("[ThrowBeam] Failed to update login autostart: {err}");
+                        self.autostart_error = Some(err);
+                    }
+                }
+                self.sync_tray_task()
             }
             Message::VolumeChanged(val) => {
                 let clamped = val.clamp(0.0, 1.0);
@@ -1630,7 +1809,7 @@ impl ThrowBeamApp {
             }
             Message::WindowClosed(id) => {
                 let _ = self.windows.remove(&id);
-                if !self.tray_available && self.windows.is_empty() {
+                if !self.tray_available && !self.tray_retry_active && self.windows.is_empty() {
                     // Fallback window mode (no tray): closing the last window quits cleanly.
                     return self.begin_graceful_quit();
                 }
@@ -1796,6 +1975,9 @@ impl ThrowBeamApp {
                         volume_muted: self.volume_muted,
                         diagnostics_expanded: self.diagnostics_expanded,
                         doctor_copy_status,
+                        autostart_enabled: self.autostart_enabled,
+                        autostart_busy: self.autostart_busy,
+                        autostart_error: self.autostart_error.as_deref(),
                         on_select_mode: Message::SelectCaptureMode,
                         on_select_quality: Message::SelectQualityPreset,
                         on_cast_mode: |device, mode| {
@@ -1808,6 +1990,7 @@ impl ThrowBeamApp {
                         on_toggle_mute: Message::ToggleVolumeMute,
                         on_max_volume: Message::MaxVolumeRequested,
                         on_toggle_diagnostics: Message::ToggleDiagnostics,
+                        on_toggle_autostart: Message::SetAutostart,
                         on_stop: Message::Tray(TrayCommand::StopCasting),
                         on_refresh_discovery: Message::Tray(TrayCommand::RefreshDiscovery),
                         on_open_direct_ip: Message::Tray(TrayCommand::OpenDirectIp {
@@ -1882,13 +2065,21 @@ fn engine_event_stream(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct CliArgs {
+    open_inspector: bool,
+    start_in_background: bool,
+    locale_override: Option<Locale>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum CliAction {
     Help,
     Version,
-    Run {
-        open_inspector: bool,
-        locale_override: Option<Locale>,
-    },
+    Run(CliArgs),
+}
+
+const fn single_instance_should_open_controls(cli: &CliArgs) -> bool {
+    !cli.start_in_background
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
@@ -1900,11 +2091,14 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
 
     let mut open_inspector = false;
+    let mut start_in_background = false;
     let mut locale_override = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "--inspector" || arg == "--controls" {
             open_inspector = true;
+        } else if arg == "--background" || arg == "--tray" {
+            start_in_background = true;
         } else if arg == "--lang" {
             let Some(raw) = iter.next() else {
                 return Err(
@@ -1928,20 +2122,25 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         }
     }
 
-    Ok(CliAction::Run {
+    if open_inspector && start_in_background {
+        return Err("Cannot combine --background/--tray with --inspector/--controls.".to_string());
+    }
+
+    Ok(CliAction::Run(CliArgs {
         open_inspector,
+        start_in_background,
         locale_override,
-    })
+    }))
 }
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (open_inspector, locale_override) = match parse_cli_args(&args) {
+    let cli = match parse_cli_args(&args) {
         Ok(CliAction::Help) => {
             println!(
                 "ThrowBeam (v{}) — Native Top-Bar Menu & Desktop Control Sheet\n\n\
-                 USAGE:\n    throwbeam-gui [--inspector | --controls] [--lang <CODE>]\n\n\
-                 OPTIONS:\n    --inspector, --controls    Open the ThrowBeam Control Sheet immediately on launch\n    --lang <CODE>              Override UI language (en, es, fr, de, pt, it, zh, ja)\n    -h, --help                 Print help information\n    -V, --version              Print version information\n",
+                 USAGE:\n    throwbeam-gui [--inspector | --controls | --background | --tray] [--lang <CODE>]\n\n\
+                 OPTIONS:\n    --inspector, --controls    Open the ThrowBeam Control Sheet immediately on launch\n    --background, --tray       Start quietly in the top-bar tray (retries during early login; never auto-opens Control Sheet)\n    --lang <CODE>              Override UI language (en, es, fr, de, pt, it, zh, ja)\n    -h, --help                 Print help information\n    -V, --version              Print version information\n",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -1950,21 +2149,21 @@ fn main() -> anyhow::Result<()> {
             println!("ThrowBeam v{}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Ok(CliAction::Run {
-            open_inspector,
-            locale_override,
-        }) => (open_inspector, locale_override),
+        Ok(CliAction::Run(cli)) => cli,
         Err(err) => {
             return Err(anyhow::anyhow!(err));
         }
     };
 
-    let initial_locale = locale_override.unwrap_or_else(Locale::detect_from_env);
+    let initial_locale = cli.locale_override.unwrap_or_else(Locale::detect_from_env);
+    let open_existing_controls = single_instance_should_open_controls(&cli);
 
     let (ipc_listener, single_instance_guard) =
-        match acquire_single_instance(open_inspector, locale_override) {
+        match acquire_single_instance(open_existing_controls, cli.locale_override) {
             SingleInstanceOutcome::ActivatedExisting => {
-                println!("[ThrowBeam] Activated existing ThrowBeam instance.");
+                if !cli.start_in_background {
+                    println!("[ThrowBeam] Activated existing ThrowBeam instance.");
+                }
                 return Ok(());
             }
             SingleInstanceOutcome::Primary(primary) => {
@@ -1973,6 +2172,9 @@ fn main() -> anyhow::Result<()> {
             SingleInstanceOutcome::Disabled => (None, None),
         };
 
+    let initial_autostart_enabled = read_autostart_state().enabled;
+    let open_inspector = cli.open_inspector;
+    let start_in_background = cli.start_in_background;
     let ipc_listener_slot = Arc::new(Mutex::new(ipc_listener));
     let boot_listener_slot = Arc::clone(&ipc_listener_slot);
 
@@ -1982,7 +2184,13 @@ fn main() -> anyhow::Result<()> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
-            ThrowBeamApp::boot_with_flags(open_inspector, initial_locale, listener)
+            ThrowBeamApp::boot_with_flags(
+                open_inspector,
+                start_in_background,
+                initial_locale,
+                initial_autostart_enabled,
+                listener,
+            )
         },
         ThrowBeamApp::update,
         ThrowBeamApp::view,
@@ -2031,12 +2239,15 @@ mod tests {
     fn sample_test_app() -> ThrowBeamApp {
         let (tray_tx, tray_rx) = mpsc::unbounded_channel();
         let (eng_tx, eng_rx) = mpsc::unbounded_channel();
-        drop(tray_tx);
+        let (quit_tx, _quit_rx) = tokio::sync::watch::channel(false);
         ThrowBeamApp {
             locale: Locale::En,
             windows: BTreeMap::new(),
             tray_available: true,
             tray_handle: None,
+            tray_retry_active: false,
+            tray_cmd_tx: tray_tx,
+            quit_tx,
             tray_sync_seq: 0,
             tray_applied_seq: Arc::new(AtomicU64::new(0)),
             tray_update_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -2051,6 +2262,9 @@ mod tests {
             preferred_mode: CaptureModeChoice::PrimaryMonitor,
             quality_preset: StreamQualityPreset::Auto,
             diagnostics_expanded: false,
+            autostart_enabled: false,
+            autostart_busy: false,
+            autostart_error: None,
             volume_level: 0.75,
             last_audible_volume: 0.75,
             volume_muted: false,
@@ -2069,6 +2283,7 @@ mod tests {
             tray_rx_slot: Arc::new(Mutex::new(Some(tray_rx))),
             engine_rx_slot: Arc::new(Mutex::new(Some(eng_rx))),
             open_inspector_on_boot: false,
+            start_in_background: false,
         }
     }
 
@@ -3037,34 +3252,77 @@ mod tests {
 
         assert_eq!(
             parse_cli_args(&to_vec(&[])),
-            Ok(CliAction::Run {
+            Ok(CliAction::Run(CliArgs {
                 open_inspector: false,
+                start_in_background: false,
                 locale_override: None,
-            })
+            }))
+        );
+        assert_eq!(
+            parse_cli_args(&to_vec(&["--background"])),
+            Ok(CliAction::Run(CliArgs {
+                open_inspector: false,
+                start_in_background: true,
+                locale_override: None,
+            }))
+        );
+        assert_eq!(
+            parse_cli_args(&to_vec(&["--tray"])),
+            Ok(CliAction::Run(CliArgs {
+                open_inspector: false,
+                start_in_background: true,
+                locale_override: None,
+            }))
+        );
+        assert_eq!(
+            parse_cli_args(&to_vec(&["--background", "--lang", "fr"])),
+            Ok(CliAction::Run(CliArgs {
+                open_inspector: false,
+                start_in_background: true,
+                locale_override: Some(Locale::Fr),
+            }))
         );
         assert_eq!(
             parse_cli_args(&to_vec(&["--lang", "es", "--controls"])),
-            Ok(CliAction::Run {
+            Ok(CliAction::Run(CliArgs {
                 open_inspector: true,
+                start_in_background: false,
                 locale_override: Some(Locale::Es),
-            })
+            }))
         );
         assert_eq!(
             parse_cli_args(&to_vec(&["--inspector", "--lang=de"])),
-            Ok(CliAction::Run {
+            Ok(CliAction::Run(CliArgs {
                 open_inspector: true,
+                start_in_background: false,
                 locale_override: Some(Locale::De),
-            })
+            }))
         );
         assert_eq!(
             parse_cli_args(&to_vec(&["--lang=zh_CN.UTF-8"])),
-            Ok(CliAction::Run {
+            Ok(CliAction::Run(CliArgs {
                 open_inspector: false,
+                start_in_background: false,
                 locale_override: Some(Locale::Zh),
-            })
+            }))
         );
         assert_eq!(parse_cli_args(&to_vec(&["--help"])), Ok(CliAction::Help));
         assert_eq!(parse_cli_args(&to_vec(&["-V"])), Ok(CliAction::Version));
+
+        // Contradictory --background/--tray + --inspector/--controls rejected cleanly
+        for pair in [
+            &["--background", "--inspector"][..],
+            &["--background", "--controls"][..],
+            &["--tray", "--inspector"][..],
+            &["--tray", "--controls"][..],
+        ] {
+            let err = parse_cli_args(&to_vec(pair))
+                .expect_err("contradictory --background/--tray + --inspector/--controls must fail");
+            assert!(
+                err.contains("--background") && err.contains("--inspector"),
+                "unexpected error message: {err}"
+            );
+        }
 
         // Invalid & missing --lang values surface clean errors
         assert!(parse_cli_args(&to_vec(&["--lang"])).is_err());
@@ -3072,6 +3330,227 @@ mod tests {
         assert!(parse_cli_args(&to_vec(&["--lang=C"])).is_err());
         assert!(parse_cli_args(&to_vec(&["--lang="])).is_err());
         assert!(parse_cli_args(&to_vec(&["--lang", "--controls"])).is_err());
+        assert!(parse_cli_args(&to_vec(&["--lang", "--background"])).is_err());
+    }
+
+    #[test]
+    fn test_single_instance_secondary_background_vs_normal_activation() {
+        let temp_dir = TempIpcDir::new("bg_ipc");
+        let sock_path = temp_dir.sock_path();
+
+        let primary = match acquire_single_instance_at(&sock_path, false) {
+            Ok(SingleInstanceAcquire::Primary(p)) => p,
+            Ok(SingleInstanceAcquire::ActivatedExisting) => {
+                panic!("fresh socket must become primary")
+            }
+            Err(err) => panic!("primary acquire failed: {err}"),
+        };
+
+        let (tray_tx, mut tray_rx) = mpsc::unbounded_channel();
+        spawn_single_instance_ipc_listener(primary.listener, tray_tx);
+
+        // 1. Secondary `--background` -> does NOT open inspector and sends no locale
+        let bg_cli = match parse_cli_args(&["--background".to_string()]) {
+            Ok(CliAction::Run(cli)) => cli,
+            other => panic!("expected Run, got {other:?}"),
+        };
+        assert!(!single_instance_should_open_controls(&bg_cli));
+        let res_bg = acquire_single_instance_at_with_locale(
+            &sock_path,
+            single_instance_should_open_controls(&bg_cli),
+            bg_cli.locale_override,
+        )
+        .expect("secondary --background activates quietly");
+        assert!(matches!(res_bg, SingleInstanceAcquire::ActivatedExisting));
+        assert!(
+            tray_rx.try_recv().is_err(),
+            "secondary --background must NOT send OpenInspector or SetLocale"
+        );
+
+        // 2. Secondary `--background --lang fr` -> forwards SetLocale(Fr) ONLY, NO OpenInspector
+        let bg_fr_cli = match parse_cli_args(&[
+            "--background".to_string(),
+            "--lang".to_string(),
+            "fr".to_string(),
+        ]) {
+            Ok(CliAction::Run(cli)) => cli,
+            other => panic!("expected Run, got {other:?}"),
+        };
+        assert!(!single_instance_should_open_controls(&bg_fr_cli));
+        let res_bg_fr = acquire_single_instance_at_with_locale(
+            &sock_path,
+            single_instance_should_open_controls(&bg_fr_cli),
+            bg_fr_cli.locale_override,
+        )
+        .expect("secondary --background --lang fr activates quietly");
+        assert!(matches!(
+            res_bg_fr,
+            SingleInstanceAcquire::ActivatedExisting
+        ));
+        assert!(matches!(
+            tray_rx.try_recv().expect("SetLocale(Fr) forwarded"),
+            TrayCommand::SetLocale(Locale::Fr)
+        ));
+        assert!(
+            tray_rx.try_recv().is_err(),
+            "secondary --background --lang fr must NOT send OpenInspector"
+        );
+
+        // 3. Secondary normal launch (no flags) while --background primary is running -> opens Control Sheet
+        let normal_cli = match parse_cli_args(&[]) {
+            Ok(CliAction::Run(cli)) => cli,
+            other => panic!("expected Run, got {other:?}"),
+        };
+        assert!(single_instance_should_open_controls(&normal_cli));
+        let res_normal = acquire_single_instance_at_with_locale(
+            &sock_path,
+            single_instance_should_open_controls(&normal_cli),
+            normal_cli.locale_override,
+        )
+        .expect("secondary normal launch opens Control Sheet");
+        assert!(matches!(
+            res_normal,
+            SingleInstanceAcquire::ActivatedExisting
+        ));
+        assert!(matches!(
+            tray_rx.try_recv().expect("OpenInspector forwarded"),
+            TrayCommand::OpenInspector { xdg_token: None }
+        ));
+
+        drop(primary.guard);
+    }
+
+    #[test]
+    fn test_background_boot_skips_auto_open_and_autostart_state_transitions() {
+        // 1. Background boot when tray is unavailable: NEVER auto-opens Control Sheet, starts retry!
+        let mut bg_app = sample_test_app();
+        bg_app.start_in_background = true;
+        bg_app.tray_available = false;
+        let _ = bg_app.update(Message::BootCompleted {
+            tray_available: false,
+            tray_handle: None,
+        });
+        assert!(
+            bg_app.windows.is_empty(),
+            "--background boot must NEVER auto-open Control Sheet when tray is initially unavailable"
+        );
+        assert!(
+            bg_app.tray_retry_active,
+            "--background boot must arm bounded background tray retry when tray is unavailable"
+        );
+
+        // Exhausting tray retry clears tray_retry_active without auto-opening a window
+        let _ = bg_app.update(Message::TrayRetryCompleted(None));
+        assert!(!bg_app.tray_retry_active);
+        assert!(bg_app.windows.is_empty());
+
+        // 2. Normal (non-background) boot when tray is unavailable: preserves auto-opening Control Sheet!
+        let mut normal_app = sample_test_app();
+        normal_app.start_in_background = false;
+        normal_app.tray_available = false;
+        let _ = normal_app.update(Message::BootCompleted {
+            tray_available: false,
+            tray_handle: None,
+        });
+        assert!(
+            normal_app.has_inspector_window(),
+            "normal launch without tray must preserve auto-opening Control Sheet"
+        );
+        assert!(!normal_app.tray_retry_active);
+
+        // 3. Autostart async state machine (busy -> ok / busy -> err) without touching ~/.config/autostart
+        let mut app = sample_test_app();
+        assert!(!app.autostart_enabled);
+        assert!(!app.autostart_busy);
+        assert!(app.autostart_error.is_none());
+
+        let _ = app.update(Message::SetAutostart(true));
+        assert!(app.autostart_busy);
+        assert!(app.autostart_error.is_none());
+
+        let _ = app.update(Message::AutostartUpdated(Ok(AutostartState {
+            enabled: true,
+            backend: throwbeam_linux::AutostartBackend::XdgDesktopFile,
+        })));
+        assert!(!app.autostart_busy);
+        assert!(app.autostart_enabled);
+        assert!(app.autostart_error.is_none());
+
+        let _ = app.update(Message::Tray(TrayCommand::SetAutostart(false)));
+        assert!(app.autostart_busy);
+        let _ = app.update(Message::AutostartUpdated(Err(
+            "Desktop portal denied permission".to_string(),
+        )));
+        assert!(!app.autostart_busy);
+        assert!(
+            app.autostart_enabled,
+            "failed toggle must preserve previous confirmed autostart_enabled state"
+        );
+        assert_eq!(
+            app.autostart_error.as_deref(),
+            Some("Desktop portal denied permission")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_retry_attach_tray_with_succeeds_cancels_and_exhausts() {
+        // 1. Succeeds on the 3rd attempt (simulating GNOME Shell AppIndicator loading after login)
+        let (_quit_tx, quit_rx) = tokio::sync::watch::channel(false);
+        let mut checks = 0usize;
+        let mut spawns = 0usize;
+        let attached = retry_attach_tray_with(
+            Duration::from_millis(1),
+            10,
+            quit_rx,
+            || {
+                checks += 1;
+                let ready = checks >= 3;
+                async move { ready }
+            },
+            || {
+                spawns += 1;
+                async move { Ok::<u32, String>(42) }
+            },
+        )
+        .await;
+        assert_eq!(attached, Some(42));
+        assert_eq!(checks, 3);
+        assert_eq!(spawns, 1);
+
+        // 2. Stops promptly when quit signal fires
+        let (quit_tx2, quit_rx2) = tokio::sync::watch::channel(false);
+        let _ = quit_tx2.send(true);
+        let mut checks2 = 0usize;
+        let cancelled = retry_attach_tray_with(
+            Duration::from_secs(60),
+            30,
+            quit_rx2,
+            || {
+                checks2 += 1;
+                async { true }
+            },
+            || async { Ok::<u32, String>(99) },
+        )
+        .await;
+        assert_eq!(cancelled, None);
+        assert_eq!(checks2, 0);
+
+        // 3. Exhausts cleanly after max_attempts when StatusNotifierWatcher never appears
+        let (_quit_tx3, quit_rx3) = tokio::sync::watch::channel(false);
+        let mut checks3 = 0usize;
+        let exhausted = retry_attach_tray_with(
+            Duration::from_millis(1),
+            4,
+            quit_rx3,
+            || {
+                checks3 += 1;
+                async { false }
+            },
+            || async { Ok::<u32, String>(1) },
+        )
+        .await;
+        assert_eq!(exhausted, None);
+        assert_eq!(checks3, 4);
     }
 
     #[test]
