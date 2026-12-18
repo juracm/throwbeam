@@ -654,7 +654,6 @@ impl NtpTimingUdpLoop {
                                         false
                                     };
                                     if matched_probe {
-                                        resp_recv_bg.fetch_add(1, Ordering::AcqRel);
                                         let t4 = clock_bg.now_ntp_compact();
                                         let sample = compute_ntp_sample(
                                             pkt.originate_ntp,
@@ -664,6 +663,7 @@ impl NtpTimingUdpLoop {
                                         );
                                         *sample_bg.lock().unwrap_or_else(|e| e.into_inner()) =
                                             Some(sample);
+                                        resp_recv_bg.fetch_add(1, Ordering::AcqRel);
                                     }
                                 }
                             }
@@ -902,9 +902,9 @@ mod tests {
         assert_eq!(resp.sequence, 0x0009);
         assert_eq!(resp.originate_ntp, 0xE800_0010_0000_1234);
         assert!(resp.transmit_ntp > resp.receive_ntp);
-        assert_eq!(loop_hdl.responses_sent(), 1);
 
         loop_hdl.stop();
+        assert_eq!(loop_hdl.responses_sent(), 1);
     }
 
     #[test]
@@ -1082,13 +1082,19 @@ mod tests {
 
         // Stop the loop, then verify the underlying open file description is genuinely blocking
         // with its 50 ms read timeout (would return < 1 ms if O_NONBLOCK were still set).
+        // Drain a single 1-byte stop() wakeup poke if the loop thread exited before reading it.
         loop_hdl.stop();
         let mut drain_buf = [0u8; 32];
-        let started = Instant::now();
-        let err = verify_sock
-            .recv_from(&mut drain_buf)
-            .expect_err("idle blocking socket must time out");
-        let elapsed = started.elapsed();
+        let (err, elapsed) = loop {
+            let started = Instant::now();
+            match verify_sock.recv_from(&mut drain_buf) {
+                Ok((1, _)) => continue,
+                Ok((n, src)) => {
+                    panic!("unexpected {n}-byte datagram from {src} on idle socket")
+                }
+                Err(err) => break (err, started.elapsed()),
+            }
+        };
         assert!(
             err.kind() == std::io::ErrorKind::WouldBlock
                 || err.kind() == std::io::ErrorKind::TimedOut,
@@ -1194,11 +1200,16 @@ mod tests {
             let _ = authorized_peer.send_to(&req, target);
         }
         let mut received = 0usize;
-        while authorized_peer.recv_from(&mut rx).is_ok() {
-            received += 1;
+        while let Ok((n, _)) = authorized_peer.recv_from(&mut rx) {
+            if NtpTimingPacket::unpack(&rx[..n]).is_ok_and(NtpTimingPacket::is_response) {
+                received += 1;
+            }
         }
-        assert!(received >= 1 && received <= MAX_NTP_RESPONSES_PER_SEC as usize);
-        assert!(loop_hdl.responses_sent() <= u64::from(MAX_NTP_RESPONSES_PER_SEC));
         loop_hdl.stop();
+        assert!(received >= 1 && received <= MAX_NTP_RESPONSES_PER_SEC as usize);
+        assert!(
+            loop_hdl.responses_sent() >= received as u64
+                && loop_hdl.responses_sent() <= u64::from(MAX_NTP_RESPONSES_PER_SEC)
+        );
     }
 }
