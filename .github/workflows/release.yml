@@ -385,14 +385,18 @@ jobs:
 
           ## 🐧 Install on Ubuntu 24.04 – 26.10 (\`amd64\` & \`arm64\`)
 
-          Native packages for **Intel/AMD (\`amd64\`)** and **ARM64 Linux laptops (\`arm64\`, e.g., Snapdragon X / Asahi)** — includes both the desktop app (\`throwbeam-gui\`) and command-line tool (\`throwbeam-cli\`):
+          Native packages for **Intel/AMD (\`amd64\`)** and **ARM64 Linux laptops (\`arm64\`, e.g., Snapdragon X / Asahi, experimental)** — includes both the desktop app (\`throwbeam-gui\`) and command-line tool (\`throwbeam-cli\`):
+
+          **Intel / AMD (\`amd64\`):**
 
           \`\`\`bash
-          # Intel / AMD (amd64)
           curl -fsSLO ${BASE_URL}/${DEB_AMD64}
           sudo apt install ./${DEB_AMD64}
+          \`\`\`
 
-          # ARM64 Linux laptops (e.g., Snapdragon X / Asahi)
+          **ARM64 (\`arm64\` — e.g., Snapdragon X / Asahi, experimental):**
+
+          \`\`\`bash
           curl -fsSLO ${BASE_URL}/${DEB_ARM64}
           sudo apt install ./${DEB_ARM64}
           \`\`\`
@@ -404,15 +408,18 @@ jobs:
 
           Self-contained Flatpak bundles for **Fedora, Fedora Asahi Remix (Apple Silicon — experimental), Arch Linux, Linux Mint, SteamOS, openSUSE, and Ubuntu** — includes both the desktop app and \`throwbeam-cli\`:
 
-          \`\`\`bash
-          # One-time setup: add Flathub remote for the Freedesktop 25.08 runtime
-          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          **Intel / AMD (\`x86_64\`):**
 
-          # Intel / AMD (x86_64)
+          \`\`\`bash
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           curl -fsSLO ${BASE_URL}/${FLATPAK_X86_64}
           flatpak install --user --bundle ./${FLATPAK_X86_64}
+          \`\`\`
 
-          # ARM64 (aarch64 — e.g., Fedora Asahi Remix / Snapdragon X)
+          **ARM64 (\`aarch64\` — e.g., Fedora Asahi Remix, experimental / Snapdragon X):**
+
+          \`\`\`bash
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           curl -fsSLO ${BASE_URL}/${FLATPAK_AARCH64}
           flatpak install --user --bundle ./${FLATPAK_AARCH64}
           \`\`\`

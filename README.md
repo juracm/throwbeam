@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://throwbeam.com"><img src="https://img.shields.io/badge/website-throwbeam.com-0A84FF?style=flat-square" alt="Website: throwbeam.com" /></a>
-    <a href="https://github.com/juracm/throwbeam/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/release-v0.2.1%20.deb%20%E2%80%A2%20Flatpak-2EA44F?style=flat-square" alt="Latest Release: v0.2.1 .deb • Flatpak" /></a>
+    <a href="https://github.com/juracm/throwbeam/releases/tag/v0.2.2"><img src="https://img.shields.io/badge/release-v0.2.2%20.deb%20%E2%80%A2%20Flatpak-2EA44F?style=flat-square" alt="Latest Release: v0.2.2 .deb • Flatpak" /></a>
     <a href="https://github.com/juracm/throwbeam/actions/workflows/ci.yml"><img src="https://github.com/juracm/throwbeam/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-0A84FF?style=flat-square" alt="License: GPL-3.0-or-later" /></a>
     <a href="#-features"><img src="https://img.shields.io/badge/platform-Wayland%20%E2%80%A2%20PipeWire%20%E2%80%A2%20Rust-4B5563?style=flat-square" alt="Platform: Wayland • PipeWire • Rust" /></a>
@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://throwbeam.com">Website</a> &middot;
-    <a href="https://github.com/juracm/throwbeam/releases/tag/v0.2.1">Download</a> &middot;
+    <a href="https://github.com/juracm/throwbeam/releases/tag/v0.2.2">Download</a> &middot;
     <a href="#-demo">Demo</a> &middot;
     <a href="#-screenshots">Screenshots</a> &middot;
     <a href="#-install">Install</a> &middot;
@@ -64,10 +64,10 @@ I use an Ubuntu laptop every day, and it always annoyed me having to grab a MacB
 <table>
   <tr>
     <td align="center" valign="top" width="50%">
-      <img src="assets/screenshots/diagnostics-drawer.png" alt="ThrowBeam Stream Diagnostics drawer showing VA-API pipeline, live adaptive bitrate, NTP/PTP clock sync, and Wi-Fi signal" width="340" />
+      <img src="assets/screenshots/diagnostics-drawer.png" alt="ThrowBeam Stream Diagnostics drawer showing VA-API pipeline, live adaptive bitrate, NTP/PTP clock sync, Wi-Fi signal, and Start at Login toggle" width="340" />
       <br />
       <strong>Stream Diagnostics</strong><br />
-      <sub>VA-API pipeline, live ABR bitrate &amp; NTP/PTP sync</sub>
+      <sub>VA-API pipeline, live ABR bitrate, NTP/PTP sync &amp; Start at Login</sub>
     </td>
     <td align="center" valign="top" width="50%">
       <img src="assets/screenshots/pin-modal.png" alt="ThrowBeam 4-digit PIN pairing dialog for Living Room" width="340" />
@@ -85,7 +85,7 @@ I use an Ubuntu laptop every day, and it always annoyed me having to grab a MacB
 - **Automatic discovery, PIN pairing & broader TV compatibility:** Finds Apple TVs, compatible AirPlay 2 smart TVs (Samsung, LG, Roku, Sony), and AirPlay 2 speakers on your local network automatically, supports direct IP connections, handles 4-digit PIN pairing, and uses pure-Rust unprivileged NTP clock sync by default with automatic PTP/NTP fallback.
 - **Adaptive bitrate & quality presets (`Auto`, `1080p60`, `1080p30`, `720p60`):** Uses Intel and AMD VA-API hardware encoding when available (with automatic OpenH264 or `libx264` software fallback) and adjusts video bitrate live mid-stream as Wi-Fi conditions change.
 - **Live mode switching, volume & diagnostics:** Switch modes without disconnecting, control TV or speaker volume directly from the Control Sheet, and inspect live bitrate, adaptation state, and clock sync (`NTP` / `PTP`) in Stream Diagnostics.
-- **Lightweight top-bar tray + CLI:** Sits quietly in your system tray when idle, paired with `throwbeam-cli` for terminal use and automation.
+- **Lightweight top-bar tray, Start at Login & CLI:** Sits quietly in your system tray when idle with an optional **Start at Login** toggle (in the tray menu and Control Sheet drawer, supporting `--background` via XDG autostart or Flatpak's Background portal), paired with `throwbeam-cli` for terminal use and automation.
 - **8 languages built in:** Automatically matches your system language (English, Español, Français, Deutsch, Português, Italiano, 简体中文, 日本語) with live switching from the tray menu or `--lang`.
 - **Open-source Rust & zero telemetry:** Written in Rust under `GPL-3.0-or-later` with zero telemetry, no accounts, and privacy-scrubbed diagnostic reports.
 
@@ -93,19 +93,23 @@ I use an Ubuntu laptop every day, and it always annoyed me having to grab a MacB
 
 ### Ubuntu 24.04–26.10 (`.deb`, `amd64` & `arm64`)
 
-Native packages are available for **Intel/AMD (`amd64`)** and **ARM64 (`arm64`, e.g., Snapdragon X / Asahi, experimental)** from the [v0.2.1 release](https://github.com/juracm/throwbeam/releases/tag/v0.2.1) and include both `throwbeam-gui` and `throwbeam-cli`:
+Native packages are available for **Intel/AMD (`amd64`)** and **ARM64 (`arm64`, e.g., Snapdragon X / Asahi, experimental)** from the [v0.2.2 release](https://github.com/juracm/throwbeam/releases/tag/v0.2.2) and include both `throwbeam-gui` and `throwbeam-cli`:
+
+**Intel / AMD (`amd64`):**
 
 ```bash
-# Intel / AMD (amd64)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.1/throwbeam_0.2.1_amd64.deb
-sudo apt install ./throwbeam_0.2.1_amd64.deb
-
-# ARM64 Linux laptops (e.g., Snapdragon X / Asahi, experimental)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.1/throwbeam_0.2.1_arm64.deb
-sudo apt install ./throwbeam_0.2.1_arm64.deb
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.2/throwbeam_0.2.2_amd64.deb
+sudo apt install ./throwbeam_0.2.2_amd64.deb
 ```
 
-Verify checksums with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.2.1/SHA256SUMS.txt) on the [v0.2.1 release page](https://github.com/juracm/throwbeam/releases/tag/v0.2.1).
+**ARM64 (`arm64` — e.g., Snapdragon X / Asahi, experimental):**
+
+```bash
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.2/throwbeam_0.2.2_arm64.deb
+sudo apt install ./throwbeam_0.2.2_arm64.deb
+```
+
+Verify checksums with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.2.2/SHA256SUMS.txt) on the [v0.2.2 release page](https://github.com/juracm/throwbeam/releases/tag/v0.2.2).
 
 > [!TIP]
 > Built on Ubuntu 24.04 LTS and compatible through Ubuntu 26.10. On ARM64 devices without hardware VA-API encoding, install `libopenh264-8` (`sudo apt install libopenh264-8`) or system `libx264` for automatic software fallback. On GNOME, the AppIndicator extension shows the top-bar icon; without it, launching ThrowBeam opens the Control Sheet directly.
@@ -114,17 +118,20 @@ Verify checksums with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/relea
 
 Self-contained Flatpak bundles work across **Fedora, Fedora Asahi Remix (experimental), Arch Linux, Linux Mint, SteamOS, openSUSE, and Ubuntu**, and include both the desktop app and `throwbeam-cli`:
 
+**Intel / AMD (`x86_64`):**
+
 ```bash
-# One-time setup: add Flathub remote for the Freedesktop 25.08 runtime
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.2/throwbeam_0.2.2_x86_64.flatpak
+flatpak install --user --bundle ./throwbeam_0.2.2_x86_64.flatpak
+```
 
-# Intel / AMD (x86_64)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.1/throwbeam_0.2.1_x86_64.flatpak
-flatpak install --user --bundle ./throwbeam_0.2.1_x86_64.flatpak
+**ARM64 (`aarch64` — e.g., Fedora Asahi Remix, experimental / Snapdragon X):**
 
-# ARM64 (aarch64, e.g., Fedora Asahi Remix (experimental) / Snapdragon X)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.1/throwbeam_0.2.1_aarch64.flatpak
-flatpak install --user --bundle ./throwbeam_0.2.1_aarch64.flatpak
+```bash
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.2/throwbeam_0.2.2_aarch64.flatpak
+flatpak install --user --bundle ./throwbeam_0.2.2_aarch64.flatpak
 ```
 
 > [!TIP]
@@ -137,7 +144,7 @@ flatpak run com.throwbeam.ThrowBeam --inspector
 flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam doctor
 ```
 
-Verify checksums with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.2.1/SHA256SUMS.txt) on the [v0.2.1 release page](https://github.com/juracm/throwbeam/releases/tag/v0.2.1).
+Verify checksums with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.2.2/SHA256SUMS.txt) on the [v0.2.2 release page](https://github.com/juracm/throwbeam/releases/tag/v0.2.2).
 
 <details>
 <summary><strong>Build from Source (Ubuntu, Fedora, Arch)</strong></summary>
@@ -156,7 +163,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md#development-setup) for Linux build library
 
 ## 🎯 Quick Usage
 
-**Desktop App:** Launch **ThrowBeam** from your application menu (or run `throwbeam-gui`) to place the icon in your top bar. Click the tray icon (or run `throwbeam-gui --inspector`) to open the Control Sheet, pick a TV or speaker, and start casting.
+**Desktop App:** Launch **ThrowBeam** from your application menu (or run `throwbeam-gui`) to place the icon in your top bar. Click the tray icon (or run `throwbeam-gui --inspector`) to open the Control Sheet, pick a TV or speaker, and start casting. Enable **Start at Login** from the tray menu or Control Sheet drawer (or launch `throwbeam-gui --background`) to start quietly in the top bar whenever you log in.
 
 **Command Line (`throwbeam-cli`):**
 

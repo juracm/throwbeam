@@ -4,7 +4,23 @@ This directory contains the Flatpak manifest (`com.throwbeam.ThrowBeam.yml`) and
 
 ## Installing a `.flatpak` Bundle
 
-For end-user installation instructions, prebuilt `x86_64` and `aarch64` `.flatpak` bundles (including Fedora Asahi Remix (experimental) `codecs-extra` support), and `SHA256SUMS.txt` verification, see the [Flatpak Install section in README.md](../../README.md#-install).
+Prebuilt `x86_64` and `aarch64` `.flatpak` bundles (including Fedora Asahi Remix (experimental) `codecs-extra` support) are published on the [v0.2.2 release page](https://github.com/juracm/throwbeam/releases/tag/v0.2.2) alongside [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.2.2/SHA256SUMS.txt) (see also the [Install section in README.md](../../README.md#-install)):
+
+**Intel / AMD (`x86_64`):**
+
+```bash
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.2/throwbeam_0.2.2_x86_64.flatpak
+flatpak install --user --bundle ./throwbeam_0.2.2_x86_64.flatpak
+```
+
+**ARM64 (`aarch64` — e.g., Fedora Asahi Remix, experimental / Snapdragon X):**
+
+```bash
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.2/throwbeam_0.2.2_aarch64.flatpak
+flatpak install --user --bundle ./throwbeam_0.2.2_aarch64.flatpak
+```
 
 Quick launch commands inside the sandbox:
 
@@ -36,7 +52,7 @@ flatpak-builder \
 
 flatpak build-bundle \
   --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
-  repo throwbeam_0.2.1_x86_64.flatpak com.throwbeam.ThrowBeam
+  repo throwbeam_0.2.2_x86_64.flatpak com.throwbeam.ThrowBeam
 ```
 
 ## Regenerating `cargo-sources.json`
@@ -71,7 +87,7 @@ Follow these steps when publishing `com.throwbeam.ThrowBeam` to `flathub/flathub
    sources:
      - type: git
        url: https://github.com/juracm/throwbeam.git
-       tag: v0.2.1
-       commit: <v0.2.1-tag-commit-sha>
+       tag: v0.2.2
+       commit: <v0.2.2-tag-commit-sha>
      - cargo-sources.json
    ```

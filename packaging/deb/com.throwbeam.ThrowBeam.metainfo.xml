@@ -63,7 +63,7 @@
       <image type="source" width="476" height="680">https://raw.githubusercontent.com/juracm/throwbeam/main/assets/screenshots/control-sheet-idle.png</image>
     </screenshot>
     <screenshot>
-      <caption>Stream Diagnostics showing hardware encoding, adaptive bitrate, and NTP sync</caption>
+      <caption>Stream Diagnostics with hardware encoding, ABR, NTP sync, and Start at Login</caption>
       <image type="source" width="476" height="990">https://raw.githubusercontent.com/juracm/throwbeam/main/assets/screenshots/diagnostics-drawer.png</image>
     </screenshot>
     <screenshot>
@@ -73,6 +73,16 @@
   </screenshots>
 
   <releases>
+    <release version="0.2.2" date="2026-12-18">
+      <description>
+        <p>Adds optional Start at Login in the background across native and Flatpak installs, maximizes top-bar system tray icon visibility, and splits per-architecture install instructions.</p>
+        <ul>
+          <li>Added Start at Login in background (--background / --tray with 60 s early-login StatusNotifierWatcher wait, native XDG autostart, Flatpak Background portal via ashpd, and toggles in the tray menu and Control Sheet drawer across all 8 languages)</li>
+          <li>Maximized top-bar system tray icon visibility with a 96% full-bleed silhouette, bolder 16–24 px stroke weight, pure white idle silhouette, glowing electric sky-cyan active beam, and updated Refresh Receivers tray label across all 8 languages</li>
+          <li>Split Intel/AMD (amd64/x86_64) and ARM64 (arm64/aarch64) install commands into separate copyable blocks across throwbeam.com, README, Flatpak docs, and GitHub Release notes</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.1" date="2026-12-18">
       <description>
         <p>Visual polish and copy continuity patch release unifying the ThrowBeam logo across tray, window, and Control Sheet states and refining receiver copy across all 8 languages.</p>

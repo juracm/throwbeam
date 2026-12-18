@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-18
+
+### Added
+- **Start at Login in Background (`throwbeam-linux`, `throwbeam-gui`):**
+  - Added `--background` / `--tray` startup mode with a bounded 60 s early-login `StatusNotifierWatcher` wait while keeping single-instance activation active (`$XDG_RUNTIME_DIR/throwbeam/gui.sock`), without auto-opening the Control Sheet during desktop login.
+  - Added cross-packaging Linux autostart management supporting both native XDG desktop autostart (`~/.config/autostart/com.throwbeam.ThrowBeam.desktop`) and sandboxed Flatpak `org.freedesktop.portal.Background` via `ashpd`.
+  - Added **Start at Login** controls in both the top-bar tray menu (checkmark toggle) and the Control Sheet expandable drawer, localized across all 8 built-in languages.
+
+### Changed
+- **Maximized Top-Bar Tray Icon & Tray Copy (`throwbeam-gui`):**
+  - Enlarged the top-bar system tray icon to a 96% full-bleed ThrowBeam silhouette with bolder 16–24 px optical stroke weight, pure `#FFFFFF` idle silhouette, and `#FFFFFF` bezel with a glowing electric sky-cyan beam while casting.
+  - Updated the tray refresh action label to `"Refresh Receivers"` across all 8 languages for continuity with TV and speaker discovery.
+- **Per-Architecture Copyable Install Blocks (`site/`, `README.md`, `packaging/flatpak/README.md`, `.github/workflows/release.yml`):**
+  - Split Intel/AMD (`amd64` / `x86_64`) and ARM64 (`arm64` / `aarch64`) install commands into separate copyable blocks across `throwbeam.com`, `README.md`, Flatpak documentation, and generated GitHub Release notes so copying an install block never runs both architectures.
+- **Refreshed Release Assets & Metadata (`assets/`, `site/`, `packaging/`):**
+  - Refreshed `diagnostics-drawer.png` (showing the `Start at Login` drawer toggle), `social-preview.png` (`v0.2.2`), website cache-busters, manpages, and AppStream metadata.
+
 ## [0.2.1] - 2026-12-18
 
 ### Changed
@@ -107,7 +124,8 @@ Initial open-source release (`GPL-3.0-or-later`, `Copyright (c) 2026 juracm`, MS
 - **Website, Branding & Community Metadata:**
   - Self-hosted zero-dependency `throwbeam.com` landing page (`site/` + `.github/workflows/pages.yml`), 1280×640 Open Graph / social preview banner (`assets/social-preview.png`), refreshed Control Sheet screenshots (`assets/screenshots/`), and GitHub Sponsors configuration (`.github/FUNDING.yml`).
 
-[Unreleased]: https://github.com/juracm/throwbeam/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/juracm/throwbeam/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/juracm/throwbeam/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/juracm/throwbeam/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/juracm/throwbeam/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/juracm/throwbeam/compare/v0.1.0...v0.1.1

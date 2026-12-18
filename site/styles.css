@@ -941,6 +941,7 @@ pre code {
 
 .copy-btn {
   appearance: none;
+  flex-shrink: 0;
   background: var(--surface-elevated);
   color: var(--text);
   border: 1px solid var(--border-strong);
