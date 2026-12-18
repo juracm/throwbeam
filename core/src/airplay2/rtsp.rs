@@ -244,6 +244,7 @@ pub struct AudioSessionParams {
     pub local_control_port: u16,
     pub audio_key: [u8; 32],
     pub audio_format: RealtimeAudioFormat,
+    pub redundant_audio: bool,
     pub local_control_socket: Option<UdpSocket>,
 }
 
@@ -255,6 +256,7 @@ impl fmt::Debug for AudioSessionParams {
             .field("local_control_port", &self.local_control_port)
             .field("audio_key", &"[REDACTED]")
             .field("audio_format", &self.audio_format)
+            .field("redundant_audio", &self.redundant_audio)
             .field(
                 "has_local_control_socket",
                 &self.local_control_socket.is_some(),
@@ -353,7 +355,7 @@ impl<S: Read + Write> RtspSessionManager<S> {
         let video_conn_id = random_positive_u64()?;
         let session_uuid = generate_uuid_v4()?;
         let clock = Arc::new(TimingClock::new(0, 0));
-        clock.set_sender_master(false);
+        clock.set_sender_master(true);
 
         Ok(Self {
             client,
@@ -367,8 +369,8 @@ impl<S: Read + Write> RtspSessionManager<S> {
             video_conn_id,
             clock,
             stream_mode: SessionStreamMode::VideoAndAudio,
-            timing_preference: TimingProtocolPreference::PtpWithNtpFallback,
-            negotiated_protocol_ptp: true,
+            timing_preference: TimingProtocolPreference::NtpWithPtpFallback,
+            negotiated_protocol_ptp: false,
             timing_protocol_negotiated: None,
             timing_fallback_reason: None,
             timing_responder: None,
@@ -439,8 +441,8 @@ impl<S: Read + Write> RtspSessionManager<S> {
         Ok(())
     }
 
-    /// Configures the Phase 1 Control `SETUP` timing protocol preference (outbound-only `"PTP"`
-    /// primary with automatic `"NTP"` fallback by default).
+    /// Configures the Phase 1 Control `SETUP` timing protocol preference (`"NTP"` primary with
+    /// automatic `"PTP"` fallback by default).
     pub fn set_timing_preference(&mut self, pref: TimingProtocolPreference) {
         self.timing_preference = pref;
         let use_ptp = matches!(
@@ -586,6 +588,7 @@ impl<S: Read + Write> RtspSessionManager<S> {
         };
 
         let mut negotiated: Option<(bool, RtspResponse, Duration)> = None;
+        let mut implicit_ntp_fallback: Option<(RtspResponse, Duration)> = None;
         let mut last_status = 500u16;
         let mut ptp_rejected_status: Option<u16> = None;
 
@@ -629,17 +632,61 @@ impl<S: Read + Write> RtspSessionManager<S> {
             let rtt = tx_inst.elapsed();
             last_status = resp.status_code;
             if resp.status_code == 200 {
+                // If the receiver returned 200 OK to our PTP Phase 1 SETUP but implicitly
+                // downgraded the session to NTP, bind our local `timingPort` and re-send a clean
+                // Phase 1 NTP SETUP (falling back to the initial 200 OK if a quirky receiver
+                // rejects duplicate Phase 1 SETUP) so the receiver knows our `timingPort` and
+                // calibrates via `0xD2 -> 0xD3` instead of running half-NTP!
+                let mut implicit_downgrade = false;
+                if use_ptp && !resp.body.is_empty() {
+                    if let Ok(parsed) = parse_bplist(&resp.body) {
+                        if let Some(dict) = parsed.as_dict() {
+                            let tp = parse_optional_port_u16(
+                                dict,
+                                "timingPort",
+                                "Phase 1 Control SETUP",
+                            )?
+                            .unwrap_or(0);
+                            let resp_timing_proto = dict
+                                .get("timingProtocol")
+                                .and_then(BplistValue::as_str)
+                                .map(str::trim);
+                            implicit_downgrade = is_receiver_forced_ntp_downgrade(
+                                true,
+                                self.timing_preference,
+                                resp_timing_proto,
+                                tp,
+                                dict.contains_key("timingPeerInfo"),
+                                dict.contains_key("timingPeerList"),
+                            );
+                        }
+                    }
+                }
+                if implicit_downgrade {
+                    ptp_rejected_status = Some(200);
+                    self.timing_fallback_reason =
+                        Some(TimingFallbackReason::ReceiverRejectedPtpSetup { status: 200 });
+                    implicit_ntp_fallback = Some((resp, rtt));
+                    continue;
+                }
                 negotiated = Some((use_ptp, resp, rtt));
                 break;
             }
             if use_ptp {
                 ptp_rejected_status = Some(resp.status_code);
+            } else if implicit_ntp_fallback.is_some() {
+                // Quirky receiver rejected duplicate Phase 1 NTP SETUP after an implicit 200 OK
+                // downgrade: keep our newly bound `timing_responder` alive and fall back to the
+                // initial 200 OK response (still sending the outbound `0xD2` hole-punch below).
+                break;
             } else if let Some(mut responder) = self.timing_responder.take() {
                 responder.stop();
             }
         }
 
-        let Some((mut use_ptp, resp, rtt)) = negotiated else {
+        let Some((mut use_ptp, resp, rtt)) =
+            negotiated.or_else(|| implicit_ntp_fallback.map(|(resp, rtt)| (false, resp, rtt)))
+        else {
             return Err(CoreError::RtspStatus {
                 status: last_status,
                 message: describe_rtsp_failure("Phase 1 Control SETUP", last_status),
@@ -795,7 +842,7 @@ impl<S: Read + Write> RtspSessionManager<S> {
         // Final minimal fallback omitting `redundantAudio` for quirky third-party TVs/speakers.
         attempts.push((RealtimeAudioFormat::Alac44kHz16BitStereo, false, false));
 
-        let mut negotiated_opt: Option<(RealtimeAudioFormat, RtspResponse, Duration)> = None;
+        let mut negotiated_opt: Option<(RealtimeAudioFormat, bool, RtspResponse, Duration)> = None;
         let mut last_status = 500u16;
         for (attempt_idx, (fmt, use_feature_59, include_redundant_audio)) in
             attempts.into_iter().enumerate()
@@ -825,12 +872,12 @@ impl<S: Read + Write> RtspSessionManager<S> {
             let rtt = tx_inst.elapsed();
             last_status = resp.status_code;
             if resp.status_code == 200 {
-                negotiated_opt = Some((fmt, resp, rtt));
+                negotiated_opt = Some((fmt, include_redundant_audio, resp, rtt));
                 break;
             }
         }
 
-        let Some((negotiated_format, resp, rtt)) = negotiated_opt else {
+        let Some((negotiated_format, redundant_audio, resp, rtt)) = negotiated_opt else {
             return Err(CoreError::RtspStatus {
                 status: last_status,
                 message: describe_rtsp_failure("Phase 2 Audio SETUP", last_status),
@@ -850,6 +897,7 @@ impl<S: Read + Write> RtspSessionManager<S> {
             local_control_port: local_ctrl_port,
             audio_key,
             audio_format: negotiated_format,
+            redundant_audio,
             local_control_socket: Some(local_socket),
         });
         Ok(())
@@ -1490,6 +1538,7 @@ pub struct SansIoAudioParams {
     pub local_control_port: u16,
     pub audio_key: [u8; 32],
     pub audio_format: RealtimeAudioFormat,
+    pub redundant_audio: bool,
 }
 
 impl fmt::Debug for SansIoAudioParams {
@@ -1500,6 +1549,7 @@ impl fmt::Debug for SansIoAudioParams {
             .field("local_control_port", &self.local_control_port)
             .field("audio_key", &"[REDACTED]")
             .field("audio_format", &self.audio_format)
+            .field("redundant_audio", &self.redundant_audio)
             .finish()
     }
 }
@@ -1757,8 +1807,8 @@ impl RtspSignalingMachine {
         })
     }
 
-    /// Configures the Phase 1 Control `SETUP` timing protocol preference (outbound-only `"PTP"`
-    /// primary with automatic `"NTP"` fallback on non-PTP or PTP-rejecting receivers by default).
+    /// Configures the Phase 1 Control `SETUP` timing protocol preference (`"NTP"` primary with
+    /// dedicated `ChannelId::TimingUdp` `"timingPort"` bind and automatic `"PTP"` fallback).
     pub fn set_timing_preference(&mut self, pref: TimingProtocolPreference) {
         self.timing_preference = pref;
         let initial_ptp = self.initial_use_ptp();
@@ -2476,6 +2526,41 @@ impl RtspSignalingMachine {
                             return Ok(());
                         }
                     }
+                    if !protocol_ptp
+                        && self.phase1_fallback_attempted
+                        && self.timing_fallback_reason
+                            == Some(TimingFallbackReason::ReceiverRejectedPtpSetup { status: 200 })
+                    {
+                        // A receiver that already accepted Phase 1 with an implicit 200 OK NTP
+                        // downgrade rejected our follow-up Phase 1 NTP re-SETUP: keep the bound
+                        // `TimingUdp` socket and initial `eventPort`/`remote_timing_port`, emit
+                        // an outbound `0xD2` hole-punch when `remote_timing_port > 0`, and proceed.
+                        self.negotiated_protocol_ptp = false;
+                        self.timing_protocol_negotiated = Some(TimingProtocol::Ntp);
+                        self.clock.set_sender_master(true);
+                        if self.local_timing_port > 0 && self.remote_timing_port > 0 {
+                            let tx_now_ns = self.last_now_ns.unwrap_or(now_ns);
+                            let punch =
+                                pack_ntp_timing_request(self.clock.now_ntp_compact_at(tx_now_ns));
+                            self.out_queue.push_back(ProtocolOutput::SendUdp {
+                                channel: ChannelId::TimingUdp,
+                                port: self.remote_timing_port,
+                                bytes: punch.to_vec(),
+                            });
+                        }
+                        if self.event_port > 0 {
+                            self.out_queue.push_back(ProtocolOutput::ConnectTcp {
+                                channel: ChannelId::EventTcp,
+                                port: self.event_port,
+                            });
+                        }
+                        self.out_queue.push_back(ProtocolOutput::BindUdp {
+                            channel: ChannelId::AudioControlUdp,
+                        });
+                        self.state = RtspSignalingState::WaitingAudioControlUdpBind;
+                        self.clear_handshake_deadline();
+                        return Ok(());
+                    }
                     if self.local_timing_port > 0 {
                         self.out_queue.push_back(ProtocolOutput::CloseChannel {
                             channel: ChannelId::TimingUdp,
@@ -2494,6 +2579,7 @@ impl RtspSignalingMachine {
 
                 let mut clock_id = 0u64;
                 let mut peer_list_non_empty = false;
+                let mut receiver_forced_ntp_downgrade = false;
                 if !resp.body.is_empty() {
                     let parsed = parse_bplist(&resp.body)?;
                     if let Some(dict) = parsed.as_dict() {
@@ -2526,6 +2612,7 @@ impl RtspSignalingMachine {
                             has_ptp_peer_list,
                         );
                         if receiver_forced_ntp {
+                            receiver_forced_ntp_downgrade = true;
                             effective_ptp = false;
                             self.timing_fallback_reason =
                                 Some(TimingFallbackReason::ReceiverRejectedPtpSetup {
@@ -2561,6 +2648,26 @@ impl RtspSignalingMachine {
                             }
                         }
                     }
+                }
+
+                // Receiver accepted Phase 1 PTP with 200 OK but implicitly downgraded timing to
+                // NTP while our `local_timing_port == 0` (Phase 1 never advertised a sender
+                // `timingPort`): bind `TimingUdp` and re-send Phase 1 `"NTP"` carrying our bound
+                // `timingPort` so the receiver performs full `0xD2 -> 0xD3` clock calibration
+                // instead of running uncalibrated half-NTP!
+                if receiver_forced_ntp_downgrade
+                    && !self.phase1_fallback_attempted
+                    && self.local_timing_port == 0
+                {
+                    self.phase1_fallback_attempted = true;
+                    self.negotiated_protocol_ptp = false;
+                    self.clock.set_sender_master(true);
+                    self.out_queue.push_back(ProtocolOutput::BindUdp {
+                        channel: ChannelId::TimingUdp,
+                    });
+                    self.state = RtspSignalingState::WaitingTimingUdpBind { is_fallback: true };
+                    self.clear_handshake_deadline();
+                    return Ok(());
                 }
 
                 self.negotiated_protocol_ptp = effective_ptp;
@@ -2705,6 +2812,7 @@ impl RtspSignalingMachine {
                     local_control_port: local_ctrl_port,
                     audio_key,
                     audio_format,
+                    redundant_audio: !self.audio_setup_omitted_redundant,
                 });
 
                 if self.stream_mode.includes_video() {
@@ -4544,6 +4652,7 @@ mod tests {
             local_control_port: 5002,
             audio_key: [0xDE; 32],
             audio_format: RealtimeAudioFormat::Alac48kHz16BitStereo,
+            redundant_audio: true,
             local_control_socket: None,
         };
         let ap_dbg = format!("{ap:?}");
@@ -4566,6 +4675,7 @@ mod tests {
             local_control_port: 5002,
             audio_key: [0xEF; 32],
             audio_format: RealtimeAudioFormat::Alac48kHz16BitStereo,
+            redundant_audio: true,
         };
         let sap_dbg = format!("{sap:?}");
         assert!(sap_dbg.contains("[REDACTED]") && !sap_dbg.contains("239"));
@@ -4580,5 +4690,252 @@ mod tests {
             }
         );
         assert!(state_dbg.contains("[REDACTED]") && !state_dbg.contains("206"));
+    }
+
+    #[test]
+    fn test_implicit_ntp_downgrade_in_200_rebinds_timing_udp_and_resends_ntp_setup() {
+        use crate::airplay2::hap::derive_hap_control_keys;
+        use crate::sans_io::DeterministicRng;
+
+        let shared = vec![0x44u8; 32];
+        let (c2s, s2c) = derive_hap_control_keys(&shared).expect("ctrl keys");
+
+        // Exercise BOTH sub-cases:
+        //  (a) receiver accepts follow-up Phase 1 NTP SETUP (standard AirPlay 2 / LG webOS)
+        //  (b) quirky receiver rejects duplicate Phase 1 SETUP with 400 -> still keeps bound
+        //      TimingUdp, emits outbound 0xD2 hole-punch to remote timingPort, and proceeds cleanly.
+        for accept_followup_ntp in [true, false] {
+            let clock = Arc::new(TimingClock::new(0, 0));
+            let mut rng = DeterministicRng::new(0x1B00_0001 + u64::from(accept_followup_ntp));
+            let mut rtsp = RtspSignalingMachine::new(
+                HapCodec::new(&c2s, &s2c),
+                shared.clone(),
+                "02:AA:BB:CC:DD:01",
+                "127.0.0.1:7000",
+                true,
+                Some([192, 0, 2, 10]),
+                Arc::clone(&clock),
+                &mut rng,
+            )
+            .expect("new rtsp");
+            rtsp.set_timing_preference(TimingProtocolPreference::PtpWithNtpFallback);
+
+            let mut srv_hap = HapCodec::new(&s2c, &c2s);
+            let mut srv_http = HttpByteDecoder::new();
+            let mut now_ns: TimestampNs = 1_000_000_000;
+
+            let feed_server_resp = |rtsp: &mut RtspSignalingMachine,
+                                    srv_hap: &mut HapCodec,
+                                    now_ns: TimestampNs,
+                                    status: u16,
+                                    cseq: &str,
+                                    body: &[u8],
+                                    rng: &mut DeterministicRng| {
+                let mut raw = format!(
+                    "RTSP/1.0 {status} OK\r\nCSeq: {cseq}\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                raw.extend_from_slice(body);
+                let enc = srv_hap.encrypt_bytes(&raw).expect("enc resp");
+                rtsp.handle_input(
+                    now_ns,
+                    ProtocolInput::TcpBytes {
+                        channel: ChannelId::ControlTcp,
+                        data: &enc,
+                    },
+                    rng,
+                )
+                .expect("feed resp");
+            };
+
+            rtsp.start().expect("start");
+            let ProtocolOutput::SendTcp {
+                bytes: opt_wire, ..
+            } = rtsp.poll_output().expect("OPTIONS")
+            else {
+                panic!("expected OPTIONS");
+            };
+            srv_hap.feed_ciphertext(&opt_wire);
+            while let Some(pt) = srv_hap.poll_plaintext().expect("pt") {
+                srv_http.feed(&pt);
+            }
+            let opt_req = srv_http.next_message().expect("opt").expect("opt msg");
+            let opt_cseq = opt_req.header("cseq").unwrap_or("1").to_string();
+            now_ns += 5_000_000;
+            feed_server_resp(
+                &mut rtsp,
+                &mut srv_hap,
+                now_ns,
+                200,
+                &opt_cseq,
+                &[],
+                &mut rng,
+            );
+
+            // Phase 1 PTP SETUP sent -> receiver replies 200 OK with implicit NTP downgrade
+            let ProtocolOutput::SendTcp { bytes: p1_wire, .. } =
+                rtsp.poll_output().expect("Phase 1 PTP SETUP")
+            else {
+                panic!("expected Phase 1 PTP SETUP");
+            };
+            srv_hap.feed_ciphertext(&p1_wire);
+            while let Some(pt) = srv_hap.poll_plaintext().expect("pt") {
+                srv_http.feed(&pt);
+            }
+            let p1_req = srv_http.next_message().expect("p1").expect("p1 msg");
+            let p1_cseq = p1_req.header("cseq").unwrap_or("2").to_string();
+            let p1_dict = parse_bplist(&p1_req.body).expect("p1 bplist");
+            assert_eq!(
+                p1_dict
+                    .as_dict()
+                    .and_then(|d| d.get("timingProtocol"))
+                    .and_then(BplistValue::as_str),
+                Some("PTP")
+            );
+
+            let implicit_ntp_body = encode_bplist(&BplistValue::Dict(BTreeMap::from([
+                ("eventPort".to_string(), BplistValue::UInt(7011)),
+                (
+                    "timingProtocol".to_string(),
+                    BplistValue::String("NTP".to_string()),
+                ),
+                ("timingPort".to_string(), BplistValue::UInt(7010)),
+            ])));
+            now_ns += 5_000_000;
+            feed_server_resp(
+                &mut rtsp,
+                &mut srv_hap,
+                now_ns,
+                200,
+                &p1_cseq,
+                &implicit_ntp_body,
+                &mut rng,
+            );
+
+            // Must transition to WaitingTimingUdpBind and request BindUdp(TimingUdp) BEFORE AudioControlUdp!
+            assert!(matches!(
+                rtsp.state(),
+                RtspSignalingState::WaitingTimingUdpBind { is_fallback: true }
+            ));
+            assert_eq!(
+                rtsp.poll_output(),
+                Some(ProtocolOutput::BindUdp {
+                    channel: ChannelId::TimingUdp
+                })
+            );
+            assert!(rtsp.poll_output().is_none());
+
+            // Bind TimingUdp -> must re-send Phase 1 Control SETUP with timingProtocol="NTP" & timingPort=45678
+            now_ns += 5_000_000;
+            rtsp.handle_input(
+                now_ns,
+                ProtocolInput::UdpBound {
+                    channel: ChannelId::TimingUdp,
+                    local_port: 45_678,
+                },
+                &mut rng,
+            )
+            .expect("bind TimingUdp");
+            let ProtocolOutput::SendTcp {
+                bytes: p1_ntp_wire, ..
+            } = rtsp.poll_output().expect("Phase 1 NTP retry SETUP")
+            else {
+                panic!("expected Phase 1 NTP retry SETUP");
+            };
+            srv_hap.feed_ciphertext(&p1_ntp_wire);
+            while let Some(pt) = srv_hap.poll_plaintext().expect("pt") {
+                srv_http.feed(&pt);
+            }
+            let p1_ntp_req = srv_http
+                .next_message()
+                .expect("p1 ntp")
+                .expect("p1 ntp msg");
+            let p1_ntp_cseq = p1_ntp_req.header("cseq").unwrap_or("3").to_string();
+            let p1_ntp_dict = parse_bplist(&p1_ntp_req.body).expect("p1 ntp bplist");
+            assert_eq!(
+                p1_ntp_dict
+                    .as_dict()
+                    .and_then(|d| d.get("timingProtocol"))
+                    .and_then(BplistValue::as_str),
+                Some("NTP")
+            );
+            assert_eq!(
+                p1_ntp_dict
+                    .as_dict()
+                    .and_then(|d| d.get("timingPort"))
+                    .and_then(BplistValue::as_u64),
+                Some(45_678)
+            );
+
+            now_ns += 5_000_000;
+            if accept_followup_ntp {
+                feed_server_resp(
+                    &mut rtsp,
+                    &mut srv_hap,
+                    now_ns,
+                    200,
+                    &p1_ntp_cseq,
+                    &implicit_ntp_body,
+                    &mut rng,
+                );
+            } else {
+                feed_server_resp(
+                    &mut rtsp,
+                    &mut srv_hap,
+                    now_ns,
+                    400,
+                    &p1_ntp_cseq,
+                    &[],
+                    &mut rng,
+                );
+            }
+
+            // Both paths must end in NTP mode with local_timing_port=45678, outbound 0xD2 hole-punch
+            // to remote timingPort=7010, EventTcp connect, and WaitingAudioControlUdpBind!
+            assert_eq!(rtsp.active_timing_protocol(), Some(TimingProtocol::Ntp));
+            assert_eq!(
+                rtsp.timing_fallback_reason(),
+                Some(TimingFallbackReason::ReceiverRejectedPtpSetup { status: 200 })
+            );
+            assert_eq!(rtsp.local_timing_port(), 45_678);
+            assert_eq!(rtsp.remote_timing_port(), 7010);
+            assert!(clock.is_sender_master());
+            assert_eq!(
+                rtsp.state(),
+                &RtspSignalingState::WaitingAudioControlUdpBind
+            );
+
+            let mut saw_punch = false;
+            let mut saw_event_connect = false;
+            let mut saw_audio_ctrl_bind = false;
+            while let Some(out) = rtsp.poll_output() {
+                match out {
+                    ProtocolOutput::SendUdp {
+                        channel: ChannelId::TimingUdp,
+                        port: 7010,
+                        bytes,
+                    } => {
+                        assert_eq!(bytes.len(), NTP_TIMING_PACKET_LEN);
+                        assert_eq!(bytes[1], 0xD2);
+                        saw_punch = true;
+                    }
+                    ProtocolOutput::ConnectTcp {
+                        channel: ChannelId::EventTcp,
+                        port: 7011,
+                    } => saw_event_connect = true,
+                    ProtocolOutput::BindUdp {
+                        channel: ChannelId::AudioControlUdp,
+                    } => saw_audio_ctrl_bind = true,
+                    _ => {}
+                }
+            }
+            assert!(
+                saw_punch,
+                "must emit outbound 0xD2 hole-punch (accept={accept_followup_ntp})"
+            );
+            assert!(saw_event_connect);
+            assert!(saw_audio_ctrl_bind);
+        }
     }
 }

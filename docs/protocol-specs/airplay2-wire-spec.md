@@ -2,7 +2,7 @@
 
 **Status:** Hardware-Verified against Apple TV 4K (`AppleTV11,1` / `tvOS 27.2`) and AirPlay 2 Smart TVs  
 **Clean-Room Reference Source:** Clean-room protocol specification verified against hardware AirPlay 2 receivers  
-**Scope:** Discovery (`_airplay._tcp`, `_raop._tcp`, Linux Avahi D-Bus fast path, Direct-IP `GET /info`), HomeKit HAP SRP-6a Pair-Setup & X25519 Pair-Verify, HAP Encrypted Framing, Multi-Phase RTSP Control/Audio/Video Signaling, Outbound-Only Port-Override PTP Primary & Automatic Unprivileged NTP Fallback Clock Synchronization, `streamType = 110` 128-Byte Video Framing, `streamType = 96` ALAC/LPCM/RED/ChaCha20-Poly1305 Audio Framing, WMM Socket QoS, and Linux `/proc/net/wireless` Initial Resolution Selection.
+**Scope:** Discovery (`_airplay._tcp`, `_raop._tcp`, Linux Avahi D-Bus fast path, Direct-IP `GET /info`), HomeKit HAP SRP-6a Pair-Setup & X25519 Pair-Verify, HAP Encrypted Framing, Multi-Phase RTSP Control/Audio/Video Signaling, Unprivileged NTP Primary & Automatic PTP Fallback Clock Synchronization, `streamType = 110` 128-Byte Video Framing, `streamType = 96` ALAC/LPCM/RED/ChaCha20-Poly1305 Audio Framing, WMM Socket QoS, and Linux `/proc/net/wireless` Initial Resolution Selection.
 
 ---
 
@@ -150,20 +150,42 @@ Values exceeding `255` bytes (such as the 384-byte SRP public key) are fragmente
 
 ---
 
-## 3. Multi-Phase RTSP Signaling & Clock Synchronization (`"PTP"` Primary + `"NTP"` Fallback)
+## 3. Multi-Phase RTSP Signaling & Unprivileged Clock Synchronization (`"NTP"` Primary + `"PTP"` Fallback)
 
 All RTSP requests after `Pair-Verify` travel over the HAP-encrypted TCP control channel with `CSeq`, `User-Agent: AirPlay/320.20`, `Client-Instance: <deviceID>`, and `DACP-ID: <deviceID>`.
 
 ### 3.1 `OPTIONS *`
-Verifies HAP channel encryption and readiness (`RTSP/1.0 200 OK`). In default `"PTP"` mode (`TimingProtocolPreference::PtpWithNtpFallback` on PTP-capable receivers), when the response includes `X-Apple-RequestReceivedTimestamp` and `X-Apple-ProcessingTime`, `RtspSignalingMachine` and `RtspSessionManager` immediately anchor `TimingClock` using the exact request transmit timestamp (`half_rtt_ns` + `0.5 ms` integer-millisecond midpoint compensation + `min_rtt_ns`). In `"NTP"` mode (`sender_master = true`, whether via automatic fallback on non-PTP/PTP-rejecting receivers or explicit `THROWBEAM_TIMING_PROTOCOL=ntp`/`ntp-only`), initial `OPTIONS *` headers are cached for instant replay if Phase 1 falls back to `"PTP"`, while keeping sender `TimingClock` unslewed so `0xD3`/`0xD4` (RFC 5905 `1900`-epoch Q32.32: `((2_208_988_800 + 1_000) << 32) + compact(elapsed_ns)`) and `streamType = 110` video `networkTime` (boot-relative Q32.32: `(1_000 << 32) + compact(elapsed_ns)`, `bit 63 == 0`) represent the exact same `1,000 s + elapsed` `CLOCK_MONOTONIC` master timeline once the receiver subtracts `2_208_988_800` from `0xD3`/`0xD4`.
+Verifies HAP channel encryption and readiness (`RTSP/1.0 200 OK`). In primary `"NTP"` mode (`TimingProtocolPreference::NtpWithPtpFallback`, `sender_master = true`), initial `OPTIONS *` headers are cached for instant replay if Phase 1 falls back to `"PTP"`, while keeping sender `TimingClock` unslewed so `0xD3`/`0xD4` (RFC 5905 `1900`-epoch Q32.32: `((2_208_988_800 + 1_000) << 32) + compact(elapsed_ns)`) and `streamType = 110` video `networkTime` (boot-relative Q32.32: `(1_000 << 32) + compact(elapsed_ns)`, `bit 63 == 0`) represent the exact same `1,000 s + elapsed` `CLOCK_MONOTONIC` master timeline once the receiver subtracts `2_208_988_800` from `0xD3`/`0xD4`. In `"PTP"` mode (`THROWBEAM_TIMING_PROTOCOL=ptp`/`ptp-only` or after NTP fallback), when the response includes `X-Apple-RequestReceivedTimestamp` and `X-Apple-ProcessingTime`, `RtspSignalingMachine` and `RtspSessionManager` immediately anchor `TimingClock` using the exact request transmit timestamp (`half_rtt_ns` + `0.5 ms` integer-millisecond midpoint compensation + `min_rtt_ns`).
 
 ### 3.2 Phase 1: Control & Timing `SETUP`
 - **URI:** `rtsp://<targetHost>/<audioConnID>` (`Content-Type: application/x-apple-binary-plist`)
-- **Default Outbound-Only Port-Override `"timingProtocol": "PTP"` Mode (`TimingProtocolPreference::PtpWithNtpFallback`, `"auto"`):**
-  On default-deny Linux desktop firewalls (UFW / firewalld), `tvOS 27.2.1` (`AirTunes/1005.13.2`) omits `"timingPort"` in Phase 1 `"NTP"` `200 OK` (preventing `nf_conntrack` hole-punching) and probes the sender's ephemeral `TimingUdp` port directly; when UFW drops those inbound `0xD2` packets, `tvOS` stalls its AirPlay handler for ~29–33 s. ThrowBeam therefore defaults to outbound-only port-override `"PTP"` (`TimingProtocolPreference::PtpWithNtpFallback`) on receivers advertising `FeatureSupportsPTP`:
-  1. Negotiates `"timingProtocol": "PTP"` with `timingPeerInfo` and `timingPeerList` (`SupportsClockPortMatchingOverride: true`) without requiring privileged UDP `:319`/`:320` binds or inbound firewall pinholes — connecting in `< 0.5 s` with zero UFW blocks.
-  2. Continuously transmits unidirectional `28`-byte `0xD7` PTP `TimeAnnounce` packets every `1000 ms` on `AudioControlUdp` and disciplines `TimingClock` via `X-Apple-RequestReceivedTimestamp` (with staggered `4.0 s` in-session `OPTIONS *` probes whenever `POST /feedback` omits the header).
-  3. **Automatic `"NTP"` Fallback (`ReceiverLacksPtp` / `ReceiverRejectedPtpSetup` / Timeout):** If the receiver lacks `FeatureSupportsPTP` (bit `41`), ThrowBeam skips `"PTP"` immediately and negotiates unprivileged `"NTP"`. If a PTP-advertising receiver rejects Phase 1 `"PTP"` with any non-`200` status code or downgrades the `200 OK` response to `"NTP"`, `RtspSignalingMachine` binds ephemeral `TimingUdp` and switches automatically to `"timingProtocol": "NTP"` on the **exact same RTSP session URI** (and frontends also fall back to `NtpOnly` if a `"PTP"` handshake times out).
+- **Primary Unprivileged `"timingProtocol": "NTP"` Mode (`TimingProtocolPreference::NtpWithPtpFallback`, default `"auto"`):**
+  In `"NTP"` mode, the Linux sender acts as the authoritative `CLOCK_MONOTONIC` clock master and the receiver disciplines its own audio DAC directly via `0xD2 -> 0xD3` probes (avoiding IEEE 1588 `:319`/`:320` privileged binds and `TSgPTPClock` epoch drift/crackling on `tvOS 27.2.1`):
+  1. Pre-bind a dedicated unprivileged UDP socket (`ChannelId::TimingUdp`, WMM `AC_VO` `IP_TOS = 0xB8`) before sending Phase 1 `SETUP`.
+  2. Pass `"timingPort": <localTimingPort>` and `"timingProtocol": "NTP"`, **omitting** `timingPeerInfo` and `timingPeerList` entirely (zero `:319`/`:320` traffic).
+  3. Answer incoming `32`-byte `0xD2` (or `0x52`) NTP timing probes on `TimingUdp` (and `AudioControlUdp`) immediately with `32`-byte `0xD3` back to the receiver's UDP `src_port` — **including during Phase 1 `SETUP` before Phase 1 `200 OK` returns**.
+  4. **Default-Deny Firewall (`nf_conntrack`) Hole-Punch:** Upon receiving Phase 1 `"NTP"` `SETUP` `200 OK`, parse any non-zero receiver `"timingPort"` (`u16`) and immediately transmit an outbound `32`-byte `0xD2` NTP timing request (`[0x80, 0xD2, 0x00, 0x07, 0..0, tx_ntp_be]`) from the bound `ChannelId::TimingUdp` socket to `(target_ip, remote_timing_port)` to open a Linux `nf_conntrack` `ESTABLISHED` pinhole for inbound receiver `0xD2` probes under default-deny firewalls (such as UFW). Any inbound `0xD3`/`0x53` reply to this hole-punch probe is safely ignored without incrementing `ntp_timing_responses_sent`.
+  ```json
+  {
+    "deviceID": "AA:BB:CC:DD:EE:FF",
+    "macAddress": "AA:BB:CC:DD:EE:FF",
+    "sessionUUID": "<UUID-v4>",
+    "sourceVersion": "320.20",
+    "timingProtocol": "NTP",
+    "timingPort": "<localTimingPort>",
+    "name": "ThrowBeam",
+    "model": "Linux",
+    "osBuildVersion": "13F69",
+    "isScreenMirroringSession": true,
+    "updateSessionRequest": false,
+    "combinedGetInfoWithControlSetup": true
+  }
+  ```
+- **Automatic `"NTP"` $\rightarrow$ `"PTP"` Fallback & Universal Handshake Timeouts:**
+  - **Synchronous Phase 1 Rejection Fallback:** If a receiver rejects Phase 1 `"NTP"` with any non-`200` status code, ThrowBeam closes `TimingUdp` and retries Phase 1 `SETUP` on the **exact same RTSP session URI** with `"timingProtocol": "PTP"`, `timingPeerInfo`, and `timingPeerList` (`SupportsClockPortMatchingOverride: true`).
+  - **Firewalled / Stalled NTP Handshake Fallback (`3.5 s`) & Universal Timeouts:** Under default-deny Linux firewalls (such as UFW), if inbound `0xD2` packets are dropped (`ntp_timing_responses_sent == 0`) and RTSP setup stalls past `3.5 s` (or hits a timeout error) on a receiver with `device.features.supports_ptp()`, `throwbeam-gui` and `throwbeam-cli cast` cleanly tear down the stalled connection and reconnect once using **100% outbound-only `"PTP"`** (`TimingProtocolPreference::PtpOnly`, reusing freshly paired credentials so interactive PIN entry is never repeated); `throwbeam-gui` also caches per-`device.id` NTP-to-PTP fallback in `SharedEngineState` so subsequent retries start directly in `PtpOnly` without re-triggering a ~30 s `tvOS` NTP lockup. If the PTP fallback attempt also fails after an NTP `0`-response stall, frontends surface a diagnostic hint pointing the user to check whether a local firewall (e.g. UFW) is blocking inbound LAN UDP from the receiver (`sudo ufw allow in from <receiver-ip> proto udp` enables crystal-clear NTP audio). Across all modes, `TokioAirPlay2Client` enforces a `5 s` TCP connect timeout, `AirPlay2Session` enforces a `10.0 s` floor on per-step `Pair-Verify` (`rtsp_step_timeout_ns.max(10 s)`), `RtspSignalingMachine` enforces a `6.0 s` per-step pre-`Streaming` RTSP timeout, and frontends enforce a `15 s` outer network handshake budget (excluding interactive PIN wait time).
+- **Explicit `"PTP"` Mode (`THROWBEAM_TIMING_PROTOCOL=ptp` / `ptp-only`) & Implicit `200 OK` NTP Downgrade Re-SETUP:**
+  - When `"PTP"` is selected (`PtpWithNtpFallback` or `PtpOnly`), Phase 1 sends `timingProtocol = "PTP"`, `timingPeerInfo`, and `timingPeerList` (`SupportsClockPortMatchingOverride: true`). If a receiver rejects Phase 1 `"PTP"` with non-`200` OR implicitly downgrades a `200 OK` reply to `"NTP"` while `local_timing_port == 0`, `RtspSignalingMachine` and `RtspSessionManager` bind ephemeral `TimingUdp` and re-send Phase 1 `"timingProtocol": "NTP"` carrying `"timingPort"` on the same RTSP session URI (falling back safely to the initial `200 OK` + outbound `0xD2` hole-punch only if a quirky receiver rejects duplicate Phase 1 `SETUP`).
   ```json
   {
     "deviceID": "AA:BB:CC:DD:EE:FF",
@@ -191,30 +213,6 @@ Verifies HAP channel encryption and readiness (`RTSP/1.0 200 OK`). In default `"
     ]
   }
   ```
-- **Unprivileged `"timingProtocol": "NTP"` Mode (Automatic Fallback & Explicit `THROWBEAM_TIMING_PROTOCOL=ntp` / `ntp-only`):**
-  1. Pre-bind a dedicated unprivileged UDP socket (`ChannelId::TimingUdp`, WMM `AC_VO` `IP_TOS = 0xB8`) before sending Phase 1 `SETUP`.
-  2. Pass `"timingPort": <localTimingPort>` and `"timingProtocol": "NTP"`, **omitting** `timingPeerInfo` and `timingPeerList` entirely (zero `:319`/`:320` traffic).
-  3. Answer incoming `32`-byte `0xD2` (or `0x52`) NTP timing probes on `TimingUdp` (and `AudioControlUdp`) immediately with `32`-byte `0xD3` back to the receiver's UDP `src_port` — **including during Phase 1 `SETUP` before Phase 1 `200 OK` returns**.
-  4. **Default-Deny Firewall (`nf_conntrack`) Hole-Punch:** Upon receiving Phase 1 `"NTP"` `SETUP` `200 OK`, parse any non-zero receiver `"timingPort"` (`u16`) and immediately transmit an outbound `32`-byte `0xD2` NTP timing request (`[0x80, 0xD2, 0x00, 0x07, 0..0, tx_ntp_be]`) from the bound `ChannelId::TimingUdp` socket to `(target_ip, remote_timing_port)` to open a Linux `nf_conntrack` `ESTABLISHED` pinhole for inbound receiver `0xD2` probes under default-deny firewalls (such as UFW). Any inbound `0xD3`/`0x53` reply to this hole-punch probe is safely ignored without incrementing `ntp_timing_responses_sent`.
-  ```json
-  {
-    "deviceID": "AA:BB:CC:DD:EE:FF",
-    "macAddress": "AA:BB:CC:DD:EE:FF",
-    "sessionUUID": "<UUID-v4>",
-    "sourceVersion": "320.20",
-    "timingProtocol": "NTP",
-    "timingPort": "<localTimingPort>",
-    "name": "ThrowBeam",
-    "model": "Linux",
-    "osBuildVersion": "13F69",
-    "isScreenMirroringSession": true,
-    "updateSessionRequest": false,
-    "combinedGetInfoWithControlSetup": true
-  }
-  ```
-- **Explicit `"NTP"` $\rightarrow$ `"PTP"` Fallback & Universal Handshake Timeouts:**
-  - **Synchronous Phase 1 Rejection Fallback:** When explicitly configured via `THROWBEAM_TIMING_PROTOCOL=ntp` (`TimingProtocolPreference::NtpWithPtpFallback`), if a receiver rejects Phase 1 `"NTP"` with any non-`200` status code, ThrowBeam closes `TimingUdp` and retries Phase 1 `SETUP` on the **exact same RTSP session URI** with `"timingProtocol": "PTP"`, `timingPeerInfo`, and `timingPeerList` (`SupportsClockPortMatchingOverride: true`).
-  - **Firewalled / Stalled NTP Handshake Fallback (`3.5 s`) & Universal Timeouts:** Under explicit `THROWBEAM_TIMING_PROTOCOL=ntp` behind a default-deny firewall (such as UFW), if inbound `0xD2` packets are dropped (`ntp_timing_responses_sent == 0`) and RTSP setup stalls past `3.5 s` (or hits a timeout error) on a receiver with `device.features.supports_ptp()`, `throwbeam-gui` and `throwbeam-cli cast` cleanly tear down the stalled connection and reconnect once using **100% outbound-only `"PTP"`** (`TimingProtocolPreference::PtpOnly`, reusing freshly paired credentials so interactive PIN entry is never repeated); `throwbeam-gui` also caches per-`device.id` NTP-to-PTP fallback in `SharedEngineState` so subsequent retries start directly in `PtpOnly` without re-triggering a ~30 s `tvOS` NTP lockup. Users who explicitly want pure NTP behind strict UFW can allow inbound receiver UDP via `sudo ufw allow in from <receiver-ip> proto udp`. Across all modes, `TokioAirPlay2Client` enforces a `5 s` TCP connect timeout, `AirPlay2Session` enforces a `10.0 s` floor on per-step `Pair-Verify` (`rtsp_step_timeout_ns.max(10 s)`), `RtspSignalingMachine` enforces a `6.0 s` per-step pre-`Streaming` RTSP timeout, and frontends enforce a `15 s` outer network handshake budget (excluding interactive PIN wait time).
 - **Clock Anchoring & Defense-in-Depth `OPTIONS *` Probes (`"PTP"` Mode):** In `"PTP"` mode, `TimingClock` disciplines its 2nd-order PI servo (`freq_ppb` + bounded `p_term`) against `X-Apple-RequestReceivedTimestamp` (ms) + `X-Apple-ProcessingTime` (ms) with exact $C^0$ phase continuity and windowed Min-RTT outlier filtering. Because `tvOS 27.2.1` omits `X-Apple-RequestReceivedTimestamp` on `POST /feedback` (`309 B` replies), whenever `"PTP"` is active and `POST /feedback` omits `X-Apple-RequestReceivedTimestamp`, ThrowBeam emits staggered `4.0 s` in-session `OPTIONS * RTSP/1.0` probes to keep `freq_ppb` locked within `< 60 s`. If any receiver returns non-`200` to an in-session `OPTIONS *` probe, further `OPTIONS *` probes are disabled gracefully without interrupting the stream.
 - **Response & Event Channel (`eventPort` & `timingPort`):** Extract `eventPort`, `skipRecord`, (in `"NTP"` mode) any receiver `"timingPort"` for immediate outbound `0xD2` `TimingUdp` hole-punching, and (in `"PTP"` mode) `timingPeerInfo.ClockID` / `timingPeerList[i].ClockID`. Dial TCP `<targetHost>:<eventPort>`, wrap with HAP ChaCha20-Poly1305 using HKDF-SHA512 `Events-Salt` (`readKey` = `"Events-Write-Encryption-Key"`, `writeKey` = `"Events-Read-Encryption-Key"`), parse any incoming `updateTimingPeerInfo` binary plists to update `ClockID`, and reply `RTSP/1.0 200 OK`.
 
@@ -224,7 +222,7 @@ Verifies HAP channel encryption and readiness (`RTSP/1.0 200 OK`). In default `"
   1. `ALAC_48KHz_16Bit_Stereo` (`audioFormat = 0x100000` = `1048576`, `ct = 2`, `sr = 48000`, `spf = 352`, `latencyMax = 40800`) when genuinely advertised for realtime/screen streaming in `GET /info` (`audioFormats` `type = 96/100/102`, `supportedFormats.{screenStream, audioStream, lowLatencyAudioStream}`, or `supportedAudioFormatsExtended.{screenStream, audioStream, lowLatencyAudioStream}` — never mixing `supportedFormats.bufferStream` / `type = 103` buffered music such as `AppleTV11,1` `tvOS 27.2.1`'s `0x200000` 24-bit buffered ALAC).
   2. `PCM_48KHz_16Bit_Stereo` (`audioFormat = 0x8000` = `32768`, `ct = 1`, `sr = 48000`, `spf = 352`, RFC 3551 `L16` signed 16-bit Big-Endian `1408B`).
   3. `ALAC_44KHz_16Bit_Stereo` (`audioFormat = 0x40000` = `262144`, `ct = 2`, `sr = 44100`, `spf = 352`, `latencyMax = 37485`).
-   Note that `"asc"` (ISO/IEC 14496-3 MPEG-4 `AudioSpecificConfig`, used only for `ct = 4/8` AAC) is omitted for both ALAC (`ct = 2`) and LPCM (`ct = 1`). If any Phase 2 `SETUP` returns non-`200`, `RtspSignalingMachine` and `RtspSessionManager` generate a fresh `streamConnectionID` in `streams[0]` (while preserving the RTSP session URI `rtsp://<host>/<rtsp_session_id>`) and retry across `(preferred, Feature 59) -> (preferred, legacy) -> (ALAC 44.1 kHz, Feature 59) -> (ALAC 44.1 kHz, legacy)`.
+   Note that `"asc"` (ISO/IEC 14496-3 MPEG-4 `AudioSpecificConfig`, used only for `ct = 4/8` AAC) is omitted for both ALAC (`ct = 2`) and LPCM (`ct = 1`). If any Phase 2 `SETUP` returns non-`200`, `RtspSignalingMachine` and `RtspSessionManager` generate a fresh `streamConnectionID` in `streams[0]` (while preserving the RTSP session URI `rtsp://<host>/<rtsp_session_id>`) and retry across `(preferred, Feature 59, RED) -> (preferred, legacy, RED) -> (ALAC 44.1 kHz, Feature 59, RED) -> (ALAC 44.1 kHz, legacy, RED) -> (ALAC 44.1 kHz, legacy, non-RED)`; when the final non-RED fallback succeeds, `AudioFramer` switches to single-frame `PT = 96` framing (omitting RFC 2198 RED headers).
 - **Modern AirPlay 2 Feature 59 Request Schema:**
   ```json
   {
@@ -380,8 +378,8 @@ Transmitted over the UDP `audioControlPort` immediately when the first audio fra
 
 **Hardware Invariant (`tvOS 27.2.1` Port-Override Mode):** Whenever Phase 1 Control `SETUP` succeeded (`200 OK`) with `"timingProtocol": "PTP"`, the sender MUST keep transmitting `28`-byte `0x80 0xD7` PTP `TimeAnnounce` datagrams every `1000 ms` throughout the entire session — even when `ClockID == 0` and `eventPort` delivers `0` bytes (`0xD7` is strictly unidirectional sender $\rightarrow$ receiver). Switching a `"PTP"`-configured `tvOS` session to `20`-byte `0xD4` NTP packets causes `tvOS` to ignore all subsequent timing announcements and exhaust its `100 ms` playout buffer as sender and receiver crystals drift apart (`~26 min` at `52 ppm`).
 
-### 5.3.1 Unprivileged NTP Timing Exchange (`0xD2 -> 0xD3`, 32 Bytes) & `TimeAnnounce` (`PT = 0xD4` / 212, 20 Bytes)
-On sessions that negotiated `"timingProtocol": "NTP"` in Phase 1 Control `SETUP` (via automatic fallback on non-PTP / PTP-rejecting receivers or explicit `THROWBEAM_TIMING_PROTOCOL=ntp`), the sender acts as the Q32.32 clock master with a `+1,000 s` positive boot offset (`SENDER_BOOT_OFFSET_SECS = 1_000` so initial timestamps start well above `0` and never risk `u64` underflow against `100 ms` playout lead):
+### 5.3.1 Primary Unprivileged NTP Timing Exchange (`0xD2 -> 0xD3`, 32 Bytes) & `TimeAnnounce` (`PT = 0xD4` / 212, 20 Bytes)
+On sessions that negotiated `"timingProtocol": "NTP"` in Phase 1 Control `SETUP` (ThrowBeam's primary unprivileged mode), the sender acts as the Q32.32 clock master with a `+1,000 s` positive boot offset (`SENDER_BOOT_OFFSET_SECS = 1_000` so initial timestamps start well above `0` and never risk `u64` underflow against `100 ms` playout lead):
 1. **32-Byte NTP Timing Probe / Reply (`0x80 0xD2` $\rightarrow$ `0x80 0xD3` on `TimingUdp` `"timingPort"`):**
    - If Phase 1 `SETUP` `200 OK` returns a non-zero receiver `"timingPort"`, sender immediately transmits a 32-byte outbound `0xD2` hole-punch request (`[0x80, 0xD2, 0x00, 0x07, 0x00000000, ref=0, orig=0, recv=0, tx_ntp: u64 BE]`) from `TimingUdp` to `(target_ip, remote_timing_port)` to open Linux `nf_conntrack` for inbound receiver probes; any inbound `0xD3`/`0x53` reply to that probe is ignored safely.
    - Receiver sends a 32-byte probe (`[0x80, 0xD2, seq_hi, seq_lo, 0x00000000, ref=0, orig=0, recv=0, T1_receiver: u64 BE]`) from its UDP timing `src_port` to sender `"timingPort"` (starting **during Phase 1 `SETUP`** and continuing periodically every ~3 s).

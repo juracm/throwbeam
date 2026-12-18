@@ -2316,8 +2316,7 @@ Safe: 127.0.0.1:7000 and 1920x1080@60 VAEntrypointEncSliceLP";
     #[test]
     fn test_classify_timing_diagnostics_ptp_available_and_ntp_fallbacks() {
         let default_diag = TimingDiagnostics::default();
-        assert_eq!(default_diag.configured_preference, "ptp_with_ntp_fallback");
-        assert!(default_diag.summary.contains("port-override PTP"));
+        assert_eq!(default_diag.configured_preference, "ntp_with_ptp_fallback");
         assert!(default_diag.summary.contains("NTP timing fallback"));
 
         let ptp_ok = classify_timing_diagnostics(

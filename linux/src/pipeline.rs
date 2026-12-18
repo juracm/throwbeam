@@ -287,6 +287,22 @@ impl LinuxCastPipelineOptions {
         }
     }
 
+    /// Builds default audio-only launch options backed by ThrowBeam's virtual output sink
+    /// (`throwbeam_virtual_sink`, `manage_default_sink = true`, muting local speakers and
+    /// restoring cleanly on stop).
+    pub fn audio_only_virtual_sink(description: Option<String>, sample_rate: u32) -> Self {
+        let desc = description
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "ThrowBeam".to_string());
+        Self::audio_only(
+            StandaloneAudioCaptureConfig::virtual_sink(Some(desc))
+                .with_sample_rate(sample_rate)
+                .with_manage_default_sink(true)
+                .without_silence_pacing(),
+        )
+    }
+
     /// Sets the target [`StreamQualityPreset`].
     pub const fn quality_preset(mut self, quality_preset: StreamQualityPreset) -> Self {
         self.quality_preset = quality_preset;
@@ -356,6 +372,11 @@ pub fn resolve_encoder_config(
 
 /// Resolves the [`StandaloneAudioCaptureConfig`] used when launching [`LinuxCastPipeline`] in
 /// audio-only mode (`options.audio_only == true`).
+///
+/// When no explicit `standalone_audio_config` override is provided, system-wide audio targets
+/// default to ThrowBeam's virtual output sink (`throwbeam_virtual_sink`, `manage_default_sink = true`,
+/// zero silence-pacer mutex contention) so desktop Sound Settings shows ThrowBeam and mutes local
+/// laptop speakers identically to Mirror Display.
 pub fn resolve_standalone_audio_config(
     options: &LinuxCastPipelineOptions,
 ) -> Result<StandaloneAudioCaptureConfig, CoreError> {
@@ -368,11 +389,27 @@ pub fn resolve_standalone_audio_config(
             "audio-only pipeline requires an active audio capture target".to_string(),
         )
     })?;
-    Ok(StandaloneAudioCaptureConfig::for_target(
-        target,
-        options.config.virtual_sink_description.clone(),
-    )
-    .with_sample_rate(options.config.audio_sample_rate))
+    match target {
+        AudioIsolationTarget::SystemMix { .. } => {
+            let desc = options
+                .config
+                .virtual_sink_description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| Some("ThrowBeam".to_string()));
+            Ok(StandaloneAudioCaptureConfig::virtual_sink(desc)
+                .with_sample_rate(options.config.audio_sample_rate)
+                .with_manage_default_sink(true)
+                .without_silence_pacing())
+        }
+        other => Ok(StandaloneAudioCaptureConfig::for_target(
+            other,
+            options.config.virtual_sink_description.clone(),
+        )
+        .with_sample_rate(options.config.audio_sample_rate)),
+    }
 }
 
 #[inline]
@@ -2754,7 +2791,8 @@ mod tests {
         assert!(!resolved.uses_virtual_sink());
         assert!(resolved.silence_pacing.enabled);
 
-        // 2. Derived from LinuxCastPipelineConfig when standalone_audio_config is None
+        // 2. Derived from LinuxCastPipelineConfig when standalone_audio_config is None:
+        //    SystemMix defaults to VirtualSink (`manage_default_sink = true`, zero silence-pacer contention)
         let base = LinuxCastPipelineConfig {
             audio_target: Some(AudioIsolationTarget::SystemMix {
                 mute_local_speakers: true,
@@ -2766,12 +2804,47 @@ mod tests {
         let derived_opts = LinuxCastPipelineOptions::from_config(base).set_audio_only(true);
         let derived = resolve_standalone_audio_config(&derived_opts).expect("derive standalone");
         assert!(derived.uses_virtual_sink());
+        assert!(derived.manage_default_sink);
         assert_eq!(derived.sample_rate, 48_000);
-        assert!(derived.silence_pacing.enabled);
+        assert!(!derived.silence_pacing.enabled);
         assert_eq!(
             derived.source,
             AudioCaptureSource::VirtualSink {
                 description: Some("ThrowBeam (HomePod)".to_string()),
+            }
+        );
+
+        // 2b. Default LinuxCastPipelineConfig (SystemMix mute=false) in audio-only mode ALSO
+        //     defaults to VirtualSink (`manage_default_sink = true`) and audio_only_virtual_sink matches!
+        let default_audio_only =
+            LinuxCastPipelineOptions::from_config(LinuxCastPipelineConfig::default())
+                .set_audio_only(true);
+        let derived_default =
+            resolve_standalone_audio_config(&default_audio_only).expect("derive default vsink");
+        assert!(derived_default.uses_virtual_sink());
+        assert!(derived_default.manage_default_sink);
+        assert!(!derived_default.silence_pacing.enabled);
+        assert_eq!(
+            derived_default.source,
+            AudioCaptureSource::VirtualSink {
+                description: Some("ThrowBeam".to_string()),
+            }
+        );
+
+        let helper_opts = LinuxCastPipelineOptions::audio_only_virtual_sink(
+            Some("ThrowBeam (Living Room)".into()),
+            44_100,
+        );
+        let helper_resolved =
+            resolve_standalone_audio_config(&helper_opts).expect("resolve helper vsink");
+        assert!(helper_resolved.uses_virtual_sink());
+        assert!(helper_resolved.manage_default_sink);
+        assert!(!helper_resolved.silence_pacing.enabled);
+        assert_eq!(helper_resolved.sample_rate, 44_100);
+        assert_eq!(
+            helper_resolved.source,
+            AudioCaptureSource::VirtualSink {
+                description: Some("ThrowBeam (Living Room)".to_string()),
             }
         );
 

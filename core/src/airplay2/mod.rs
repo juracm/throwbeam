@@ -153,8 +153,8 @@ pub struct AirPlay2SinkConfig {
     /// Optional explicit realtime audio wire format override; `None` negotiates the receiver's
     /// highest-fidelity lossless format (`48 kHz` ALAC `0x100000` -> `48 kHz` LPCM `0x8000` -> `44.1 kHz` ALAC `0x40000`).
     pub preferred_audio_format: Option<RealtimeAudioFormat>,
-    /// Phase 1 Control `SETUP` timing protocol preference (outbound-only `"PTP"` primary with
-    /// automatic `"NTP"` fallback on non-PTP or PTP-rejecting receivers by default).
+    /// Phase 1 Control `SETUP` timing protocol preference (`"NTP"` primary with dedicated
+    /// unprivileged `"timingPort"` `0xD2 -> 0xD3` responder and seamless `"PTP"` fallback).
     pub timing_protocol: TimingProtocolPreference,
     pub source_width: u32,
     pub source_height: u32,
@@ -172,7 +172,7 @@ impl AirPlay2SinkConfig {
             stream_mode: SessionStreamMode::VideoAndAudio,
             preferred_video_cipher: None,
             preferred_audio_format: None,
-            timing_protocol: TimingProtocolPreference::PtpWithNtpFallback,
+            timing_protocol: TimingProtocolPreference::NtpWithPtpFallback,
             source_width: 320,
             source_height: 192,
             ptp_sync_interval: DEFAULT_PTP_SYNC_INTERVAL,
@@ -801,9 +801,9 @@ impl CastSink for AirPlay2Sink {
         }
 
         // 4. Prepare streamType = 96 ALAC / LPCM / RFC 2198 RED audio transport over audioDataPort
-        if let Some((audio_key, data_port, audio_fmt)) = rtsp
+        if let Some((audio_key, data_port, audio_fmt, redundant_audio)) = rtsp
             .audio_params()
-            .map(|a| (a.audio_key, a.data_port, a.audio_format))
+            .map(|a| (a.audio_key, a.data_port, a.audio_format, a.redundant_audio))
         {
             if data_port > 0 {
                 let bind_addr = if self.cfg.device.ip.is_ipv6() {
@@ -815,11 +815,14 @@ impl CastSink for AirPlay2Sink {
                 configure_voice_qos_udp(&sock);
                 self.live_audio_rtp_ts
                     .store(audio_fmt.initial_rtp_timestamp(), Ordering::Release);
-                self.audio_framer = Some(Arc::new(Mutex::new(AudioFramer::with_format(
-                    &audio_key,
-                    self.cfg.apply_tv_loudness_gain,
-                    audio_fmt,
-                ))));
+                self.audio_framer = Some(Arc::new(Mutex::new(
+                    AudioFramer::with_format(
+                        &audio_key,
+                        self.cfg.apply_tv_loudness_gain,
+                        audio_fmt,
+                    )
+                    .with_redundant_audio(redundant_audio),
+                )));
                 self.audio_socket = Some(sock);
                 self.audio_data_addr = Some(SocketAddr::new(self.cfg.device.ip, data_port));
             }
@@ -1083,8 +1086,9 @@ pub struct AirPlay2SessionConfig {
     /// Optional explicit realtime audio wire format override; `None` negotiates the receiver's
     /// highest-fidelity lossless format (`48 kHz` ALAC `0x100000` -> `48 kHz` LPCM `0x8000` -> `44.1 kHz` ALAC `0x40000`).
     pub preferred_audio_format: Option<RealtimeAudioFormat>,
-    /// Phase 1 Control `SETUP` timing protocol preference (outbound-only `"PTP"` primary with
-    /// automatic `"NTP"` fallback on non-PTP or PTP-rejecting receivers by default).
+    /// Phase 1 Control `SETUP` timing protocol preference (`"NTP"` primary with dedicated
+    /// unprivileged `ChannelId::TimingUdp` `"timingPort"` `0xD2 -> 0xD3` responder and seamless
+    /// `"PTP"` fallback by default).
     pub timing_protocol: TimingProtocolPreference,
     /// Optional custom per-step RTSP handshake timeout in nanoseconds (`None` uses the default
     /// `6.0 s` [`rtsp::RTSP_HANDSHAKE_STEP_TIMEOUT_NS`]; use [`SLOW_TV_RTSP_HANDSHAKE_STEP_TIMEOUT_NS`]
@@ -1115,7 +1119,7 @@ impl AirPlay2SessionConfig {
             stream_mode: SessionStreamMode::VideoAndAudio,
             preferred_video_cipher: None,
             preferred_audio_format: None,
-            timing_protocol: TimingProtocolPreference::PtpWithNtpFallback,
+            timing_protocol: TimingProtocolPreference::NtpWithPtpFallback,
             rtsp_step_timeout_ns: None,
             ptp_confirm_timeout_ns: None,
             source_width: 320,
@@ -1953,8 +1957,9 @@ impl AirPlay2Session {
         let Some(rtsp) = self.rtsp.as_ref() else {
             return false;
         };
-        let Some((audio_key, audio_format)) =
-            rtsp.audio_params().map(|a| (a.audio_key, a.audio_format))
+        let Some((audio_key, audio_format, redundant_audio)) = rtsp
+            .audio_params()
+            .map(|a| (a.audio_key, a.audio_format, a.redundant_audio))
         else {
             return false;
         };
@@ -1977,11 +1982,10 @@ impl AirPlay2Session {
         let sr = audio_format.sample_rate();
         let initial_rtp = audio_format.initial_rtp_timestamp();
 
-        self.audio_framer = Some(AudioFramer::with_format(
-            &audio_key,
-            self.cfg.apply_tv_loudness_gain,
-            audio_format,
-        ));
+        self.audio_framer = Some(
+            AudioFramer::with_format(&audio_key, self.cfg.apply_tv_loudness_gain, audio_format)
+                .with_redundant_audio(redundant_audio),
+        );
         // Whenever Phase 1 Control SETUP succeeded with `"timingProtocol": "PTP"`, keep emitting
         // 28-byte `0xD7` PTP TimeAnnounce packets continuously even when `ClockID == 0`
         // (`tvOS 27.2+` port-override mode). Reserve `0xD4` (`TimingMode::Ntp` / `NtpFallback`)
@@ -5823,8 +5827,9 @@ mod tests {
             );
             assert_eq!(
                 cfg.timing_protocol,
-                TimingProtocolPreference::PtpWithNtpFallback
+                TimingProtocolPreference::NtpWithPtpFallback
             );
+            cfg.timing_protocol = TimingProtocolPreference::PtpWithNtpFallback;
             cfg.preferred_video_cipher = Some(MirrorCipherMode::HapDataStreamChaCha);
 
             let mut session = AirPlay2Session::new(cfg);
@@ -8032,14 +8037,12 @@ mod tests {
             paired_at_unix: 1_700_000_000,
         };
 
-        // Default AirPlay2SessionConfig::new -> TimingProtocolPreference::PtpWithNtpFallback;
-        // explicitly select NtpWithPtpFallback here to exercise NTP primary timing + cipher-probe.
-        let mut cfg = AirPlay2SessionConfig::new(dev, AirPlay2Auth::PairedCredential(cred));
+        // Default AirPlay2SessionConfig::new -> TimingProtocolPreference::NtpWithPtpFallback.
+        let cfg = AirPlay2SessionConfig::new(dev, AirPlay2Auth::PairedCredential(cred));
         assert_eq!(
             cfg.timing_protocol,
-            TimingProtocolPreference::PtpWithNtpFallback
+            TimingProtocolPreference::NtpWithPtpFallback
         );
-        cfg.timing_protocol = TimingProtocolPreference::NtpWithPtpFallback;
         assert!(cfg.preferred_video_cipher.is_none());
         let mut session = AirPlay2Session::new(cfg);
         let _ = session.poll_output();
@@ -8967,7 +8970,7 @@ mod tests {
         // ====================================================================
         // Part A: 4.5-HOUR (`16,200 s`) regression test closing the `0.000 ppm`
         // test hole when `POST /feedback` omits `X-Apple-RequestReceivedTimestamp`:
-        // - Explicit `NtpWithPtpFallback` tries Phase 1 `"NTP"` (`CSeq 2`) -> rejected with `461`.
+        // - Default `NtpWithPtpFallback` tries Phase 1 `"NTP"` (`CSeq 2`) -> rejected with `461`.
         // - Closes `TimingUdp` and seamlessly retries Phase 1 `"PTP"` (`CSeq 3`) on the exact same
         //   RTSP session URI (`ClockID == 0`, empty `timingPeerList`, `0` bytes on `EventTcp`).
         // - Receiver crystal runs `+64 ppm` fast vs sender `CLOCK_MONOTONIC` while PipeWire runs
@@ -9012,13 +9015,12 @@ mod tests {
             paired_at_unix: 1_700_000_000,
         };
 
-        let mut cfg =
+        let cfg =
             AirPlay2SessionConfig::new(dev.clone(), AirPlay2Auth::PairedCredential(cred.clone()));
         assert_eq!(
             cfg.timing_protocol,
-            TimingProtocolPreference::PtpWithNtpFallback
+            TimingProtocolPreference::NtpWithPtpFallback
         );
-        cfg.timing_protocol = TimingProtocolPreference::NtpWithPtpFallback;
         assert!(cfg.preferred_video_cipher.is_none());
         let mut session = AirPlay2Session::new(cfg);
         let _ = session.poll_output();
@@ -10380,15 +10382,14 @@ mod tests {
                 paired_at_unix: 1_700_000_000,
             };
 
-            // Default is PtpWithNtpFallback; explicitly test NtpWithPtpFallback where previously
-            // maybe_start_audio_and_clock left TimingMode::Ntp when fallback_to_ntp ran before Phase 2.
-            let mut cfg =
+            // Default NtpWithPtpFallback: verify maybe_start_audio_and_clock transitions to
+            // TimingMode::NtpFallback when fallback_to_ntp runs before Phase 2.
+            let cfg =
                 AirPlay2SessionConfig::new_audio_only(dev, AirPlay2Auth::PairedCredential(cred));
             assert_eq!(
                 cfg.timing_protocol,
-                TimingProtocolPreference::PtpWithNtpFallback
+                TimingProtocolPreference::NtpWithPtpFallback
             );
-            cfg.timing_protocol = TimingProtocolPreference::NtpWithPtpFallback;
             let mut session = AirPlay2Session::new(cfg);
             let _ = drain_all_outputs(&mut session);
 

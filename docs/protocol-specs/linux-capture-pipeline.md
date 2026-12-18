@@ -186,12 +186,12 @@ ThrowBeam negotiates `48,000 Hz` lossless audio (`0x100000` ALAC / `0x8000` LPCM
 
 ## 5. Lock-Free A/V Sync, Static-Screen Keepalive (`tvOS 27.2`) & Single-Owner `TokioAirPlay2Client`
 
-### 5.1 Shared Timeline Authority (`TimingClock`) & Outbound-Only `"PTP"` Primary + Unprivileged `"NTP"` Fallback
+### 5.1 Shared Timeline Authority (`TimingClock`) & Primary Unprivileged `"NTP"` + `"PTP"` Fallback
 - `TimingClock` is shared across capture, encoding, `ClockSyncMachine`, and `AirPlay2Session` via `Arc<TimingClock>`.
-- **Default Outbound-Only `"PTP"` Mode (`TimingProtocolPreference::PtpWithNtpFallback`, `"auto"`):**
-  - On PTP-capable receivers (`FeatureSupportsPTP`), negotiates `"timingProtocol": "PTP"` (`SupportsClockPortMatchingOverride: true`) without requiring privileged `:319`/`:320` binds or inbound firewall pinholes, continuously transmitting `28`-byte `0xD7` PTP `TimeAnnounce` packets every `1000 ms` on `AudioControlUdp` and issuing staggered `4.0 s` in-session `OPTIONS *` timing probes whenever `POST /feedback` omits `X-Apple-RequestReceivedTimestamp`.
-- **Automatic Unprivileged `"NTP"` Fallback (or Explicit `THROWBEAM_TIMING_PROTOCOL=ntp`):**
-  - If a receiver lacks `FeatureSupportsPTP`, rejects/downgrades Phase 1 `"PTP"`, or when `"NTP"` is explicitly selected, `RtspSignalingMachine` pre-binds unprivileged `TimingUdp` (`IP_TOS = 0xB8`), negotiates `"timingProtocol": "NTP"` in Phase 1 `SETUP`, answers incoming `32`-byte `0xD2` probes with `32`-byte `0xD3` replies on `TimingUdp` (including during Phase 1 `SETUP`), and transmits `20`-byte `0xD4` NTP `TimeAnnounce` packets every `1000 ms` on `AudioControlUdp` anchored dynamically to the negotiated sample rate (`initial_rtp_ts = 48000` with `4800`-sample `100 ms` lead at `48 kHz`, or `44100` / `4410` at `44.1 kHz`).
+- **Primary Unprivileged `"NTP"` Mode (`TimingProtocolPreference::NtpWithPtpFallback`, default `"auto"`):**
+  - Pre-binds unprivileged `TimingUdp` (`IP_TOS = 0xB8`), negotiates `"timingProtocol": "NTP"` in Phase 1 `SETUP` (avoiding privileged `:319`/`:320` IEEE 1588 ports), answers incoming `32`-byte `0xD2` probes with `32`-byte `0xD3` replies on `TimingUdp` (including during Phase 1 `SETUP`), and transmits `20`-byte `0xD4` NTP `TimeAnnounce` packets every `1000 ms` on `AudioControlUdp` anchored dynamically to the negotiated sample rate (`initial_rtp_ts = 48000` with `4800`-sample `100 ms` lead at `48 kHz`, or `44100` / `4410` at `44.1 kHz`).
+- **Automatic `"PTP"` Fallback & In-Session `OPTIONS *` Probes:**
+  - If a receiver rejects Phase 1 `"NTP"` with non-`200` (or on firewalled `0`-response NTP stall, or when overridden via `THROWBEAM_TIMING_PROTOCOL=ptp`), `RtspSignalingMachine` closes `TimingUdp` and retries Phase 1 `SETUP` on the same session URI with `"timingProtocol": "PTP"`, continuously transmitting `28`-byte `0xD7` PTP `TimeAnnounce` packets every `1000 ms` and issuing staggered `4.0 s` in-session `OPTIONS *` timing probes whenever `POST /feedback` omits `X-Apple-RequestReceivedTimestamp`.
 
 ### 5.2 Static-Screen Keepalive for `tvOS 27.2`
 Wayland PipeWire `ScreenCast` is **damage-driven** and drops to `0 fps` whenever the desktop or window is static. Meanwhile, `AppleTV11,1` (`tvOS 27.2`) advertises `keepAliveSendStatsAsBody = True` in `GET /info` and disconnects sessions whose control or video stream goes silent.

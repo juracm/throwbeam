@@ -1413,13 +1413,16 @@ mod tests {
         assert!(probed.supports_48khz_pcm());
         assert_eq!(probed.preferred_realtime_sample_rate(), 48_000);
 
-        // 2. Drive explicit `"NTP"` AirPlay2Session + TokioAirPlay2Client through
+        // 2. Drive default primary `"NTP"` AirPlay2Session + TokioAirPlay2Client through
         //    Pair-Verify -> Phase 1 `"timingPort"` `0xD2 -> 0xD3` probe -> Streaming -> Teardown
         let cfg = AirPlay2SessionConfig::new(
             receiver.discovered_device(),
             AirPlay2Auth::PairedCredential(receiver.paired_credential()),
-        )
-        .with_timing_protocol(TimingProtocolPreference::NtpWithPtpFallback);
+        );
+        assert_eq!(
+            cfg.timing_protocol,
+            TimingProtocolPreference::NtpWithPtpFallback
+        );
         let session = AirPlay2Session::new(cfg);
         let mut client = TokioAirPlay2Client::with_rng(probed.ip, session, OsRng);
         client
@@ -1558,16 +1561,13 @@ mod tests {
             pre_hb
         );
 
-        // 4. Also verify default `"PTP"` (`PtpWithNtpFallback`) reaches `TimingMode::PtpConfirmed`
+        // 4. Also verify explicit `"PTP"` (`PtpWithNtpFallback`) reaches `TimingMode::PtpConfirmed`
         //    with `DEMO_SINK_CLOCK_ID` and passes `(hdr.network_time >> 63) == 0` enforcement on `DemoLoopbackReceiver`.
         let ptp_cfg = AirPlay2SessionConfig::new(
             receiver.discovered_device(),
             AirPlay2Auth::PairedCredential(receiver.paired_credential()),
-        );
-        assert_eq!(
-            ptp_cfg.timing_protocol,
-            TimingProtocolPreference::PtpWithNtpFallback
-        );
+        )
+        .with_timing_protocol(TimingProtocolPreference::PtpWithNtpFallback);
         let ptp_session = AirPlay2Session::new(ptp_cfg);
         let mut ptp_client = TokioAirPlay2Client::with_rng(probed.ip, ptp_session, OsRng);
         ptp_client

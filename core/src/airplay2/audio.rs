@@ -661,6 +661,7 @@ pub struct AudioFramer {
     aead: ChaCha20Poly1305,
     apply_gain: bool,
     wire_format: RealtimeAudioFormat,
+    use_redundant_audio: bool,
     seq: u16,
     rtp_ts: u32,
     packet_nonce: u64,
@@ -693,6 +694,7 @@ impl AudioFramer {
             aead: ChaCha20Poly1305::new(Key::from_slice(audio_key)),
             apply_gain,
             wire_format,
+            use_redundant_audio: true,
             seq: INITIAL_RTP_SEQ,
             rtp_ts: wire_format.initial_rtp_timestamp(),
             packet_nonce: 0,
@@ -706,6 +708,21 @@ impl AudioFramer {
             #[cfg(test)]
             fast_sim_skip_aead: false,
         }
+    }
+
+    /// Configures whether outbound audio packets use RFC 2198 RED framing (`PT = 97`, `true`)
+    /// or single-frame RTP framing (`PT = 96`, `false` when Phase 2 `SETUP` omitted
+    /// `redundantAudio`).
+    #[inline]
+    pub const fn with_redundant_audio(mut self, enabled: bool) -> Self {
+        self.use_redundant_audio = enabled;
+        self
+    }
+
+    /// Returns `true` when emitting RFC 2198 RED (`PT = 97`) packets (`false` = single `PT = 96`).
+    #[inline]
+    pub const fn uses_redundant_audio(&self) -> bool {
+        self.use_redundant_audio
     }
 
     #[cfg(test)]
@@ -810,7 +827,8 @@ impl AudioFramer {
         }
     }
 
-    /// Frames a pre-encoded ALAC payload into an encrypted RFC 2198 RED (`PT = 97`) UDP datagram.
+    /// Frames a pre-encoded ALAC/LPCM payload into an encrypted RFC 2198 RED (`PT = 97`) or
+    /// single-frame (`PT = 96`, when `uses_redundant_audio() == false`) UDP datagram.
     pub fn frame_alac_payload(&mut self, alac_payload: &[u8]) -> Result<Vec<u8>, CoreError> {
         if alac_payload.is_empty() || alac_payload.len() > MAX_RED_PLAIN_PAYLOAD_BYTES {
             return Err(CoreError::InvalidArgument(format!(
@@ -821,6 +839,62 @@ impl AudioFramer {
 
         let seq = self.seq;
         let ts = self.rtp_ts;
+
+        if !self.use_redundant_audio {
+            let hdr_single = RtpHeader {
+                payload_type: RTP_PAYLOAD_TYPE_AUDIO,
+                seq,
+                timestamp: ts,
+                ssrc: 0,
+            }
+            .pack();
+
+            let wire_len = RTP_HEADER_LEN + alac_payload.len() + AEAD_TAG_LEN + NONCE_TRAILER_LEN;
+            let mut wire = Vec::with_capacity(wire_len);
+            wire.extend_from_slice(&hdr_single);
+            wire.extend_from_slice(alac_payload);
+
+            #[cfg(test)]
+            if self.fast_sim_skip_aead {
+                let nonce = self.packet_nonce;
+                self.packet_nonce = self.packet_nonce.wrapping_add(1);
+                wire.extend_from_slice(&[0u8; AEAD_TAG_LEN]);
+                wire.extend_from_slice(&nonce.to_le_bytes());
+                self.seq = self.seq.wrapping_add(1);
+                self.rtp_ts = self.rtp_ts.wrapping_add(ALAC_SAMPLES_PER_FRAME);
+                self.stats.packets_sent = self.stats.packets_sent.wrapping_add(1);
+                return Ok(wire);
+            }
+
+            let nonce = self.packet_nonce;
+            self.packet_nonce = self.packet_nonce.wrapping_add(1);
+            let mut nonce_bytes = [0u8; 12];
+            nonce_bytes[4..12].copy_from_slice(&nonce.to_le_bytes());
+            let tag = self
+                .aead
+                .encrypt_in_place_detached(
+                    Nonce::from_slice(&nonce_bytes),
+                    &hdr_single[4..12],
+                    &mut wire[RTP_HEADER_LEN..],
+                )
+                .map_err(|e| {
+                    CoreError::Crypto(format!("audio ChaCha20-Poly1305 encryption failed: {e}"))
+                })?;
+            wire.extend_from_slice(tag.as_slice());
+            wire.extend_from_slice(&nonce.to_le_bytes());
+
+            let wire_slice = wire.as_slice();
+            self.ring_buffer.insert_with(seq, ts, |slot_buf| {
+                slot_buf.reserve(wire_slice.len());
+                slot_buf.extend_from_slice(wire_slice);
+                Ok(())
+            })?;
+
+            self.seq = self.seq.wrapping_add(1);
+            self.rtp_ts = self.rtp_ts.wrapping_add(ALAC_SAMPLES_PER_FRAME);
+            self.stats.packets_sent = self.stats.packets_sent.wrapping_add(1);
+            return Ok(wire);
+        }
 
         // Select up to 2 prior frames that fit within MAX_RED_PLAIN_PAYLOAD_BYTES (1436B) on stack
         let mut selected: [(u32, &[u8]); MAX_RED_REDUNDANT_FRAMES] =
@@ -1543,5 +1617,61 @@ mod tests {
         );
         let after_window = framer.handle_nack_datagram_at(t0 + 1_000_000_000, &huge_d5);
         assert_eq!(after_window.len(), MAX_NACK_RETRANSMITS_PER_DATAGRAM);
+    }
+
+    #[test]
+    fn test_audio_framer_non_red_pt96_fallback_and_nack_retransmit() {
+        let key = [0x5Au8; 32];
+        let mut framer =
+            AudioFramer::with_format(&key, false, RealtimeAudioFormat::Alac44kHz16BitStereo)
+                .with_redundant_audio(false);
+        assert!(!framer.uses_redundant_audio());
+
+        let mut tone = StereoTestToneGenerator::with_sample_rate(ALAC_SAMPLE_RATE);
+        let mut expected_pcms = Vec::new();
+        for idx in 0..4usize {
+            let af = tone.next_frame();
+            let wire = framer.frame_audio(&af).expect("frame non-RED PT=96 audio");
+            // 12B RTP header + 1416B verbatim ALAC + 16B tag + 8B nonce = 1452B (1B shorter than PT=97 RED)
+            assert_eq!(
+                wire.len(),
+                RTP_HEADER_LEN + ALAC_APPLE_VERBATIM_BYTES + 16 + 8
+            );
+            assert_eq!(wire[1] & 0x7F, RTP_PAYLOAD_TYPE_AUDIO);
+            let (hdr, plain) = decrypt_audio_packet(&wire, &key).expect("decrypt PT=96");
+            assert_eq!(hdr.payload_type, RTP_PAYLOAD_TYPE_AUDIO);
+            assert_eq!(hdr.seq, INITIAL_RTP_SEQ + idx as u16);
+            assert_eq!(
+                hdr.timestamp,
+                ALAC_SAMPLE_RATE.wrapping_add((idx as u32) * ALAC_SAMPLES_PER_FRAME)
+            );
+            let decoded = decode_alac_apple_verbatim(&plain).expect("decode verbatim ALAC");
+            assert_eq!(decoded, af.payload);
+            expected_pcms.push(af.payload);
+        }
+
+        // NACK for seq 2 must retransmit the exact PT=96 packet with [0x80, 0xD6, seq_hi, seq_lo] prefix
+        let nack = [
+            0x80u8,
+            RTP_PAYLOAD_TYPE_NACK,
+            0x00,
+            0x02,
+            0x00,
+            0x01,
+            0x00,
+            0x00,
+        ];
+        let resends = framer.handle_nack_datagram_at(1_000_000_000, &nack);
+        assert_eq!(resends.len(), 1);
+        assert_eq!(
+            &resends[0][..4],
+            &[0x80, RTP_PAYLOAD_TYPE_RESEND, 0x00, 0x02]
+        );
+        let (re_hdr, re_plain) =
+            decrypt_audio_packet(&resends[0][4..], &key).expect("decrypt NACK PT=96");
+        assert_eq!(re_hdr.payload_type, RTP_PAYLOAD_TYPE_AUDIO);
+        assert_eq!(re_hdr.seq, 2);
+        let re_decoded = decode_alac_apple_verbatim(&re_plain).expect("decode NACK ALAC");
+        assert_eq!(re_decoded, expected_pcms[1]);
     }
 }

@@ -735,6 +735,8 @@ mod loopback_matrix {
         video_setup_requests: AtomicU64,
         feedback_requests: AtomicU64,
         audio_packets_decrypted: AtomicU64,
+        audio_packets_pt96: AtomicU64,
+        audio_packets_pt97: AtomicU64,
         video_frames_received: AtomicU64,
         ptp_0xd7_received: AtomicU64,
         ntp_0xd4_received: AtomicU64,
@@ -1983,6 +1985,17 @@ mod loopback_matrix {
                                 .stats
                                 .audio_packets_decrypted
                                 .fetch_add(1, Ordering::Relaxed);
+                            if hdr.payload_type == RTP_PAYLOAD_TYPE_AUDIO_RED {
+                                shared
+                                    .stats
+                                    .audio_packets_pt97
+                                    .fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                shared
+                                    .stats
+                                    .audio_packets_pt96
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
@@ -2382,9 +2395,27 @@ mod loopback_matrix {
 
         assert_eq!(sim.stats.transient_pair_ok.load(Ordering::Relaxed), 1);
         // Attempt 1 (F59 44.1k + red) -> 400, Attempt 2 (legacy 44.1k + red) -> 400,
-        // Attempt 3 (minimal legacy 44.1k without redundantAudio) -> 200 OK with top-level ports!
+        // Attempt 3 (minimal legacy 44.1k without redundantAudio) -> 200 OK with top-level ports
+        // and non-RED PT=96 audio framing!
         assert_eq!(sim.stats.audio_setup_requests.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            client
+                .protocol()
+                .rtsp()
+                .and_then(|r| r.audio_params())
+                .map(|a| a.redundant_audio),
+            Some(false)
+        );
         assert!(sim.stats.audio_packets_decrypted.load(Ordering::Relaxed) >= 1);
+        assert!(
+            sim.stats.audio_packets_pt96.load(Ordering::Relaxed) >= 1,
+            "Step 3 fallback omitting redundantAudio must emit PT=96 packets"
+        );
+        assert_eq!(
+            sim.stats.audio_packets_pt97.load(Ordering::Relaxed),
+            0,
+            "Step 3 fallback omitting redundantAudio must not emit PT=97 RED packets"
+        );
 
         sim.shutdown().await;
     }
@@ -2416,6 +2447,10 @@ mod loopback_matrix {
             lg_client.protocol().timing_fallback_reason(),
             Some(TimingFallbackReason::ReceiverRejectedPtpSetup { status: 200 })
         );
+        assert!(
+            lg_client.protocol().local_timing_port() > 0,
+            "implicit 200 OK NTP downgrade must bind TimingUdp and advertise timingPort via Phase 1 NTP re-SETUP"
+        );
 
         // Live volume adjustment returns 451 on LG line-out; must NOT fail the session!
         let now = lg_client.now_ns();
@@ -2428,6 +2463,16 @@ mod loopback_matrix {
         assert!(lg_client.protocol().is_streaming_ready());
 
         clean_teardown(&mut lg_client).await;
+        assert_eq!(lg.stats.ptp_setup_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            lg.stats.ntp_setup_attempts.load(Ordering::Relaxed),
+            1,
+            "implicit 200 OK NTP downgrade must re-send Phase 1 NTP SETUP carrying local timingPort"
+        );
+        assert!(
+            lg.stats.ntp_probes_answered.load(Ordering::Relaxed) >= 1,
+            "receiver must receive our timingPort and complete 0xD2 -> 0xD3 calibration"
+        );
         lg.shutdown().await;
 
         // Part B: Sony Bravia slower SETUP/RECORD + AES-128-CTR cipher probe fallback + 415 feedback tolerance

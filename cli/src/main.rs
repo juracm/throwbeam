@@ -1350,6 +1350,48 @@ struct CliConnectedHandshake {
     fell_back_to_ntp: bool,
 }
 
+const CLI_NTP_STALL_FIREWALL_HINT: &str = " (NTP timing received 0 responses and PTP fallback also failed — check whether your local firewall, e.g. UFW, is blocking inbound LAN UDP from the receiver)";
+
+#[inline]
+fn format_cli_handshake_error(base: String, fell_back_to_ptp: bool) -> String {
+    if fell_back_to_ptp {
+        format!("{base}{CLI_NTP_STALL_FIREWALL_HINT}")
+    } else {
+        base
+    }
+}
+
+/// Builds the standalone PipeWire audio capture configuration for `throwbeam-cli cast --audio-only`.
+///
+/// Defaults to ThrowBeam's virtual output sink (`throwbeam_virtual_sink`, `manage_default_sink = true`,
+/// muting local speakers and matching Mirror Display / GUI Audio-Only) unless `--audio-app` targets
+/// a specific application stream.
+fn build_cli_audio_only_capture_config(
+    audio_app: Option<&str>,
+    audio_target: Option<AudioIsolationTarget>,
+    virtual_sink_description: Option<String>,
+    sample_rate: u32,
+) -> StandaloneAudioCaptureConfig {
+    match (audio_app, audio_target) {
+        (Some(_), Some(target)) => {
+            StandaloneAudioCaptureConfig::for_target(target, virtual_sink_description)
+                .with_sample_rate(sample_rate)
+        }
+        _ => {
+            let desc = virtual_sink_description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| Some("ThrowBeam".to_string()));
+            StandaloneAudioCaptureConfig::virtual_sink(desc)
+                .with_sample_rate(sample_rate)
+                .with_manage_default_sink(true)
+                .without_silence_pacing()
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn connect_and_drive_cli_handshake<FPin, PinFut>(
     device: &DiscoveredDevice,
@@ -1379,7 +1421,10 @@ where
         let now = tokio::time::Instant::now();
         budget.resume_network(now);
         if budget.remaining_outer(now).is_zero() {
-            return Err("Connection timed out waiting for receiver handshake".to_string());
+            return Err(format_cli_handshake_error(
+                "Connection timed out waiting for receiver handshake".to_string(),
+                fell_back_to_ptp,
+            ));
         }
 
         let mut session_cfg = AirPlay2SessionConfig::new(device.clone(), current_auth.clone())
@@ -1445,7 +1490,10 @@ where
                     budget.reset_attempt(tokio::time::Instant::now());
                     continue 'attempt;
                 }
-                return Err(format!("Failed to connect control channel: {e}"));
+                return Err(format_cli_handshake_error(
+                    format!("Failed to connect control channel: {e}"),
+                    fell_back_to_ptp,
+                ));
             }
             Err(_elapsed) => {
                 let now = tokio::time::Instant::now();
@@ -1478,7 +1526,10 @@ where
                     budget.reset_attempt(tokio::time::Instant::now());
                     continue 'attempt;
                 }
-                return Err("Connection timed out waiting for receiver control channel".to_string());
+                return Err(format_cli_handshake_error(
+                    "Connection timed out waiting for receiver control channel".to_string(),
+                    fell_back_to_ptp,
+                ));
             }
         };
 
@@ -1559,7 +1610,10 @@ where
                 budget.resume_network(resume_now);
                 if budget.remaining_outer(resume_now).is_zero() {
                     best_effort_teardown(&mut client, timeouts.fallback_teardown).await;
-                    return Err("Connection timed out waiting for receiver handshake".to_string());
+                    return Err(format_cli_handshake_error(
+                        "Connection timed out waiting for receiver handshake".to_string(),
+                        fell_back_to_ptp,
+                    ));
                 }
 
                 if matches!(current_auth, AirPlay2Auth::InteractiveOnScreenPin) {
@@ -1654,9 +1708,10 @@ where
 
                     if budget.remaining_outer(now).is_zero() {
                         best_effort_teardown(&mut client, timeouts.fallback_teardown).await;
-                        return Err(
-                            "Connection timed out waiting for receiver handshake".to_string()
-                        );
+                        return Err(format_cli_handshake_error(
+                            "Connection timed out waiting for receiver handshake".to_string(),
+                            fell_back_to_ptp,
+                        ));
                     }
                 }
                 Ok(Err(e)) => {
@@ -1701,7 +1756,10 @@ where
                         budget.reset_attempt(tokio::time::Instant::now());
                         continue 'attempt;
                     }
-                    return Err(format!("Session handshake failed: {e}"));
+                    return Err(format_cli_handshake_error(
+                        format!("Session handshake failed: {e}"),
+                        fell_back_to_ptp,
+                    ));
                 }
                 Err(_elapsed) => {
                     while let Some(ev) = client.pop_event() {
@@ -1744,7 +1802,10 @@ where
                         budget.reset_attempt(tokio::time::Instant::now());
                         continue 'attempt;
                     }
-                    return Err("Connection timed out waiting for receiver handshake".to_string());
+                    return Err(format_cli_handshake_error(
+                        "Connection timed out waiting for receiver handshake".to_string(),
+                        fell_back_to_ptp,
+                    ));
                 }
             }
         }
@@ -2465,14 +2526,12 @@ async fn run_cast_async(
     };
 
     let mut pipeline = if effective_audio_only {
-        let standalone_cfg = match (audio_app.as_deref(), audio_target.clone()) {
-            (Some(_), Some(target)) => {
-                StandaloneAudioCaptureConfig::for_target(target, virtual_sink_description.clone())
-                    .with_sample_rate(target_audio_sr)
-            }
-            _ => StandaloneAudioCaptureConfig::default_sink_monitor()
-                .with_sample_rate(target_audio_sr),
-        };
+        let standalone_cfg = build_cli_audio_only_capture_config(
+            audio_app.as_deref(),
+            audio_target.clone(),
+            virtual_sink_description.clone(),
+            target_audio_sr,
+        );
         println!(
             "[ThrowBeam] Starting standalone PipeWire audio-only pipeline (rate={target_audio_sr} Hz, audio={:?}, portal=bypassed)...",
             audio_target
@@ -4104,5 +4163,40 @@ mod tests {
         assert_eq!(decoded.abr_congestion_level, 0);
         assert_eq!(decoded.abr_adjustments_count, 0);
         assert!(!decoded.audio_only_mode);
+    }
+
+    #[test]
+    fn test_cli_audio_only_capture_config_uses_virtual_sink_and_firewall_hint() {
+        let default_cfg = build_cli_audio_only_capture_config(
+            None,
+            parse_audio_app_selector(None),
+            Some("ThrowBeam (Living Room)".to_string()),
+            44_100,
+        );
+        assert!(default_cfg.uses_virtual_sink());
+        assert!(default_cfg.manage_default_sink);
+        assert_eq!(default_cfg.sample_rate, 44_100);
+        assert!(!default_cfg.silence_pacing.enabled);
+        assert_eq!(
+            default_cfg.source,
+            throwbeam_linux::AudioCaptureSource::VirtualSink {
+                description: Some("ThrowBeam (Living Room)".to_string()),
+            }
+        );
+
+        let app_cfg = build_cli_audio_only_capture_config(
+            Some("spotify"),
+            parse_audio_app_selector(Some("spotify")),
+            Some("ThrowBeam (Living Room)".to_string()),
+            48_000,
+        );
+        assert!(!app_cfg.uses_virtual_sink());
+        assert!(!app_cfg.manage_default_sink);
+        assert_eq!(app_cfg.sample_rate, 48_000);
+
+        let plain = format_cli_handshake_error("Session handshake failed: timeout".into(), false);
+        assert_eq!(plain, "Session handshake failed: timeout");
+        let hinted = format_cli_handshake_error("Session handshake failed: timeout".into(), true);
+        assert!(hinted.contains("UFW") && hinted.contains("inbound LAN UDP"));
     }
 }
