@@ -345,7 +345,7 @@ pre code {
 
 .device-stage {
   position: relative;
-  width: min(100%, 380px);
+  width: min(100%, 368px);
 }
 
 .device-glow {
@@ -702,6 +702,7 @@ pre code {
   padding: 0.56rem 1.05rem;
   border-radius: var(--radius-pill);
   cursor: pointer;
+  white-space: nowrap;
   transition: background-color 0.16s ease, color 0.16s ease;
 }
 
@@ -760,10 +761,14 @@ pre code {
 }
 
 .showcase-media img {
-  max-height: 540px;
+  max-height: 560px;
   width: auto;
   border-radius: 20px;
   box-shadow: var(--shadow-shot);
+}
+
+.showcase-media-tall img {
+  max-height: 680px;
 }
 
 .showcase-media-compact {

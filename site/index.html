@@ -55,6 +55,7 @@
         "image": "https://throwbeam.com/assets/social-preview.png",
         "screenshot": [
           "https://throwbeam.com/assets/screenshots/control-sheet-streaming.png",
+          "https://throwbeam.com/assets/screenshots/control-sheet-audio-only.png",
           "https://throwbeam.com/assets/screenshots/control-sheet-idle.png",
           "https://throwbeam.com/assets/screenshots/diagnostics-drawer.png",
           "https://throwbeam.com/assets/screenshots/pin-modal.png"
@@ -181,7 +182,7 @@
           <div class="device-stage">
             <div class="device-glow" aria-hidden="true"></div>
             <figure class="hero-shot">
-              <img src="./assets/screenshots/control-sheet-streaming.png" alt="ThrowBeam Control Sheet mirroring a Linux desktop with live volume and display controls" width="476" height="680" decoding="async">
+              <img src="./assets/screenshots/control-sheet-streaming.png" alt="ThrowBeam Control Sheet mirroring a Linux desktop with 4-way mode switcher, quality presets, live volume, and receiver controls" width="476" height="720" decoding="async">
               <figcaption class="shot-pill">
                 <span class="shot-pill-dot" aria-hidden="true"></span>
                 <span>ThrowBeam Control Sheet &middot; 1080p60 Mirroring &amp; Audio</span>
@@ -388,7 +389,7 @@
           <p class="section-kicker">Screenshots</p>
           <h2>Clean controls, right from your top bar</h2>
           <p class="section-sub">
-            Pick a TV, switch what you&rsquo;re sharing, adjust volume, or enter a pairing code
+            Pick a TV or speaker, switch modes or quality, adjust volume, or enter a pairing code
             from one compact window.
           </p>
         </div>
@@ -396,6 +397,7 @@
         <div class="showcase">
           <div class="showcase-tabs" role="tablist" aria-label="ThrowBeam interface screenshots">
             <button class="tab-btn is-active" type="button" role="tab" id="tab-streaming" aria-selected="true" aria-controls="panel-streaming" tabindex="0">Streaming</button>
+            <button class="tab-btn" type="button" role="tab" id="tab-audio-only" aria-selected="false" aria-controls="panel-audio-only" tabindex="-1">Audio Only</button>
             <button class="tab-btn" type="button" role="tab" id="tab-discovery" aria-selected="false" aria-controls="panel-discovery" tabindex="-1">Discovery</button>
             <button class="tab-btn" type="button" role="tab" id="tab-details" aria-selected="false" aria-controls="panel-details" tabindex="-1">Stream Diagnostics</button>
             <button class="tab-btn" type="button" role="tab" id="tab-pin" aria-selected="false" aria-controls="panel-pin" tabindex="-1">PIN Pairing</button>
@@ -404,7 +406,7 @@
           <div class="showcase-stage">
             <div class="showcase-panel" role="tabpanel" id="panel-streaming" aria-labelledby="tab-streaming">
               <div class="showcase-media">
-                <img src="./assets/screenshots/control-sheet-streaming.png" alt="ThrowBeam Control Sheet streaming to a TV with display mode switcher and volume slider" width="476" height="680" loading="lazy" decoding="async">
+                <img src="./assets/screenshots/control-sheet-streaming.png" alt="ThrowBeam Control Sheet mirroring a Linux desktop with 4-way mode switcher, quality presets, volume slider, and discovered receivers" width="476" height="720" loading="lazy" decoding="async">
               </div>
               <div class="showcase-copy">
                 <span class="panel-tag">Streaming</span>
@@ -423,9 +425,28 @@
               </div>
             </div>
 
+            <div class="showcase-panel" role="tabpanel" id="panel-audio-only" aria-labelledby="tab-audio-only" hidden>
+              <div class="showcase-media">
+                <img src="./assets/screenshots/control-sheet-audio-only.png" alt="ThrowBeam Control Sheet streaming lossless ALAC audio only to Kitchen Speaker with NTP clock sync and live volume control" width="476" height="680" loading="lazy" decoding="async">
+              </div>
+              <div class="showcase-copy">
+                <span class="panel-tag">Audio Only</span>
+                <h3>Lossless audio to speakers &amp; TVs, zero screen capture</h3>
+                <p>
+                  Stream lossless 16-bit ALAC audio to HomePod, AirPlay&nbsp;2 speakers, and TVs
+                  with zero Wayland ScreenCast prompt and zero video encoding overhead.
+                </p>
+                <ul class="check-list">
+                  <li>Routes desktop audio through an isolated <code>ThrowBeam</code> PipeWire virtual sink, keeping local laptop speakers muted</li>
+                  <li>Automatically restores your previous default audio output when you stop casting</li>
+                  <li>Live receiver volume control and unprivileged NTP clock sync right from the Control Sheet</li>
+                </ul>
+              </div>
+            </div>
+
             <div class="showcase-panel" role="tabpanel" id="panel-discovery" aria-labelledby="tab-discovery" hidden>
               <div class="showcase-media">
-                <img src="./assets/screenshots/control-sheet-idle.png" alt="ThrowBeam Control Sheet listing discovered wireless displays on the local network" width="476" height="640" loading="lazy" decoding="async">
+                <img src="./assets/screenshots/control-sheet-idle.png" alt="ThrowBeam Control Sheet listing discovered wireless displays and audio-only speakers on the local network" width="476" height="680" loading="lazy" decoding="async">
               </div>
               <div class="showcase-copy">
                 <span class="panel-tag">Discovery</span>
@@ -443,8 +464,8 @@
             </div>
 
             <div class="showcase-panel" role="tabpanel" id="panel-details" aria-labelledby="tab-details" hidden>
-              <div class="showcase-media">
-                <img src="./assets/screenshots/diagnostics-drawer.png" alt="ThrowBeam Stream Diagnostics drawer showing video quality, hardware acceleration, Wi-Fi signal, and Copy Report button" width="476" height="860" loading="lazy" decoding="async">
+              <div class="showcase-media showcase-media-tall">
+                <img src="./assets/screenshots/diagnostics-drawer.png" alt="ThrowBeam Stream Diagnostics drawer showing VA-API hardware pipeline, live adaptive bitrate, clock sync, Wi-Fi signal, and Copy Report button" width="476" height="990" loading="lazy" decoding="async">
               </div>
               <div class="showcase-copy">
                 <span class="panel-tag">Stream Diagnostics</span>
@@ -463,7 +484,7 @@
 
             <div class="showcase-panel" role="tabpanel" id="panel-pin" aria-labelledby="tab-pin" hidden>
               <div class="showcase-media showcase-media-compact">
-                <img src="./assets/screenshots/pin-modal.png" alt="ThrowBeam 4-digit PIN pairing dialog" width="448" height="276" loading="lazy" decoding="async">
+                <img src="./assets/screenshots/pin-modal.png" alt="ThrowBeam 4-digit PIN pairing dialog for Living Room" width="448" height="276" loading="lazy" decoding="async">
               </div>
               <div class="showcase-copy">
                 <span class="panel-tag">PIN Pairing</span>

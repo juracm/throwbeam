@@ -59,6 +59,7 @@ jobs:
               "assets/demo.webp",
               "assets/demo-hd.avif",
               "assets/screenshots/control-sheet-streaming.png",
+              "assets/screenshots/control-sheet-audio-only.png",
               "assets/screenshots/control-sheet-idle.png",
               "assets/screenshots/diagnostics-drawer.png",
               "assets/screenshots/pin-modal.png",

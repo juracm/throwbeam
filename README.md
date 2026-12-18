@@ -41,28 +41,36 @@ I use an Ubuntu laptop every day, and it always annoyed me having to grab a MacB
 <div align="center">
 <table>
   <tr>
-    <td align="center" valign="top" width="50%">
-      <img src="assets/screenshots/control-sheet-streaming.png" alt="ThrowBeam Control Sheet mirroring a desktop with live volume and display controls" width="340" />
+    <td align="center" valign="top" width="33%">
+      <img src="assets/screenshots/control-sheet-streaming.png" alt="ThrowBeam Control Sheet mirroring a Linux desktop with 4-way mode switcher, quality presets, and live TV volume controls" width="260" />
       <br />
       <strong>Streaming</strong><br />
-      <sub>Live mirror, window, virtual display &amp; TV volume controls</sub>
+      <sub>4-way mode switcher, quality presets &amp; TV volume</sub>
     </td>
-    <td align="center" valign="top" width="50%">
-      <img src="assets/screenshots/control-sheet-idle.png" alt="ThrowBeam Control Sheet listing discovered TVs and receivers" width="340" />
+    <td align="center" valign="top" width="33%">
+      <img src="assets/screenshots/control-sheet-audio-only.png" alt="ThrowBeam Control Sheet streaming lossless ALAC audio only to an AirPlay 2 speaker with NTP clock sync" width="260" />
+      <br />
+      <strong>Audio Only</strong><br />
+      <sub>Lossless ALAC to HomePod &amp; AirPlay 2 speakers</sub>
+    </td>
+    <td align="center" valign="top" width="33%">
+      <img src="assets/screenshots/control-sheet-idle.png" alt="ThrowBeam Control Sheet listing discovered wireless displays and audio-only speakers" width="260" />
       <br />
       <strong>Discovery</strong><br />
-      <sub>Automatic local network discovery &amp; quick connect</sub>
+      <sub>Automatic Wi-Fi discovery for TVs &amp; speakers</sub>
     </td>
   </tr>
+</table>
+<table>
   <tr>
     <td align="center" valign="top" width="50%">
-      <img src="assets/screenshots/diagnostics-drawer.png" alt="ThrowBeam Stream Diagnostics drawer showing video quality, hardware acceleration, and connection status" width="340" />
+      <img src="assets/screenshots/diagnostics-drawer.png" alt="ThrowBeam Stream Diagnostics drawer showing VA-API pipeline, live adaptive bitrate, NTP/PTP clock sync, and Wi-Fi signal" width="340" />
       <br />
       <strong>Stream Diagnostics</strong><br />
-      <sub>Video quality, hardware acceleration &amp; live status</sub>
+      <sub>VA-API pipeline, live ABR bitrate &amp; NTP/PTP sync</sub>
     </td>
     <td align="center" valign="top" width="50%">
-      <img src="assets/screenshots/pin-modal.png" alt="ThrowBeam 4-digit PIN pairing dialog" width="340" />
+      <img src="assets/screenshots/pin-modal.png" alt="ThrowBeam 4-digit PIN pairing dialog for Living Room" width="340" />
       <br />
       <strong>PIN Pairing</strong><br />
       <sub>Guided 4-digit PIN pairing for Apple TV</sub>
