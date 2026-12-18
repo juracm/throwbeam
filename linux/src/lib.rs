@@ -10,6 +10,8 @@
 //! `throwbeam-linux` bridges Linux desktop multimedia subsystems into the sans-I/O protocol
 //! engine provided by `throwbeam-core` (`throwbeam_core`):
 //!
+//! - [`autostart`]: Cross-packaging Linux login autostart (`~/.config/autostart` desktop entry
+//!   on native packages, `org.freedesktop.portal.Background` inside Flatpak sandboxes).
 //! - [`portal`]: Wayland `xdg-desktop-portal` `ScreenCast` sessions (`ashpd`) with `0600`
 //!   per-mode `restore_token` persistence and compositor disconnect detection.
 //! - [`pw_video`]: Real-time PipeWire video capture supporting GNOME Mutter two-pod `DMA-BUF`
@@ -41,6 +43,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 #![deny(clippy::missing_safety_doc)]
 
+pub mod autostart;
 pub mod avahi;
 pub mod clock;
 pub mod doctor;
@@ -59,6 +62,11 @@ use throwbeam_core::{
     FrameSource, PixelFormat, VideoFrame, ZeroCopyBufferHandle,
 };
 
+pub use autostart::{
+    autostart_desktop_path, flatpak_autostart_state_path, is_flatpak_sandbox,
+    is_flatpak_sandbox_at, read_autostart_state, set_autostart_enabled, AutostartBackend,
+    AutostartState, AUTOSTART_DESKTOP_FILENAME,
+};
 pub use avahi::discover_avahi_receivers;
 pub use clock::{raw_clock_monotonic_ns, MonotonicClockBase};
 pub use doctor::{
