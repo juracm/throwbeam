@@ -1193,8 +1193,8 @@ pub(crate) fn idle_discovery_header_subtitle(
             Cow::Borrowed(locale.header_discovery_unavailable()),
             AP_TEXT_SECONDARY,
         ),
-        (n, DiscoveryState::Scanning) => (locale.header_displays_refreshing(n), AP_TEXT_SECONDARY),
-        (n, _) => (locale.header_displays_available(n), AP_TEXT_SECONDARY),
+        (n, DiscoveryState::Scanning) => (locale.header_receivers_refreshing(n), AP_TEXT_SECONDARY),
+        (n, _) => (locale.header_receivers_available(n), AP_TEXT_SECONDARY),
     }
 }
 
@@ -2524,10 +2524,10 @@ mod tests {
 
         let (sub_refresh_one, _) =
             idle_discovery_header_subtitle(1, &DiscoveryState::Scanning, Locale::En);
-        assert_eq!(sub_refresh_one, "1 wireless display · Refreshing…");
+        assert_eq!(sub_refresh_one, "1 receiver · Refreshing…");
         let (sub_avail_two, _) =
             idle_discovery_header_subtitle(2, &DiscoveryState::Ready, Locale::En);
-        assert_eq!(sub_avail_two, "2 wireless displays available");
+        assert_eq!(sub_avail_two, "2 receivers available");
 
         let err_state = DiscoveryState::Error("AirPlay 2 mDNS bind failed".to_string());
         let (sub_err, _) = idle_discovery_header_subtitle(0, &err_state, Locale::En);

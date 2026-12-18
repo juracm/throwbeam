@@ -283,11 +283,15 @@ impl ThrowBeamTray {
                 render_tray_icon_sized(48, false),
                 render_tray_icon_sized(32, false),
                 render_tray_icon_sized(24, false),
+                render_tray_icon_sized(22, false),
+                render_tray_icon_sized(16, false),
             ]),
             active_icons: Arc::new(vec![
                 render_tray_icon_sized(48, true),
                 render_tray_icon_sized(32, true),
                 render_tray_icon_sized(24, true),
+                render_tray_icon_sized(22, true),
+                render_tray_icon_sized(16, true),
             ]),
             menu_icons: Arc::new(TrayMenuIcons::generate()),
         }
@@ -708,92 +712,206 @@ fn blend_over_rgba(dst: &mut [u8; 4], src_rgb: [u8; 3], src_a: f32) {
     dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
-/// Renders the ThrowBeam display-and-beam tray icon at `24×24` in **big-endian ARGB32**
-/// (`[A, R, G, B]`) network byte order.
+/// Exact unsigned distance from `(px, py)` to a 90-degree circular arc centered at
+/// `(cx, cy)` with radius `r` spanning the quadrant given by signs `(sx, sy)` in `{-1.0, +1.0}`.
+#[inline]
+fn dist_quarter_arc(px: f32, py: f32, cx: f32, cy: f32, r: f32, sx: f32, sy: f32) -> f32 {
+    let dx = (px - cx) * sx;
+    let dy = (py - cy) * sy;
+    if dx >= 0.0 && dy >= 0.0 {
+        (dx.hypot(dy) - r).abs()
+    } else {
+        (dx - r).hypot(dy).min(dx.hypot(dy - r))
+    }
+}
+
+/// Exact unsigned distance to the centerline of the official ThrowBeam open display bezel
+/// (`assets/com.throwbeam.ThrowBeam.svg`, `viewBox 0 0 128 128`).
+#[inline]
+fn dist_throwbeam_open_bezel(x: f32, y: f32) -> f32 {
+    let d_left = sd_segment(x, y, 29.5, 65.5, 29.5, 41.5);
+    let d_tl = dist_quarter_arc(x, y, 41.0, 41.5, 11.5, -1.0, -1.0);
+    let d_top = sd_segment(x, y, 41.0, 30.0, 91.0, 30.0);
+    let d_tr = dist_quarter_arc(x, y, 91.0, 41.5, 11.5, 1.0, -1.0);
+    let d_right = sd_segment(x, y, 102.5, 41.5, 102.5, 74.0);
+    let d_br = dist_quarter_arc(x, y, 91.0, 74.0, 11.5, 1.0, 1.0);
+    let d_bot = sd_segment(x, y, 91.0, 85.5, 76.5, 85.5);
+    d_left
+        .min(d_tl)
+        .min(d_top)
+        .min(d_tr)
+        .min(d_right)
+        .min(d_br)
+        .min(d_bot)
+}
+
+/// Exact signed distance to the official ThrowBeam two-facet diagonal beam wedge
+/// (`assets/com.throwbeam.ThrowBeam.svg`, `viewBox 0 0 128 128`).
+#[inline]
+fn sd_throwbeam_beam(x: f32, y: f32) -> f32 {
+    // Bottom edge: (87.11, 67.65) -> (43.73, 87.32)
+    const BOT_TX: f32 = -0.910_76;
+    const BOT_TY: f32 = 0.412_97;
+    const BOT_NX: f32 = 0.412_97;
+    const BOT_NY: f32 = 0.910_76;
+
+    // Left edge: (38.11, 81.91) -> (52.99, 45.45)
+    const LEFT_TX: f32 = 0.377_86;
+    const LEFT_TY: f32 = -0.925_86;
+    const LEFT_NX: f32 = -0.925_86;
+    const LEFT_NY: f32 = -0.377_86;
+
+    // Pairwise-disjoint rounded corner Voronoi wedges matching the SVG arcs/quadratics
+    if x > 85.25 && y < 47.25 {
+        return (x - 85.25).hypot(y - 47.25) - 5.50;
+    }
+    if x < 58.50 && (x - 58.50) * LEFT_TX + (y - 47.70) * LEFT_TY > 0.0 {
+        return (x - 58.50).hypot(y - 47.70) - 5.95;
+    }
+    if y > 62.00 && (x - 84.55) * (-BOT_TX) + (y - 62.00) * (-BOT_TY) > 0.0 {
+        return (x - 84.55).hypot(y - 62.00) - 6.20;
+    }
+    if (x - 42.00) * (-LEFT_TX) + (y - 83.50) * (-LEFT_TY) > 0.0
+        && (x - 42.00) * BOT_TX + (y - 83.50) * BOT_TY > 0.0
+    {
+        return (x - 42.00).hypot(y - 83.50) - 4.20;
+    }
+
+    let h_top = 41.75 - y;
+    let h_right = x - 90.75;
+    let h_bot = (x - 87.11) * BOT_NX + (y - 67.65) * BOT_NY;
+    let h_left = (x - 38.11) * LEFT_NX + (y - 81.91) * LEFT_NY;
+    h_top.max(h_right).max(h_bot).max(h_left)
+}
+
+/// Signed distance to the diagonal crease `(38.80, 86.22) -> (89.14, 43.36)` splitting
+/// the upper-left (`< 0`) and lower-right (`> 0`) ThrowBeam beam facets.
+#[inline]
+fn beam_crease_sd(x: f32, y: f32) -> f32 {
+    (x - 38.80) * 0.648_27 + (y - 86.22) * 0.761_41
+}
+
+#[inline]
+fn linear_grad_t(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let denom = (dx * dx + dy * dy).max(1e-6);
+    (((x - x0) * dx + (y - y0) * dy) / denom).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn over_premul(dst: &mut [f32; 4], rgb: [u8; 3], alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 1e-4 {
+        return;
+    }
+    let inv = 1.0 - a;
+    dst[0] = (rgb[0] as f32 / 255.0) * a + dst[0] * inv;
+    dst[1] = (rgb[1] as f32 / 255.0) * a + dst[1] * inv;
+    dst[2] = (rgb[2] as f32 / 255.0) * a + dst[2] * inv;
+    dst[3] = a + dst[3] * inv;
+}
+
+#[inline]
+fn premul_avg_to_rgba(acc: [f32; 4], inv_samples: f32) -> [u8; 4] {
+    let a = (acc[3] * inv_samples).clamp(0.0, 1.0);
+    if a <= 1.0 / 512.0 {
+        return [0, 0, 0, 0];
+    }
+    let r = ((acc[0] * inv_samples) / a).clamp(0.0, 1.0);
+    let g = ((acc[1] * inv_samples) / a).clamp(0.0, 1.0);
+    let b = ((acc[2] * inv_samples) / a).clamp(0.0, 1.0);
+    [
+        (r * 255.0).round() as u8,
+        (g * 255.0).round() as u8,
+        (b * 255.0).round() as u8,
+        (a * 255.0).round() as u8,
+    ]
+}
+
+/// Renders the ThrowBeam open-display-frame + diagonal-beam tray icon at `24×24` in
+/// **big-endian ARGB32** (`[A, R, G, B]`) network byte order.
 #[cfg(test)]
 pub fn render_tray_icon_argb32(active: bool) -> Icon {
     render_tray_icon_sized(24, active)
 }
 
-/// Renders a crisp anti-aliased ThrowBeam squircle icon in sRGB RGBA (`[R, G, B, A]`)
+/// Renders a crisp 4×4 supersampled ThrowBeam app squircle icon in sRGB RGBA (`[R, G, B, A]`)
 /// for Wayland `xdg-toplevel-icon-v1` / Alt-Tab window chrome.
 ///
-/// Motif: rounded display frame containing a bottom-left origin dot and two concentric
-/// quarter-arc beam waves projecting diagonally upward-right across the screen.
+/// Matches `assets/com.throwbeam.ThrowBeam.svg` (`viewBox 0 0 128 128`) and the Control Sheet
+/// header squircle: dark navy gradient squircle (`#1A2D50` → `#0E1A30`), cyan origin dot
+/// (`#38BDF8`), two-facet diagonal cyan beam (`#0A84FF→#1E9EFF` / `#2BB5FF→#5EE2FF`), and
+/// crisp white open display bezel (`#FFFFFF`).
 pub fn render_throwbeam_window_icon_rgba(size: usize) -> Vec<u8> {
-    let s = size as f32;
+    const SS: usize = 4;
+    const INV_SAMPLES: f32 = 1.0 / (SS * SS) as f32;
     let mut rgba_buf = vec![0u8; size * size * 4];
-    let cx = s * 0.50;
-    let cy = s * 0.50;
-    let badge_hw = s * 0.44;
-    let badge_r = (s * 0.215).max(4.0);
+    if size == 0 {
+        return rgba_buf;
+    }
 
-    // Proportions aligned 1:1 with `THROWBEAM_ARTWORK_LIVE_SVG` (`viewBox="0 0 48 48"`)
-    let screen_hw = s * (14.0 / 48.0);
-    let screen_hh = s * (11.0 / 48.0);
-    let screen_r = (s * (4.5 / 48.0)).max(1.8);
-    let stroke_half = (s * (1.25 / 48.0)).max(0.85);
-
-    let ox = s * (17.5 / 48.0);
-    let oy = s * (29.0 / 48.0);
-    let dot_r = (s * (2.1 / 48.0)).max(1.1);
-    let arc_half = (s * (1.1 / 48.0)).max(0.75);
-    let arc1_r = s * (6.5 / 48.0);
-    let arc2_r = s * (11.5 / 48.0);
+    let svg_per_px = 128.0 / size as f32;
+    let aa = (svg_per_px / SS as f32).max(1e-3);
 
     for y in 0..size {
         for x in 0..size {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let mut out = [0u8; 4];
+            let mut acc = [0.0_f32; 4];
+            for sy in 0..SS {
+                let uy = (y as f32 + (sy as f32 + 0.5) / SS as f32) * svg_per_px;
+                for sx in 0..SS {
+                    let ux = (x as f32 + (sx as f32 + 0.5) / SS as f32) * svg_per_px;
+                    let mut sample = [0.0_f32; 4];
 
-            let sd_badge = sd_rounded_box(px, py, cx, cy, badge_hw, badge_hw, badge_r);
-            let badge_a = smooth_alpha(sd_badge, 1.08);
-            if badge_a > 0.001 {
-                let t = ((py - (cy - badge_hw)) / (2.0 * badge_hw).max(1.0)).clamp(0.0, 1.0);
-                let bg_rgb = lerp_rgb([0x2B, 0x95, 0xFF], [0x00, 0x66, 0xDB], t);
-                blend_over_rgba(&mut out, bg_rgb, badge_a);
+                    // 1. Dark navy gradient rounded squircle (`x=6..122, rx=28`) + subtle rim
+                    let sd_sq = sd_rounded_box(ux, uy, 64.0, 64.0, 58.0, 58.0, 28.0);
+                    let sq_cov = (0.5 - sd_sq / aa).clamp(0.0, 1.0);
+                    if sq_cov > 1e-4 {
+                        let t_bg = linear_grad_t(ux, uy, 16.0, 8.0, 114.0, 120.0);
+                        let bg_rgb = lerp_rgb([0x1A, 0x2D, 0x50], [0x0E, 0x1A, 0x30], t_bg);
+                        over_premul(&mut sample, bg_rgb, sq_cov);
 
-                let sd_border = sd_badge.abs() - (s * 0.015).max(0.6);
-                blend_over_rgba(
-                    &mut out,
-                    [0x80, 0xC2, 0xFF],
-                    smooth_alpha(sd_border, 1.0) * badge_a * 0.55,
-                );
+                        let rim_cov = sq_cov * (0.5 + (sd_sq + 2.2) / aa).clamp(0.0, 1.0);
+                        if rim_cov > 1e-4 {
+                            over_premul(&mut sample, [0x2B, 0x4C, 0x82], rim_cov);
+                        }
+                    }
+
+                    // 2. Cyan origin dot (`cx=27.91, cy=95.49, r=7.5`, `#38BDF8`)
+                    let sd_dot = (ux - 27.91).hypot(uy - 95.49) - 7.5;
+                    let dot_cov = (0.5 - sd_dot / aa).clamp(0.0, 1.0);
+                    if dot_cov > 1e-4 {
+                        over_premul(&mut sample, [0x38, 0xBD, 0xF8], dot_cov);
+                    }
+
+                    // 3. Two-facet diagonal cyan beam
+                    let sd_b = sd_throwbeam_beam(ux, uy);
+                    let beam_cov = (0.5 - sd_b / aa).clamp(0.0, 1.0);
+                    if beam_cov > 1e-4 {
+                        let t_upper = linear_grad_t(ux, uy, 36.0, 88.0, 92.0, 40.0);
+                        let c_upper = lerp_rgb([0x2B, 0xB5, 0xFF], [0x5E, 0xE2, 0xFF], t_upper);
+                        let t_lower = linear_grad_t(ux, uy, 36.0, 88.0, 92.0, 42.0);
+                        let c_lower = lerp_rgb([0x0A, 0x84, 0xFF], [0x1E, 0x9E, 0xFF], t_lower);
+                        let lower_mix = (0.5 + beam_crease_sd(ux, uy) / aa).clamp(0.0, 1.0);
+                        let beam_rgb = lerp_rgb(c_upper, c_lower, lower_mix);
+                        over_premul(&mut sample, beam_rgb, beam_cov);
+                    }
+
+                    // 4. Crisp white open display bezel (`stroke-width="10.5"`, round caps/joins)
+                    let sd_bezel = dist_throwbeam_open_bezel(ux, uy) - 5.25;
+                    let bezel_cov = (0.5 - sd_bezel / aa).clamp(0.0, 1.0);
+                    if bezel_cov > 1e-4 {
+                        over_premul(&mut sample, [0xFF, 0xFF, 0xFF], bezel_cov);
+                    }
+
+                    acc[0] += sample[0];
+                    acc[1] += sample[1];
+                    acc[2] += sample[2];
+                    acc[3] += sample[3];
+                }
             }
 
-            let sd_box = sd_rounded_box(px, py, cx, cy, screen_hw, screen_hh, screen_r);
-            let inside_a = smooth_alpha(sd_box + stroke_half * 0.35, 1.05);
-            if inside_a > 0.001 {
-                blend_over_rgba(&mut out, [0x06, 0x66, 0xD4], inside_a * 0.42);
-            }
-
-            let sd_bezel = sd_box.abs() - stroke_half;
-            blend_over_rgba(&mut out, [0xFF, 0xFF, 0xFF], smooth_alpha(sd_bezel, 1.05));
-
-            let sd_dot = (px - ox).hypot(py - oy) - dot_r;
-            blend_over_rgba(&mut out, [0xFF, 0xFF, 0xFF], smooth_alpha(sd_dot, 1.05));
-
-            let sd_arc1 = sd_arc_directed(
-                (px, py),
-                (ox, oy),
-                -std::f32::consts::FRAC_PI_4,
-                std::f32::consts::FRAC_PI_4,
-                arc1_r,
-                arc_half,
-            );
-            blend_over_rgba(&mut out, [0xE6, 0xF3, 0xFF], smooth_alpha(sd_arc1, 1.05));
-
-            let sd_arc2 = sd_arc_directed(
-                (px, py),
-                (ox, oy),
-                -std::f32::consts::FRAC_PI_4,
-                std::f32::consts::FRAC_PI_4,
-                arc2_r,
-                arc_half,
-            );
-            blend_over_rgba(&mut out, [0xB3, 0xDA, 0xFF], smooth_alpha(sd_arc2, 1.05));
-
+            let out = premul_avg_to_rgba(acc, INV_SAMPLES);
             let i = (y * size + x) * 4;
             rgba_buf[i..i + 4].copy_from_slice(&out);
         }
@@ -801,110 +919,105 @@ pub fn render_throwbeam_window_icon_rgba(size: usize) -> Vec<u8> {
     rgba_buf
 }
 
-/// Renders a crisp anti-aliased ThrowBeam display + diagonal signal beam glyph at arbitrary
-/// resolution (`16`, `20`, `24`, `32`, `48`) in **big-endian ARGB32 (`[A, R, G, B]`)** network
-/// byte order for HiDPI Wayland top bars:
-/// - Idle: Monochrome silver-white (`#F7F9FC` -> `#DCE4F0`) display with crisp beam waves
-/// - Active: Luminous sky-to-cobalt blue (`#4AA6FF` -> `#0A84FF`) with illuminated diagonal beam
-///   and top-right live status dot
+/// Renders a crisp 4×4 supersampled ThrowBeam open-display-frame + diagonal-beam + origin-dot
+/// silhouette at arbitrary resolution (`16`, `20`, `22`, `24`, `32`, `48`) in **big-endian ARGB32
+/// (`[A, R, G, B]`)** network byte order for HiDPI Wayland top bars and `ksni` brand menu glyphs:
+/// - Idle: Monochrome light/white open display frame + two-tone silver-white beam + origin dot
+/// - Active: Vibrant ThrowBeam cyan/cobalt diagonal beam (`#5EE2FF` / `#0A84FF`) + cyan origin
+///   dot (`#38BDF8`) + illuminated active open display frame
 pub fn render_tray_icon_sized(size: usize, active: bool) -> Icon {
-    let s = size as f32;
+    const SS: usize = 4;
+    const INV_SAMPLES: f32 = 1.0 / (SS * SS) as f32;
+    // Bounding box of foreground logo (dot + beam + open bezel) in 128x128 SVG space:
+    // x in [20.41, 107.75] (width 87.34, center 64.08), y in [24.75, 102.99] (center 63.87)
+    const GLYPH_CX: f32 = 64.08;
+    const GLYPH_CY: f32 = 63.87;
+    const GLYPH_SPAN: f32 = 87.34;
+
     let mut data = vec![0u8; size * size * 4];
+    if size == 0 {
+        return Icon {
+            width: 0,
+            height: 0,
+            data,
+        };
+    }
 
-    let (grad_start, grad_end) = if active {
-        ([0x4A, 0xA6, 0xFF], [0x0A, 0x84, 0xFF])
-    } else {
-        ([0xF7, 0xF9, 0xFC], [0xDC, 0xE4, 0xF0])
-    };
+    let s = size as f32;
+    let usable = s * 0.86;
+    let svg_per_px = GLYPH_SPAN / usable;
+    let aa = (svg_per_px / SS as f32).max(1e-3);
 
-    // Balanced margins so neither outer frame nor active top-right live dot ever clips edges
-    let cx = if active { s * 0.480 } else { s * 0.50 };
-    let cy = if active { s * 0.520 } else { s * 0.50 };
-    let screen_hw = if active { s * 0.395 } else { s * 0.415 };
-    let screen_hh = if active { s * 0.315 } else { s * 0.330 };
-    let corner_r = (s * 0.125).max(2.0);
-    let stroke_half = (s * 0.046).max(0.85);
-
-    // Diagonal ThrowBeam origin dot + two concentric quarter-arc waves inside the closed frame
-    let ox = cx - screen_hw * 0.48;
-    let oy = cy + screen_hh * 0.46;
-    let dot_r = (screen_hh * 0.195).max(1.05);
-    let arc_half = (screen_hh * 0.120).max(0.68);
-    let arc1_r = screen_hh * 0.56;
-    let arc2_r = screen_hh * 1.00;
+    // Optical-weight floors keep strokes & origin dot razor-sharp at 16–22px without clipping
+    let half_stroke = 5.25_f32.max(0.88 * svg_per_px);
+    let dot_r = 7.5_f32.max(1.22 * svg_per_px);
 
     for y in 0..size {
         for x in 0..size {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let t_vert = (py / s).clamp(0.0, 1.0);
-            let primary_rgb = lerp_rgb(grad_start, grad_end, t_vert);
+            let mut acc = [0.0_f32; 4];
+            for sy in 0..SS {
+                let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
+                let gy = GLYPH_CY + (py - s * 0.5) * svg_per_px;
+                for sx in 0..SS {
+                    let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
+                    let gx = GLYPH_CX + (px - s * 0.5) * svg_per_px;
+                    let mut sample = [0.0_f32; 4];
 
-            let mut rgba = [0u8; 4];
-            let sd_box = sd_rounded_box(px, py, cx, cy, screen_hw, screen_hh, corner_r);
+                    // 1. Origin dot
+                    let sd_dot = (gx - 27.91).hypot(gy - 95.49) - dot_r;
+                    let dot_cov = (0.5 - sd_dot / aa).clamp(0.0, 1.0);
+                    if dot_cov > 1e-4 {
+                        let dot_rgb = if active {
+                            [0x38, 0xBD, 0xF8]
+                        } else {
+                            [0xF7, 0xFA, 0xFE]
+                        };
+                        over_premul(&mut sample, dot_rgb, dot_cov);
+                    }
 
-            // 1. Subtle deep-blue interior glow radiating from the bottom-left beam origin when live
-            if active {
-                let inside_a = smooth_alpha(sd_box + stroke_half * 0.35, 1.05);
-                if inside_a > 0.001 {
-                    let beam_dist = (px - ox).hypot(py - oy) / (screen_hw * 1.45).max(1.0);
-                    let bloom = (1.0 - beam_dist).clamp(0.0, 1.0).powf(1.35);
-                    let glass_rgb = lerp_rgb([0x0B, 0x22, 0x40], [0x14, 0x52, 0x99], bloom * 0.88);
-                    blend_over_rgba(&mut rgba, glass_rgb, inside_a * (0.50 + 0.24 * bloom));
+                    // 2. Two-facet diagonal ThrowBeam wedge
+                    let sd_b = sd_throwbeam_beam(gx, gy);
+                    let beam_cov = (0.5 - sd_b / aa).clamp(0.0, 1.0);
+                    if beam_cov > 1e-4 {
+                        let t_upper = linear_grad_t(gx, gy, 36.0, 88.0, 92.0, 40.0);
+                        let t_lower = linear_grad_t(gx, gy, 36.0, 88.0, 92.0, 42.0);
+                        let (c_upper, c_lower) = if active {
+                            (
+                                lerp_rgb([0x2B, 0xB5, 0xFF], [0x5E, 0xE2, 0xFF], t_upper),
+                                lerp_rgb([0x0A, 0x84, 0xFF], [0x1E, 0x9E, 0xFF], t_lower),
+                            )
+                        } else {
+                            (
+                                lerp_rgb([0xEE, 0xF3, 0xFA], [0xFF, 0xFF, 0xFF], t_upper),
+                                lerp_rgb([0xB4, 0xC2, 0xD6], [0xCF, 0xDA, 0xE8], t_lower),
+                            )
+                        };
+                        let lower_mix = (0.5 + beam_crease_sd(gx, gy) / aa).clamp(0.0, 1.0);
+                        let beam_rgb = lerp_rgb(c_upper, c_lower, lower_mix);
+                        over_premul(&mut sample, beam_rgb, beam_cov);
+                    }
+
+                    // 3. Open rounded display frame
+                    let sd_bezel = dist_throwbeam_open_bezel(gx, gy) - half_stroke;
+                    let bezel_cov = (0.5 - sd_bezel / aa).clamp(0.0, 1.0);
+                    if bezel_cov > 1e-4 {
+                        let t_frame = linear_grad_t(gx, gy, 30.0, 28.0, 100.0, 88.0);
+                        let bezel_rgb = if active {
+                            lerp_rgb([0x78, 0xCC, 0xFF], [0x1E, 0x96, 0xFF], t_frame)
+                        } else {
+                            lerp_rgb([0xFA, 0xFC, 0xFF], [0xDC, 0xE4, 0xF0], t_frame)
+                        };
+                        over_premul(&mut sample, bezel_rgb, bezel_cov);
+                    }
+
+                    acc[0] += sample[0];
+                    acc[1] += sample[1];
+                    acc[2] += sample[2];
+                    acc[3] += sample[3];
                 }
             }
 
-            // 2. Closed, sleek rounded display frame
-            let sd_bezel = sd_box.abs() - stroke_half;
-            blend_over_rgba(&mut rgba, primary_rgb, smooth_alpha(sd_bezel, 1.05));
-
-            // 3. Diagonal ThrowBeam origin dot + two concentric quarter-arc beam waves
-            let (dot_rgb, arc1_rgb, arc2_rgb) = if active {
-                ([0xFF, 0xFF, 0xFF], [0xDC, 0xEE, 0xFF], [0x8C, 0xC8, 0xFF])
-            } else {
-                ([0xFF, 0xFF, 0xFF], [0xEE, 0xF3, 0xFA], [0xD4, 0xDF, 0xEE])
-            };
-
-            let sd_dot = (px - ox).hypot(py - oy) - dot_r;
-            blend_over_rgba(&mut rgba, dot_rgb, smooth_alpha(sd_dot, 1.04));
-
-            let sd_arc1 = sd_arc_directed(
-                (px, py),
-                (ox, oy),
-                -std::f32::consts::FRAC_PI_4,
-                std::f32::consts::FRAC_PI_4,
-                arc1_r,
-                arc_half,
-            );
-            blend_over_rgba(&mut rgba, arc1_rgb, smooth_alpha(sd_arc1, 1.04));
-
-            let sd_arc2 = sd_arc_directed(
-                (px, py),
-                (ox, oy),
-                -std::f32::consts::FRAC_PI_4,
-                std::f32::consts::FRAC_PI_4,
-                arc2_r,
-                arc_half,
-            );
-            blend_over_rgba(&mut rgba, arc2_rgb, smooth_alpha(sd_arc2, 1.04));
-
-            // 4. Crisp live indicator dot with dark halo cutout in top-right corner when streaming
-            if active {
-                let live_r = (s * 0.105).max(1.75);
-                let halo_pad = (s * 0.042).max(0.80);
-                let live_cx = (cx + screen_hw - corner_r * 0.15).min(s - live_r - halo_pad - 0.65);
-                let live_cy = (cy - screen_hh + corner_r * 0.15).max(live_r + halo_pad + 0.65);
-                let dist = (px - live_cx).hypot(py - live_cy);
-                let halo_a = smooth_alpha(dist - (live_r + halo_pad), 1.0);
-                blend_over_rgba(&mut rgba, [0x0E, 0x13, 0x1D], halo_a);
-                let dot_col = lerp_rgb(
-                    [0x78, 0xC2, 0xFF],
-                    [0x0A, 0x84, 0xFF],
-                    (dist / live_r).clamp(0.0, 1.0),
-                );
-                blend_over_rgba(&mut rgba, dot_col, smooth_alpha(dist - live_r, 1.02));
-            }
-
+            let rgba = premul_avg_to_rgba(acc, INV_SAMPLES);
             // Strictly big-endian ARGB32 ([A, R, G, B]) network byte order
             let idx = (y * size + x) * 4;
             data[idx] = rgba[3];
@@ -1401,7 +1514,7 @@ pub(crate) fn render_tray_icon_sheet_png() -> Vec<u8> {
         [0x3E, 0x48, 0x59],
     );
 
-    // Row 1: 64x64 Window Squircle + Idle Top-Bar (48, 32, 24) + Active Top-Bar (48, 32, 24)
+    // Row 1: 64x64 Window Squircle + Idle Top-Bar (48, 32, 24, 22, 16) + Active Top-Bar (48, 32, 24, 22, 16)
     paint_card(
         &mut canvas,
         (26, 26, 92, 88),
@@ -1419,9 +1532,11 @@ pub(crate) fn render_tray_icon_sheet_png() -> Vec<u8> {
         [0x1B, 0x21, 0x2C],
         [0x36, 0x40, 0x52],
     );
-    blit_argb_icon(&mut canvas, (154, 46), &render_tray_icon_sized(48, false));
-    blit_argb_icon(&mut canvas, (232, 54), &render_tray_icon_sized(32, false));
-    blit_argb_icon(&mut canvas, (298, 58), &render_tray_icon_sized(24, false));
+    blit_argb_icon(&mut canvas, (146, 46), &render_tray_icon_sized(48, false));
+    blit_argb_icon(&mut canvas, (212, 54), &render_tray_icon_sized(32, false));
+    blit_argb_icon(&mut canvas, (262, 58), &render_tray_icon_sized(24, false));
+    blit_argb_icon(&mut canvas, (304, 59), &render_tray_icon_sized(22, false));
+    blit_argb_icon(&mut canvas, (340, 62), &render_tray_icon_sized(16, false));
 
     paint_card(
         &mut canvas,
@@ -1430,9 +1545,11 @@ pub(crate) fn render_tray_icon_sheet_png() -> Vec<u8> {
         [0x1B, 0x21, 0x2C],
         [0x37, 0x70, 0x80],
     );
-    blit_argb_icon(&mut canvas, (406, 46), &render_tray_icon_sized(48, true));
-    blit_argb_icon(&mut canvas, (484, 54), &render_tray_icon_sized(32, true));
-    blit_argb_icon(&mut canvas, (550, 58), &render_tray_icon_sized(24, true));
+    blit_argb_icon(&mut canvas, (399, 46), &render_tray_icon_sized(48, true));
+    blit_argb_icon(&mut canvas, (465, 54), &render_tray_icon_sized(32, true));
+    blit_argb_icon(&mut canvas, (515, 58), &render_tray_icon_sized(24, true));
+    blit_argb_icon(&mut canvas, (557, 59), &render_tray_icon_sized(22, true));
+    blit_argb_icon(&mut canvas, (593, 62), &render_tray_icon_sized(16, true));
 
     // Rows 2, 3 & 4: All 21 20x20 Menu Glyphs (each shown at 2x = 40x40 + 1x = 20x20)
     let menu = TrayMenuIcons::generate();
@@ -1576,11 +1693,23 @@ mod tests {
 
     #[test]
     fn test_tray_icon_multi_res_uses_big_endian_argb32_and_never_clips_edges() {
-        let diag = std::f32::consts::FRAC_1_SQRT_2;
-        for sz in [16usize, 20, 24, 32, 48] {
+        let svg_to_tray_px = |sz: usize, gx: f32, gy: f32| -> (usize, usize) {
             let s = sz as f32;
-            for active in [false, true] {
-                let icon = render_tray_icon_sized(sz, active);
+            let scale = (s * 0.86) / 87.34;
+            let px = (s * 0.5 + (gx - 64.08) * scale).floor().clamp(0.0, s - 1.0) as usize;
+            let py = (s * 0.5 + (gy - 63.87) * scale).floor().clamp(0.0, s - 1.0) as usize;
+            (px, py)
+        };
+
+        for sz in [16usize, 20, 22, 24, 32, 48] {
+            let idle = render_tray_icon_sized(sz, false);
+            let live = render_tray_icon_sized(sz, true);
+            assert_ne!(
+                idle.data, live.data,
+                "idle and active tray icons must be visually distinct at size={sz}"
+            );
+
+            for (active, icon) in [(false, &idle), (true, &live)] {
                 assert_eq!(icon.width, sz as i32);
                 assert_eq!(icon.height, sz as i32);
                 assert_eq!(icon.data.len(), sz * sz * 4);
@@ -1595,50 +1724,74 @@ mod tests {
                     );
                 }
 
-                let cx = if active { s * 0.480 } else { s * 0.50 };
-                let cy = if active { s * 0.520 } else { s * 0.50 };
-                let screen_hw = if active { s * 0.395 } else { s * 0.415 };
-                let screen_hh = if active { s * 0.315 } else { s * 0.330 };
-                let ox = cx - screen_hw * 0.48;
-                let oy = cy + screen_hh * 0.46;
-                let arc1_r = screen_hh * 0.56;
-                let arc2_r = screen_hh * 1.00;
-
-                // Closed bottom display bezel center must be opaque (zero bottom-cutout triangle gap)
-                let bot_x = (cx.floor() as usize).min(sz - 1);
-                let bot_y = ((cy + screen_hh).floor() as usize).min(sz - 1);
-                let bot_idx = (bot_y * sz + bot_x) * 4;
+                // Top horizontal bezel of open display frame is opaque
+                let (top_x, top_y) = svg_to_tray_px(sz, 66.0, 30.0);
+                let top_idx = (top_y * sz + top_x) * 4;
                 assert!(
-                    icon.data[bot_idx] > 180,
-                    "expected continuous closed bottom frame bezel at size={sz}, active={active}, got alpha={}",
-                    icon.data[bot_idx]
+                    icon.data[top_idx] > 180,
+                    "expected opaque top display bezel at size={sz}, active={active}, got alpha={}",
+                    icon.data[top_idx]
                 );
 
-                // Bottom-left ThrowBeam origin dot is opaque with crisp bright channels
-                let dot_x = (ox.floor() as usize).min(sz - 1);
-                let dot_y = (oy.floor() as usize).min(sz - 1);
+                // Bottom-left ThrowBeam origin dot is opaque with expected monochrome vs cyan tint
+                let (dot_x, dot_y) = svg_to_tray_px(sz, 27.91, 95.49);
                 let dot_idx = (dot_y * sz + dot_x) * 4;
                 assert!(
-                    icon.data[dot_idx] > 200,
-                    "expected opaque alpha at ThrowBeam origin dot (size={sz}, active={active}), got {}",
+                    icon.data[dot_idx] > 190,
+                    "expected opaque ThrowBeam origin dot at size={sz}, active={active}, got alpha={}",
                     icon.data[dot_idx]
                 );
-                assert!(
-                    icon.data[dot_idx + 1] > 180
-                        && icon.data[dot_idx + 2] > 180
-                        && icon.data[dot_idx + 3] > 200,
-                    "expected bright ThrowBeam origin dot RGB at size={sz}, active={active}"
-                );
-
-                // Both concentric diagonal quarter-arc waves are visible along the -45° beam ray
-                for (wave_name, r) in [("inner_wave", arc1_r), ("outer_wave", arc2_r)] {
-                    let wx = ((ox + r * diag).floor() as usize).min(sz - 1);
-                    let wy = ((oy - r * diag).floor() as usize).min(sz - 1);
-                    let w_idx = (wy * sz + wx) * 4;
+                if active {
                     assert!(
-                        icon.data[w_idx] > 140,
-                        "expected visible {wave_name} pixel at ({wx},{wy}) for size={sz}, active={active}, got alpha={}",
-                        icon.data[w_idx]
+                        icon.data[dot_idx + 3] > 210
+                            && icon.data[dot_idx + 3] > icon.data[dot_idx + 1] + 100,
+                        "expected cyan active origin dot (B >> R) at size={sz}, got ARGB={:?}",
+                        &icon.data[dot_idx..dot_idx + 4]
+                    );
+                } else {
+                    assert!(
+                        icon.data[dot_idx + 1] > 200
+                            && icon.data[dot_idx + 2] > 200
+                            && icon.data[dot_idx + 3] > 200,
+                        "expected bright monochrome idle origin dot at size={sz}, got ARGB={:?}",
+                        &icon.data[dot_idx..dot_idx + 4]
+                    );
+                }
+
+                // Diagonal ThrowBeam wedge center is opaque and strongly cyan/blue when active
+                let (beam_x, beam_y) = svg_to_tray_px(sz, 66.0, 60.0);
+                let beam_idx = (beam_y * sz + beam_x) * 4;
+                assert!(
+                    icon.data[beam_idx] > 220,
+                    "expected opaque ThrowBeam diagonal beam at size={sz}, active={active}, got alpha={}",
+                    icon.data[beam_idx]
+                );
+                if active {
+                    assert!(
+                        icon.data[beam_idx + 3] > 220
+                            && icon.data[beam_idx + 3] > icon.data[beam_idx + 1] + 100,
+                        "expected vibrant blue/cyan active beam (B >> R) at size={sz}, got ARGB={:?}",
+                        &icon.data[beam_idx..beam_idx + 4]
+                    );
+                } else {
+                    let r = icon.data[beam_idx + 1];
+                    let g = icon.data[beam_idx + 2];
+                    let b = icon.data[beam_idx + 3];
+                    assert!(
+                        r > 170 && g > 180 && b > 195 && b.saturating_sub(r) < 50,
+                        "expected monochrome silver-white idle beam at size={sz}, got ARGB={:?}",
+                        &icon.data[beam_idx..beam_idx + 4]
+                    );
+                }
+
+                // Open bottom-left frame opening below the beam remains transparent at >=24px
+                if sz >= 24 {
+                    let (gap_x, gap_y) = svg_to_tray_px(sz, 56.0, 95.0);
+                    let gap_idx = (gap_y * sz + gap_x) * 4;
+                    assert!(
+                        icon.data[gap_idx] < 32,
+                        "expected transparent bottom-left open frame gap at size={sz}, active={active}, got alpha={}",
+                        icon.data[gap_idx]
                     );
                 }
             }
@@ -1646,16 +1799,53 @@ mod tests {
 
         let active_24 = render_tray_icon_argb32(true);
         assert_eq!(active_24.data.len(), 24 * 24 * 4);
+
+        // 64x64 Window icon matches official assets/com.throwbeam.ThrowBeam.svg logo
         let win_rgba = render_throwbeam_window_icon_rgba(64);
         assert_eq!(win_rgba.len(), 64 * 64 * 4);
         assert_eq!(&win_rgba[0..4], &[0, 0, 0, 0]);
-        let mid = ((32 * 64) + 32) * 4;
-        assert_eq!(win_rgba[mid + 3], 255);
-        // Origin dot in 64x64 window icon (`(17.5/48, 29/48)`) is bright white
-        let dot_wx = (64.0_f32 * (17.5 / 48.0)).floor() as usize;
-        let dot_wy = (64.0_f32 * (29.0 / 48.0)).floor() as usize;
-        let dot_wi = (dot_wy * 64 + dot_wx) * 4;
-        assert!(win_rgba[dot_wi] > 220 && win_rgba[dot_wi + 1] > 220 && win_rgba[dot_wi + 2] > 220);
+
+        // Squircle background at (8, 8) -> SVG (17, 17): opaque dark navy (#1A2D50 -> #0E1A30)
+        let bg_i = (8 * 64 + 8) * 4;
+        assert_eq!(win_rgba[bg_i + 3], 255);
+        assert!(
+            win_rgba[bg_i + 2] > win_rgba[bg_i + 1]
+                && win_rgba[bg_i + 1] > win_rgba[bg_i]
+                && win_rgba[bg_i + 2] < 100,
+            "expected dark navy squircle fill at (8,8), got RGBA={:?}",
+            &win_rgba[bg_i..bg_i + 4]
+        );
+
+        // Cyan origin dot at (13, 47) -> SVG (27, 95): #38BDF8
+        let dot_wi = (47 * 64 + 13) * 4;
+        assert_eq!(win_rgba[dot_wi + 3], 255);
+        assert!(
+            win_rgba[dot_wi] < 90 && win_rgba[dot_wi + 1] > 160 && win_rgba[dot_wi + 2] > 220,
+            "expected #38BDF8 cyan origin dot at (13,47), got RGBA={:?}",
+            &win_rgba[dot_wi..dot_wi + 4]
+        );
+
+        // Two-facet diagonal beam: upper facet (31, 27) brighter cyan than lower facet (37, 32)
+        let upper_i = (27 * 64 + 31) * 4;
+        let lower_i = (32 * 64 + 37) * 4;
+        assert_eq!(win_rgba[upper_i + 3], 255);
+        assert_eq!(win_rgba[lower_i + 3], 255);
+        assert!(
+            win_rgba[upper_i + 2] > 235
+                && win_rgba[lower_i + 2] > 235
+                && win_rgba[upper_i + 1] > win_rgba[lower_i + 1] + 25,
+            "expected distinct upper/lower cyan beam facets, upper={:?}, lower={:?}",
+            &win_rgba[upper_i..upper_i + 4],
+            &win_rgba[lower_i..lower_i + 4]
+        );
+
+        // Crisp white open display bezel along top bar at (33, 15) -> SVG (67, 31)
+        let bezel_i = (15 * 64 + 33) * 4;
+        assert_eq!(
+            &win_rgba[bezel_i..bezel_i + 4],
+            &[255, 255, 255, 255],
+            "expected crisp white open display bezel at (33,15)"
+        );
     }
 
     #[test]

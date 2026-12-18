@@ -595,54 +595,54 @@ impl Locale {
         }
     }
 
-    pub fn header_displays_refreshing(self, count: usize) -> Cow<'static, str> {
+    pub fn header_receivers_refreshing(self, count: usize) -> Cow<'static, str> {
         if count == 1 {
             Cow::Borrowed(match self {
-                Self::En => "1 wireless display · Refreshing…",
-                Self::Es => "1 pantalla inalámbrica · Actualizando…",
-                Self::Fr => "1 écran sans fil · Actualisation…",
-                Self::De => "1 drahtloser Bildschirm · Aktualisiere…",
-                Self::Pt => "1 tela sem fio · Atualizando…",
-                Self::It => "1 schermo wireless · Aggiornamento…",
-                Self::Zh => "1 台无线显示器 · 正在刷新…",
-                Self::Ja => "1 台のディスプレイ · 更新中…",
+                Self::En => "1 receiver · Refreshing…",
+                Self::Es => "1 receptor · Actualizando…",
+                Self::Fr => "1 récepteur · Actualisation…",
+                Self::De => "1 Empfänger · Aktualisiere…",
+                Self::Pt => "1 receptor · Atualizando…",
+                Self::It => "1 ricevitore · Aggiornamento…",
+                Self::Zh => "1 台接收器 · 正在刷新…",
+                Self::Ja => "1 台のレシーバー · 更新中…",
             })
         } else {
             Cow::Owned(match self {
-                Self::En => format!("{count} wireless displays · Refreshing…"),
-                Self::Es => format!("{count} pantallas inalámbricas · Actualizando…"),
-                Self::Fr => format!("{count} écrans sans fil · Actualisation…"),
-                Self::De => format!("{count} drahtlose Bildschirme · Aktualisiere…"),
-                Self::Pt => format!("{count} telas sem fio · Atualizando…"),
-                Self::It => format!("{count} schermi wireless · Aggiornamento…"),
-                Self::Zh => format!("{count} 台无线显示器 · 正在刷新…"),
-                Self::Ja => format!("{count} 台のディスプレイ · 更新中…"),
+                Self::En => format!("{count} receivers · Refreshing…"),
+                Self::Es => format!("{count} receptores · Actualizando…"),
+                Self::Fr => format!("{count} récepteurs · Actualisation…"),
+                Self::De => format!("{count} Empfänger · Aktualisiere…"),
+                Self::Pt => format!("{count} receptores · Atualizando…"),
+                Self::It => format!("{count} ricevitori · Aggiornamento…"),
+                Self::Zh => format!("{count} 台接收器 · 正在刷新…"),
+                Self::Ja => format!("{count} 台のレシーバー · 更新中…"),
             })
         }
     }
 
-    pub fn header_displays_available(self, count: usize) -> Cow<'static, str> {
+    pub fn header_receivers_available(self, count: usize) -> Cow<'static, str> {
         if count == 1 {
             Cow::Borrowed(match self {
-                Self::En => "1 wireless display available",
-                Self::Es => "1 pantalla inalámbrica disponible",
-                Self::Fr => "1 écran sans fil disponible",
-                Self::De => "1 drahtloser Bildschirm verfügbar",
-                Self::Pt => "1 tela sem fio disponível",
-                Self::It => "1 schermo wireless disponibile",
-                Self::Zh => "已发现 1 台无线显示器",
-                Self::Ja => "1 台のワイヤレスディスプレイが利用可能",
+                Self::En => "1 receiver available",
+                Self::Es => "1 receptor disponible",
+                Self::Fr => "1 récepteur disponible",
+                Self::De => "1 Empfänger verfügbar",
+                Self::Pt => "1 receptor disponível",
+                Self::It => "1 ricevitore disponibile",
+                Self::Zh => "已发现 1 台接收器",
+                Self::Ja => "1 台のレシーバーが利用可能",
             })
         } else {
             Cow::Owned(match self {
-                Self::En => format!("{count} wireless displays available"),
-                Self::Es => format!("{count} pantallas inalámbricas disponibles"),
-                Self::Fr => format!("{count} écrans sans fil disponibles"),
-                Self::De => format!("{count} drahtlose Bildschirme verfügbar"),
-                Self::Pt => format!("{count} telas sem fio disponíveis"),
-                Self::It => format!("{count} schermi wireless disponibili"),
-                Self::Zh => format!("已发现 {count} 台无线显示器"),
-                Self::Ja => format!("{count} 台のワイヤレスディスプレイが利用可能"),
+                Self::En => format!("{count} receivers available"),
+                Self::Es => format!("{count} receptores disponibles"),
+                Self::Fr => format!("{count} récepteurs disponibles"),
+                Self::De => format!("{count} Empfänger verfügbar"),
+                Self::Pt => format!("{count} receptores disponíveis"),
+                Self::It => format!("{count} ricevitori disponibili"),
+                Self::Zh => format!("已发现 {count} 台接收器"),
+                Self::Ja => format!("{count} 台のレシーバーが利用可能"),
             })
         }
     }
@@ -2381,20 +2381,20 @@ mod tests {
                     loc.header_discovery_unavailable().to_string(),
                 ),
                 (
-                    "header_displays_refreshing_1",
-                    loc.header_displays_refreshing(1).into_owned(),
+                    "header_receivers_refreshing_1",
+                    loc.header_receivers_refreshing(1).into_owned(),
                 ),
                 (
-                    "header_displays_refreshing_3",
-                    loc.header_displays_refreshing(3).into_owned(),
+                    "header_receivers_refreshing_3",
+                    loc.header_receivers_refreshing(3).into_owned(),
                 ),
                 (
-                    "header_displays_available_1",
-                    loc.header_displays_available(1).into_owned(),
+                    "header_receivers_available_1",
+                    loc.header_receivers_available(1).into_owned(),
                 ),
                 (
-                    "header_displays_available_3",
-                    loc.header_displays_available(3).into_owned(),
+                    "header_receivers_available_3",
+                    loc.header_receivers_available(3).into_owned(),
                 ),
                 (
                     "header_choose_display",
@@ -2873,6 +2873,22 @@ mod tests {
                 assert_ne!(
                     loc.timing_protocol_ntp_fallback(),
                     Locale::En.timing_protocol_ntp_fallback()
+                );
+                assert_ne!(
+                    loc.header_receivers_available(1),
+                    Locale::En.header_receivers_available(1)
+                );
+                assert_ne!(
+                    loc.header_receivers_available(4),
+                    Locale::En.header_receivers_available(4)
+                );
+                assert_ne!(
+                    loc.header_receivers_refreshing(1),
+                    Locale::En.header_receivers_refreshing(1)
+                );
+                assert_ne!(
+                    loc.header_receivers_refreshing(4),
+                    Locale::En.header_receivers_refreshing(4)
                 );
             }
         }
