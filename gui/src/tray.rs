@@ -495,7 +495,7 @@ impl Tray for ThrowBeamTray {
         );
         items.push(
             StandardItem {
-                label: self.locale.tray_refresh_displays().to_string(),
+                label: self.locale.tray_refresh_receivers().to_string(),
                 enabled: !matches!(self.discovery_state, DiscoveryState::Scanning),
                 icon_data: self.menu_icons.refresh_cyan.clone(),
                 activate: Box::new(|tray: &mut Self| {
@@ -919,20 +919,76 @@ pub fn render_throwbeam_window_icon_rgba(size: usize) -> Vec<u8> {
     rgba_buf
 }
 
+/// Tightly framed SVG-to-pixel projection parameters for [`render_tray_icon_sized`],
+/// accounting for the optical stroke and dot radii so the glyph fills 96% edge-to-edge
+/// without clipping any outer edge pixels.
+#[derive(Debug, Clone, Copy)]
+struct TrayIconLayout {
+    glyph_cx: f32,
+    glyph_cy: f32,
+    svg_per_px: f32,
+    half_stroke: f32,
+    dot_r: f32,
+}
+
+fn tray_icon_layout(size: usize) -> TrayIconLayout {
+    const DOT_CX: f32 = 27.91;
+    const DOT_CY: f32 = 95.49;
+    const BEZEL_LEFT: f32 = 29.5;
+    const BEZEL_RIGHT: f32 = 102.5;
+    const BEZEL_TOP: f32 = 30.0;
+    const BEZEL_BOTTOM: f32 = 85.5;
+
+    let s = (size.max(1)) as f32;
+    let usable = s * 0.96;
+
+    // Converge optical stroke/dot floors together with the glyph's true outer bounding box
+    // so small top-bar icons (16–24px) maximize fill cleanly without clipping outer pixels.
+    let mut half_stroke = 6.0_f32;
+    let mut dot_r = 8.4_f32;
+    let mut min_x = (DOT_CX - dot_r).min(BEZEL_LEFT - half_stroke);
+    let mut max_x = BEZEL_RIGHT + half_stroke;
+    let mut min_y = BEZEL_TOP - half_stroke;
+    let mut max_y = (DOT_CY + dot_r).max(BEZEL_BOTTOM + half_stroke);
+    let mut svg_per_px = (max_x - min_x).max(max_y - min_y) / usable;
+
+    for _ in 0..12 {
+        let next_half_stroke = 6.0_f32.max(1.12 * svg_per_px);
+        let next_dot_r = 8.4_f32.max(1.42 * svg_per_px);
+        let converged =
+            (next_half_stroke - half_stroke).abs() < 1e-4 && (next_dot_r - dot_r).abs() < 1e-4;
+        half_stroke = next_half_stroke;
+        dot_r = next_dot_r;
+        min_x = (DOT_CX - dot_r).min(BEZEL_LEFT - half_stroke);
+        max_x = BEZEL_RIGHT + half_stroke;
+        min_y = BEZEL_TOP - half_stroke;
+        max_y = (DOT_CY + dot_r).max(BEZEL_BOTTOM + half_stroke);
+        svg_per_px = (max_x - min_x).max(max_y - min_y) / usable;
+        if converged {
+            break;
+        }
+    }
+
+    TrayIconLayout {
+        glyph_cx: 0.5 * (min_x + max_x),
+        glyph_cy: 0.5 * (min_y + max_y),
+        svg_per_px,
+        half_stroke,
+        dot_r,
+    }
+}
+
 /// Renders a crisp 4×4 supersampled ThrowBeam open-display-frame + diagonal-beam + origin-dot
 /// silhouette at arbitrary resolution (`16`, `20`, `22`, `24`, `32`, `48`) in **big-endian ARGB32
 /// (`[A, R, G, B]`)** network byte order for HiDPI Wayland top bars and `ksni` brand menu glyphs:
-/// - Idle: Monochrome light/white open display frame + two-tone silver-white beam + origin dot
-/// - Active: Vibrant ThrowBeam cyan/cobalt diagonal beam (`#5EE2FF` / `#0A84FF`) + cyan origin
-///   dot (`#38BDF8`) + illuminated active open display frame
+/// - Idle: Pure bright crisp `#FFFFFF` open display bezel & origin dot + bright `#FFFFFF` /
+///   `#DCE6F4` two-facet diagonal beam matching native white GNOME/KDE top-bar icons
+/// - Active: Pure bright crisp `#FFFFFF` open display bezel (21:1 dark-panel contrast) +
+///   luminous electric sky-cyan two-facet beam (`#4CC9FF -> #82F0FF` / `#18A4FF -> #38C6FF`) +
+///   glowing bright cyan origin dot (`#68E8FF`), matching `assets/com.throwbeam.ThrowBeam.svg`
 pub fn render_tray_icon_sized(size: usize, active: bool) -> Icon {
     const SS: usize = 4;
     const INV_SAMPLES: f32 = 1.0 / (SS * SS) as f32;
-    // Bounding box of foreground logo (dot + beam + open bezel) in 128x128 SVG space:
-    // x in [20.41, 107.75] (width 87.34, center 64.08), y in [24.75, 102.99] (center 63.87)
-    const GLYPH_CX: f32 = 64.08;
-    const GLYPH_CY: f32 = 63.87;
-    const GLYPH_SPAN: f32 = 87.34;
 
     let mut data = vec![0u8; size * size * 4];
     if size == 0 {
@@ -944,23 +1000,21 @@ pub fn render_tray_icon_sized(size: usize, active: bool) -> Icon {
     }
 
     let s = size as f32;
-    let usable = s * 0.86;
-    let svg_per_px = GLYPH_SPAN / usable;
+    let layout = tray_icon_layout(size);
+    let svg_per_px = layout.svg_per_px;
     let aa = (svg_per_px / SS as f32).max(1e-3);
-
-    // Optical-weight floors keep strokes & origin dot razor-sharp at 16–22px without clipping
-    let half_stroke = 5.25_f32.max(0.88 * svg_per_px);
-    let dot_r = 7.5_f32.max(1.22 * svg_per_px);
+    let half_stroke = layout.half_stroke;
+    let dot_r = layout.dot_r;
 
     for y in 0..size {
         for x in 0..size {
             let mut acc = [0.0_f32; 4];
             for sy in 0..SS {
                 let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
-                let gy = GLYPH_CY + (py - s * 0.5) * svg_per_px;
+                let gy = layout.glyph_cy + (py - s * 0.5) * svg_per_px;
                 for sx in 0..SS {
                     let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
-                    let gx = GLYPH_CX + (px - s * 0.5) * svg_per_px;
+                    let gx = layout.glyph_cx + (px - s * 0.5) * svg_per_px;
                     let mut sample = [0.0_f32; 4];
 
                     // 1. Origin dot
@@ -968,9 +1022,9 @@ pub fn render_tray_icon_sized(size: usize, active: bool) -> Icon {
                     let dot_cov = (0.5 - sd_dot / aa).clamp(0.0, 1.0);
                     if dot_cov > 1e-4 {
                         let dot_rgb = if active {
-                            [0x38, 0xBD, 0xF8]
+                            [0x68, 0xE8, 0xFF]
                         } else {
-                            [0xF7, 0xFA, 0xFE]
+                            [0xFF, 0xFF, 0xFF]
                         };
                         over_premul(&mut sample, dot_rgb, dot_cov);
                     }
@@ -983,31 +1037,22 @@ pub fn render_tray_icon_sized(size: usize, active: bool) -> Icon {
                         let t_lower = linear_grad_t(gx, gy, 36.0, 88.0, 92.0, 42.0);
                         let (c_upper, c_lower) = if active {
                             (
-                                lerp_rgb([0x2B, 0xB5, 0xFF], [0x5E, 0xE2, 0xFF], t_upper),
-                                lerp_rgb([0x0A, 0x84, 0xFF], [0x1E, 0x9E, 0xFF], t_lower),
+                                lerp_rgb([0x4C, 0xC9, 0xFF], [0x82, 0xF0, 0xFF], t_upper),
+                                lerp_rgb([0x18, 0xA4, 0xFF], [0x38, 0xC6, 0xFF], t_lower),
                             )
                         } else {
-                            (
-                                lerp_rgb([0xEE, 0xF3, 0xFA], [0xFF, 0xFF, 0xFF], t_upper),
-                                lerp_rgb([0xB4, 0xC2, 0xD6], [0xCF, 0xDA, 0xE8], t_lower),
-                            )
+                            ([0xFF, 0xFF, 0xFF], [0xDC, 0xE6, 0xF4])
                         };
                         let lower_mix = (0.5 + beam_crease_sd(gx, gy) / aa).clamp(0.0, 1.0);
                         let beam_rgb = lerp_rgb(c_upper, c_lower, lower_mix);
                         over_premul(&mut sample, beam_rgb, beam_cov);
                     }
 
-                    // 3. Open rounded display frame
+                    // 3. Crisp pure-white open rounded display frame (maximum top-bar contrast)
                     let sd_bezel = dist_throwbeam_open_bezel(gx, gy) - half_stroke;
                     let bezel_cov = (0.5 - sd_bezel / aa).clamp(0.0, 1.0);
                     if bezel_cov > 1e-4 {
-                        let t_frame = linear_grad_t(gx, gy, 30.0, 28.0, 100.0, 88.0);
-                        let bezel_rgb = if active {
-                            lerp_rgb([0x78, 0xCC, 0xFF], [0x1E, 0x96, 0xFF], t_frame)
-                        } else {
-                            lerp_rgb([0xFA, 0xFC, 0xFF], [0xDC, 0xE4, 0xF0], t_frame)
-                        };
-                        over_premul(&mut sample, bezel_rgb, bezel_cov);
+                        over_premul(&mut sample, [0xFF, 0xFF, 0xFF], bezel_cov);
                     }
 
                     acc[0] += sample[0];
@@ -1695,9 +1740,13 @@ mod tests {
     fn test_tray_icon_multi_res_uses_big_endian_argb32_and_never_clips_edges() {
         let svg_to_tray_px = |sz: usize, gx: f32, gy: f32| -> (usize, usize) {
             let s = sz as f32;
-            let scale = (s * 0.86) / 87.34;
-            let px = (s * 0.5 + (gx - 64.08) * scale).floor().clamp(0.0, s - 1.0) as usize;
-            let py = (s * 0.5 + (gy - 63.87) * scale).floor().clamp(0.0, s - 1.0) as usize;
+            let layout = tray_icon_layout(sz);
+            let px = (s * 0.5 + (gx - layout.glyph_cx) / layout.svg_per_px)
+                .floor()
+                .clamp(0.0, s - 1.0) as usize;
+            let py = (s * 0.5 + (gy - layout.glyph_cy) / layout.svg_per_px)
+                .floor()
+                .clamp(0.0, s - 1.0) as usize;
             (px, py)
         };
 
@@ -1724,41 +1773,92 @@ mod tests {
                     );
                 }
 
-                // Top horizontal bezel of open display frame is opaque
+                // Top and bottom canvas rows remain fully transparent (never flat-clipped vertically)
+                for x in 0..sz {
+                    assert_eq!(
+                        icon.data[x * 4],
+                        0,
+                        "top row pixel ({x},0) clipped at size={sz}, active={active}"
+                    );
+                    assert_eq!(
+                        icon.data[((sz - 1) * sz + x) * 4],
+                        0,
+                        "bottom row pixel ({x},{}) clipped at size={sz}, active={active}",
+                        sz - 1
+                    );
+                }
+
+                // Verify full-bleed horizontal coverage (~96% usable span) without hard outer-edge clipping
+                let mut min_opaque_x = sz;
+                let mut max_opaque_x = 0usize;
+                for y in 0..sz {
+                    for x in 0..sz {
+                        let a = icon.data[(y * sz + x) * 4];
+                        if a > 24 {
+                            min_opaque_x = min_opaque_x.min(x);
+                            max_opaque_x = max_opaque_x.max(x);
+                        }
+                    }
+                    // Extreme outer columns never hit flat 255 hard-clipped walls
+                    assert!(
+                        icon.data[(y * sz) * 4] < 240,
+                        "left edge hard-clipped at (0,{y}), size={sz}, active={active}"
+                    );
+                    assert!(
+                        icon.data[(y * sz + (sz - 1)) * 4] < 240,
+                        "right edge hard-clipped at ({},{y}), size={sz}, active={active}",
+                        sz - 1
+                    );
+                }
+                let span_px = max_opaque_x.saturating_sub(min_opaque_x) + 1;
+                assert!(
+                    (span_px as f32) >= (sz as f32) * 0.92,
+                    "expected full-bleed >=92% horizontal glyph span at size={sz}, got {span_px}/{sz}"
+                );
+
+                // Top horizontal bezel of open display frame is opaque pure white in both idle & active
                 let (top_x, top_y) = svg_to_tray_px(sz, 66.0, 30.0);
                 let top_idx = (top_y * sz + top_x) * 4;
                 assert!(
-                    icon.data[top_idx] > 180,
+                    icon.data[top_idx] > 210,
                     "expected opaque top display bezel at size={sz}, active={active}, got alpha={}",
                     icon.data[top_idx]
                 );
+                assert!(
+                    icon.data[top_idx + 1] > 245
+                        && icon.data[top_idx + 2] > 245
+                        && icon.data[top_idx + 3] > 245,
+                    "expected crisp pure white open display bezel at size={sz}, active={active}, got ARGB={:?}",
+                    &icon.data[top_idx..top_idx + 4]
+                );
 
-                // Bottom-left ThrowBeam origin dot is opaque with expected monochrome vs cyan tint
+                // Bottom-left ThrowBeam origin dot is opaque with crisp white (idle) vs glowing cyan (active)
                 let (dot_x, dot_y) = svg_to_tray_px(sz, 27.91, 95.49);
                 let dot_idx = (dot_y * sz + dot_x) * 4;
                 assert!(
-                    icon.data[dot_idx] > 190,
+                    icon.data[dot_idx] > 210,
                     "expected opaque ThrowBeam origin dot at size={sz}, active={active}, got alpha={}",
                     icon.data[dot_idx]
                 );
                 if active {
                     assert!(
-                        icon.data[dot_idx + 3] > 210
+                        icon.data[dot_idx + 2] > 215
+                            && icon.data[dot_idx + 3] > 245
                             && icon.data[dot_idx + 3] > icon.data[dot_idx + 1] + 100,
-                        "expected cyan active origin dot (B >> R) at size={sz}, got ARGB={:?}",
+                        "expected glowing bright cyan active origin dot (#68E8FF) at size={sz}, got ARGB={:?}",
                         &icon.data[dot_idx..dot_idx + 4]
                     );
                 } else {
                     assert!(
-                        icon.data[dot_idx + 1] > 200
-                            && icon.data[dot_idx + 2] > 200
-                            && icon.data[dot_idx + 3] > 200,
-                        "expected bright monochrome idle origin dot at size={sz}, got ARGB={:?}",
+                        icon.data[dot_idx + 1] > 245
+                            && icon.data[dot_idx + 2] > 245
+                            && icon.data[dot_idx + 3] > 245,
+                        "expected pure white idle origin dot at size={sz}, got ARGB={:?}",
                         &icon.data[dot_idx..dot_idx + 4]
                     );
                 }
 
-                // Diagonal ThrowBeam wedge center is opaque and strongly cyan/blue when active
+                // Diagonal ThrowBeam wedge center is opaque and electric sky-cyan when active
                 let (beam_x, beam_y) = svg_to_tray_px(sz, 66.0, 60.0);
                 let beam_idx = (beam_y * sz + beam_x) * 4;
                 assert!(
@@ -1768,9 +1868,9 @@ mod tests {
                 );
                 if active {
                     assert!(
-                        icon.data[beam_idx + 3] > 220
+                        icon.data[beam_idx + 3] > 240
                             && icon.data[beam_idx + 3] > icon.data[beam_idx + 1] + 100,
-                        "expected vibrant blue/cyan active beam (B >> R) at size={sz}, got ARGB={:?}",
+                        "expected luminous electric sky-cyan active beam (B >> R) at size={sz}, got ARGB={:?}",
                         &icon.data[beam_idx..beam_idx + 4]
                     );
                 } else {
@@ -1778,9 +1878,20 @@ mod tests {
                     let g = icon.data[beam_idx + 2];
                     let b = icon.data[beam_idx + 3];
                     assert!(
-                        r > 170 && g > 180 && b > 195 && b.saturating_sub(r) < 50,
-                        "expected monochrome silver-white idle beam at size={sz}, got ARGB={:?}",
+                        r > 215 && g > 225 && b > 240 && b.saturating_sub(r) < 35,
+                        "expected bright crisp white/silver idle beam at size={sz}, got ARGB={:?}",
                         &icon.data[beam_idx..beam_idx + 4]
+                    );
+                }
+
+                // Crisp visible gap between top bezel and beam wedge at >=22px
+                if sz >= 22 {
+                    let (inner_x, inner_y) = svg_to_tray_px(sz, 70.0, 38.8);
+                    let inner_idx = (inner_y * sz + inner_x) * 4;
+                    assert!(
+                        icon.data[inner_idx] < 96,
+                        "expected crisp separation gap between bezel and beam at size={sz}, active={active}, got alpha={}",
+                        icon.data[inner_idx]
                     );
                 }
 
@@ -2092,7 +2203,7 @@ mod tests {
             .any(|(l, en)| l == "Searching for Receivers…" && !en));
         assert!(scanning_items
             .iter()
-            .any(|(l, en)| l == "Refresh Displays" && !en));
+            .any(|(l, en)| l == "Refresh Receivers" && !en));
 
         // 2. Ready + empty -> "No receivers found", Refresh re-enabled
         tray.discovery_state = DiscoveryState::Ready;
@@ -2105,7 +2216,7 @@ mod tests {
             .any(|(l, _)| l.contains("Searching for Receivers")));
         assert!(ready_items
             .iter()
-            .any(|(l, en)| l == "Refresh Displays" && *en));
+            .any(|(l, en)| l == "Refresh Receivers" && *en));
 
         // 3. Error + empty -> concise calm hint mentioning Refresh & Connect by IP
         tray.discovery_state = DiscoveryState::Error("socket unavailable".to_string());
@@ -2115,7 +2226,7 @@ mod tests {
             .any(|(l, en)| l.contains("Refresh") && l.contains("Connect by IP") && !en));
         assert!(err_items
             .iter()
-            .any(|(l, en)| l == "Refresh Displays" && *en));
+            .any(|(l, en)| l == "Refresh Receivers" && *en));
 
         // Guardrail: zero user-facing AirPlay strings across all states
         for (label, _) in scanning_items
