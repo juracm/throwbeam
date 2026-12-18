@@ -1370,3 +1370,307 @@ fn test_headless_tiny_skia_all_eight_locales_no_overflow_or_damage_corruption() 
         );
     }
 }
+
+/// Renders the 5 continuous v0.2.0 website & AppStream showcase PNGs when
+/// `THROWBEAM_UI_PREVIEW_DIR` is set, while asserting partial-damage equivalence,
+/// unbled squircle corners, zero right-margin overflow, and crisp modal geometry
+/// on every CI test run.
+#[test]
+fn test_headless_tiny_skia_v02_showcase_continuity() {
+    let preview_dir = std::env::var_os("THROWBEAM_UI_PREVIEW_DIR").map(std::path::PathBuf::from);
+    let preview_ref = preview_dir.as_deref();
+    let theme = throwbeam_theme();
+
+    let devices = vec![
+        make_dev("AA:11", "Living Room", "AppleTV14,1", 55, false),
+        make_audio_speaker("BB:22", "Kitchen Speaker", "AudioAccessory5,1", 56, false),
+        make_dev("CC:33", "Bedroom TV", "AppleTV11,1", 57, false),
+        make_dev("DD:44", "Office 4K TV", "SmartTV1,1", 58, true),
+    ];
+
+    let mut snap_streaming = InspectorSnapshot {
+        meta_generation: 1,
+        phase: SessionPhase::Streaming,
+        active_device_id: Some("AA:11".to_string()),
+        target_name: "Living Room".to_string(),
+        active_mode: CaptureModeChoice::PrimaryMonitor,
+        quality_preset: StreamQualityPreset::Auto,
+        current_bitrate_bps: 14_000_000,
+        target_bitrate_bps: 14_000_000,
+        abr_congestion_level: CongestionLevel::None,
+        abr_adjustments_count: 0,
+        audio_only: false,
+        backend: Some(LinuxCodecBackend::VaApiHardware),
+        encoder_label: "Intel iHD VA-API".to_string(),
+        video_cipher: Some(MirrorCipherMode::HapDataStreamChaCha),
+        timing_mode: Some(TimingMode::Ntp),
+        timing_protocol: Some(TimingProtocol::Ntp),
+        timing_fallback_reason: None,
+        clock_id: 0,
+        fps: 60,
+        audio_format: Some(RealtimeAudioFormat::Alac48kHz16BitStereo),
+        audio_gain_boost: false,
+        audio_label: "ThrowBeam (Living Room)".to_string(),
+        ..Default::default()
+    };
+    snap_streaming.telemetry.capture_is_dmabuf = true;
+    snap_streaming.telemetry.canvas_width = 1920;
+    snap_streaming.telemetry.canvas_height = 1080;
+    snap_streaming.telemetry.avg_encode_latency_us = 4210;
+    snap_streaming.telemetry.video_frames_sent = 3600;
+    snap_streaming.telemetry.video_bytes_sent = 28_500_000;
+    snap_streaming.telemetry.audio_packets_sent = 7500;
+    snap_streaming.telemetry.audio_active_links = 2;
+    snap_streaming.telemetry.audio_peak_level_permille = 680;
+    snap_streaming.telemetry.wifi_signal_dbm = -44;
+    snap_streaming.telemetry.wifi_link_quality = 66;
+    snap_streaming.telemetry.feedback_heartbeats_sent = 30;
+
+    let mut snap_audio_only = InspectorSnapshot {
+        meta_generation: 2,
+        phase: SessionPhase::Streaming,
+        active_device_id: Some("BB:22".to_string()),
+        target_name: "Kitchen Speaker".to_string(),
+        active_mode: CaptureModeChoice::AudioOnly,
+        quality_preset: StreamQualityPreset::Auto,
+        current_bitrate_bps: 0,
+        target_bitrate_bps: 0,
+        abr_congestion_level: CongestionLevel::None,
+        abr_adjustments_count: 0,
+        audio_only: true,
+        backend: None,
+        encoder_label: "Audio Only".to_string(),
+        video_cipher: None,
+        timing_mode: Some(TimingMode::Ntp),
+        timing_protocol: Some(TimingProtocol::Ntp),
+        timing_fallback_reason: None,
+        clock_id: 0,
+        fps: 0,
+        audio_format: Some(RealtimeAudioFormat::Alac44kHz16BitStereo),
+        audio_gain_boost: false,
+        audio_label: "ThrowBeam (Kitchen Speaker)".to_string(),
+        ..Default::default()
+    };
+    snap_audio_only.telemetry.audio_packets_sent = 9420;
+    snap_audio_only.telemetry.audio_active_links = 1;
+    snap_audio_only.telemetry.audio_peak_level_permille = 540;
+    snap_audio_only.telemetry.wifi_signal_dbm = -51;
+    snap_audio_only.telemetry.wifi_link_quality = 61;
+    snap_audio_only.telemetry.feedback_heartbeats_sent = 42;
+
+    let snap_idle = InspectorSnapshot::default();
+
+    let sheet_glass_rgb = (
+        (AP_SHEET_GLASS.r * 255.0).round() as i16,
+        (AP_SHEET_GLASS.g * 255.0).round() as i16,
+        (AP_SHEET_GLASS.b * 255.0).round() as i16,
+    );
+    let assert_squircle_corners_unbled = |buf: &[u32], width: usize, label: &str| {
+        for (x, y) in [
+            (36usize, 34usize),
+            (38, 35),
+            (35, 38),
+            (81, 34),
+            (79, 35),
+            (36, 79),
+            (81, 79),
+            (79, 78),
+        ] {
+            let px = buf[y * width + x];
+            let r = ((px >> 16) & 0xFF) as i16;
+            let g = ((px >> 8) & 0xFF) as i16;
+            let b = (px & 0xFF) as i16;
+            let diff = (r - sheet_glass_rgb.0)
+                .abs()
+                .max((g - sheet_glass_rgb.1).abs())
+                .max((b - sheet_glass_rgb.2).abs());
+            assert!(
+                diff <= 3,
+                "{label}: squircle corner bled at ({x}, {y}): got RGB({r},{g},{b}), expected AP_SHEET_GLASS RGB{sheet_glass_rgb:?}"
+            );
+        }
+    };
+
+    // 1. showcase_control_sheet_streaming.png (476x720) — Living Room, Mirror, Auto, 48% unmuted, NTP Locked
+    {
+        let mut surf = HeadlessWaylandSurface::new(476, 720, 1.0, AP_BG_BACKDROP);
+        surf.step_and_verify_damage(
+            &[],
+            mouse::Cursor::Unavailable,
+            &theme,
+            "showcase_streaming",
+            || {
+                view_inspector(InspectorViewProps {
+                    locale: Locale::En,
+                    snapshot: &snap_streaming,
+                    tray_available: true,
+                    discovered_devices: &devices,
+                    preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                    quality_preset: StreamQualityPreset::Auto,
+                    volume_level: 0.48,
+                    volume_muted: false,
+                    diagnostics_expanded: false,
+                    doctor_copy_status: None,
+                    on_select_mode: |_| (),
+                    on_select_quality: |_| (),
+                    on_cast_mode: |_, _| (),
+                    on_volume_changed: |_| (),
+                    on_toggle_mute: (),
+                    on_max_volume: (),
+                    on_toggle_diagnostics: (),
+                    on_stop: (),
+                    on_refresh_discovery: (),
+                    on_open_direct_ip: (),
+                    on_copy_doctor: (),
+                    on_quit: (),
+                })
+            },
+        );
+        assert_squircle_corners_unbled(&surf.buffer, 476, "showcase_control_sheet_streaming");
+        surf.maybe_save_png(preview_ref, "showcase_control_sheet_streaming.png");
+    }
+
+    // 2. showcase_control_sheet_audio_only.png (476x680) — Kitchen Speaker, Audio, 62% unmuted, NTP Locked
+    {
+        let mut surf = HeadlessWaylandSurface::new(476, 680, 1.0, AP_BG_BACKDROP);
+        surf.step_and_verify_damage(
+            &[],
+            mouse::Cursor::Unavailable,
+            &theme,
+            "showcase_audio_only",
+            || {
+                view_inspector(InspectorViewProps {
+                    locale: Locale::En,
+                    snapshot: &snap_audio_only,
+                    tray_available: true,
+                    discovered_devices: &devices,
+                    preferred_mode: CaptureModeChoice::AudioOnly,
+                    quality_preset: StreamQualityPreset::Auto,
+                    volume_level: 0.62,
+                    volume_muted: false,
+                    diagnostics_expanded: false,
+                    doctor_copy_status: None,
+                    on_select_mode: |_| (),
+                    on_select_quality: |_| (),
+                    on_cast_mode: |_, _| (),
+                    on_volume_changed: |_| (),
+                    on_toggle_mute: (),
+                    on_max_volume: (),
+                    on_toggle_diagnostics: (),
+                    on_stop: (),
+                    on_refresh_discovery: (),
+                    on_open_direct_ip: (),
+                    on_copy_doctor: (),
+                    on_quit: (),
+                })
+            },
+        );
+        assert_squircle_corners_unbled(&surf.buffer, 476, "showcase_control_sheet_audio_only");
+        surf.maybe_save_png(preview_ref, "showcase_control_sheet_audio_only.png");
+    }
+
+    // 3. showcase_control_sheet_idle.png (476x680) — Idle, Mirror, Auto, 48% unmuted, "4 receivers available"
+    {
+        let mut surf = HeadlessWaylandSurface::new(476, 680, 1.0, AP_BG_BACKDROP);
+        surf.step_and_verify_damage(
+            &[],
+            mouse::Cursor::Unavailable,
+            &theme,
+            "showcase_idle",
+            || {
+                view_inspector(InspectorViewProps {
+                    locale: Locale::En,
+                    snapshot: &snap_idle,
+                    tray_available: true,
+                    discovered_devices: &devices,
+                    preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                    quality_preset: StreamQualityPreset::Auto,
+                    volume_level: 0.48,
+                    volume_muted: false,
+                    diagnostics_expanded: false,
+                    doctor_copy_status: None,
+                    on_select_mode: |_| (),
+                    on_select_quality: |_| (),
+                    on_cast_mode: |_, _| (),
+                    on_volume_changed: |_| (),
+                    on_toggle_mute: (),
+                    on_max_volume: (),
+                    on_toggle_diagnostics: (),
+                    on_stop: (),
+                    on_refresh_discovery: (),
+                    on_open_direct_ip: (),
+                    on_copy_doctor: (),
+                    on_quit: (),
+                })
+            },
+        );
+        assert_squircle_corners_unbled(&surf.buffer, 476, "showcase_control_sheet_idle");
+        surf.maybe_save_png(preview_ref, "showcase_control_sheet_idle.png");
+    }
+
+    // 4. showcase_diagnostics_drawer.png (476x990) — Exact same Living Room stream expanded, 48% unmuted, NTP Locked, no copy toast
+    {
+        let mut surf = HeadlessWaylandSurface::new(476, 990, 1.0, AP_BG_BACKDROP);
+        surf.step_and_verify_damage(
+            &[],
+            mouse::Cursor::Unavailable,
+            &theme,
+            "showcase_diagnostics",
+            || {
+                view_inspector(InspectorViewProps {
+                    locale: Locale::En,
+                    snapshot: &snap_streaming,
+                    tray_available: true,
+                    discovered_devices: &devices,
+                    preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                    quality_preset: StreamQualityPreset::Auto,
+                    volume_level: 0.48,
+                    volume_muted: false,
+                    diagnostics_expanded: true,
+                    doctor_copy_status: None,
+                    on_select_mode: |_| (),
+                    on_select_quality: |_| (),
+                    on_cast_mode: |_, _| (),
+                    on_volume_changed: |_| (),
+                    on_toggle_mute: (),
+                    on_max_volume: (),
+                    on_toggle_diagnostics: (),
+                    on_stop: (),
+                    on_refresh_discovery: (),
+                    on_open_direct_ip: (),
+                    on_copy_doctor: (),
+                    on_quit: (),
+                })
+            },
+        );
+        assert_squircle_corners_unbled(&surf.buffer, 476, "showcase_diagnostics_drawer");
+        for y in 20..970usize {
+            for x in 468..476usize {
+                let px = surf.buffer[y * 476 + x];
+                let r = ((px >> 16) & 0xFF) as u8;
+                assert!(
+                    r < 42,
+                    "showcase diagnostics right margin overflowed at ({x}, {y}): pixel=0x{px:08X} (r={r})"
+                );
+            }
+        }
+        surf.maybe_save_png(preview_ref, "showcase_diagnostics_drawer.png");
+    }
+
+    // 5. showcase_pin_modal.png (448x276) — "Living Room", "3939"
+    {
+        let mut surf = HeadlessWaylandSurface::new(448, 276, 1.0, AP_BG_BACKDROP);
+        surf.step_and_verify_damage(
+            &[],
+            mouse::Cursor::Unavailable,
+            &theme,
+            "showcase_pin_modal",
+            || view_pin_modal(Locale::En, "Living Room", "3939", None, |_| (), (), ()),
+        );
+        assert!(
+            surf.count_primary_blue_rows() >= 28,
+            "showcase PIN OK button must render at full >=28px capsule height"
+        );
+        surf.maybe_save_png(preview_ref, "showcase_pin_modal.png");
+    }
+}

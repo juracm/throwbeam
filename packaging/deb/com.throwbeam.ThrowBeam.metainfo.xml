@@ -5,23 +5,24 @@
   <project_license>GPL-3.0-or-later</project_license>
 
   <name>ThrowBeam</name>
-  <summary>Wirelessly mirror or extend your Linux screen and audio to compatible TVs</summary>
+  <summary>Cast your Linux screen and audio to Apple TV, AirPlay 2 TVs, and speakers</summary>
 
   <description>
     <p>
-      ThrowBeam lets you wirelessly cast your Linux screen and synced audio to
-      Apple TV and compatible AirPlay 2 TVs on Wayland desktops using PipeWire.
+      ThrowBeam lets you wirelessly cast your Linux screen and synced lossless audio
+      to Apple TV, compatible AirPlay 2 TVs, and AirPlay 2 speakers on Wayland
+      desktops using PipeWire.
     </p>
     <p>
-      Mirror a full monitor, share a single application window with its own
-      isolated audio, or extend onto a virtual second display from a compact
-      top-bar tray icon and Control Sheet, or from the command line.
+      Mirror a full monitor, share a single application window with isolated app
+      audio, extend onto a virtual second display, or stream audio only without
+      screen capture from a compact top-bar Control Sheet or the command line.
     </p>
     <ul>
-      <li>Mirror a desktop, share a single window with isolated app audio, or add a virtual extended display on Wayland and PipeWire</li>
-      <li>Automatic local Wi-Fi discovery, direct IP connections, and guided 4-digit PIN pairing</li>
-      <li>Hardware-accelerated 1080p60 video on Intel and AMD GPUs (VA-API), with automatic OpenH264 or libx264 software fallback</li>
-      <li>Live mode switching, TV volume control, expandable stream diagnostics, and 8 built-in languages</li>
+      <li>Mirror a desktop, share a single window with isolated app audio, extend onto a virtual display, or stream lossless Audio-Only to speakers and TVs</li>
+      <li>Closed-loop adaptive bitrate (ABR) and Auto, 1080p60, 1080p30, and 720p60 quality presets across VA-API hardware (Intel/AMD) and OpenH264 or libx264 software encoding</li>
+      <li>Automatic local Wi-Fi discovery, direct IP connections, guided 4-digit PIN pairing, and unprivileged NTP clock sync with automatic PTP/NTP fallback</li>
+      <li>Live mode and quality switching, receiver volume control, expandable Stream Diagnostics, and 8 built-in languages</li>
     </ul>
   </description>
 
@@ -50,20 +51,24 @@
 
   <screenshots>
     <screenshot type="default">
-      <caption>Control Sheet actively casting with live mode switching and audio controls</caption>
-      <image type="source" width="476" height="680">https://raw.githubusercontent.com/juracm/throwbeam/v0.1.0/assets/screenshots/control-sheet-streaming.png</image>
+      <caption>Control Sheet mirroring with live mode, quality, and volume controls</caption>
+      <image type="source" width="476" height="720">https://raw.githubusercontent.com/juracm/throwbeam/main/assets/screenshots/control-sheet-streaming.png</image>
     </screenshot>
     <screenshot>
-      <caption>Control Sheet listing discovered receivers on the local network</caption>
-      <image type="source" width="476" height="640">https://raw.githubusercontent.com/juracm/throwbeam/v0.1.0/assets/screenshots/control-sheet-idle.png</image>
+      <caption>Control Sheet streaming lossless Audio-Only to an AirPlay 2 speaker</caption>
+      <image type="source" width="476" height="680">https://raw.githubusercontent.com/juracm/throwbeam/main/assets/screenshots/control-sheet-audio-only.png</image>
     </screenshot>
     <screenshot>
-      <caption>Expandable Stream Diagnostics drawer showing video acceleration and stream health</caption>
-      <image type="source" width="476" height="860">https://raw.githubusercontent.com/juracm/throwbeam/v0.1.0/assets/screenshots/diagnostics-drawer.png</image>
+      <caption>Control Sheet listing discovered TVs and speakers on the local network</caption>
+      <image type="source" width="476" height="680">https://raw.githubusercontent.com/juracm/throwbeam/main/assets/screenshots/control-sheet-idle.png</image>
     </screenshot>
     <screenshot>
-      <caption>Pairing dialog for entering a receiver verification PIN</caption>
-      <image type="source" width="448" height="276">https://raw.githubusercontent.com/juracm/throwbeam/v0.1.0/assets/screenshots/pin-modal.png</image>
+      <caption>Stream Diagnostics showing hardware encoding, adaptive bitrate, and NTP sync</caption>
+      <image type="source" width="476" height="990">https://raw.githubusercontent.com/juracm/throwbeam/main/assets/screenshots/diagnostics-drawer.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Pairing dialog for entering a 4-digit receiver verification PIN</caption>
+      <image type="source" width="448" height="276">https://raw.githubusercontent.com/juracm/throwbeam/main/assets/screenshots/pin-modal.png</image>
     </screenshot>
   </screenshots>
 
