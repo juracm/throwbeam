@@ -1,4 +1,4 @@
-.TH THROWBEAM-CLI 1 "2026-12-16" "ThrowBeam 0.2.0" "User Commands"
+.TH THROWBEAM-CLI 1 "2026-12-17" "ThrowBeam 0.2.0" "User Commands"
 .SH NAME
 throwbeam-cli \- command-line interface for ThrowBeam Wayland wireless display and audio casting
 .SH SYNOPSIS
@@ -45,8 +45,12 @@ closed-loop adaptive bitrate (ABR) quality presets
 .RB ( auto ", " 1080p60 ", " 1080p30 ", " 720p60 ),
 and cast video and lossless audio, or stream lossless audio only via
 .B \-\-audio\-only
-(skipping screen capture and video encoding) to compatible wireless speakers,
-display receivers, or the in-process demo sink.
+(skipping screen capture and video encoding while routing desktop audio through
+an isolated
+.I ThrowBeam
+PipeWire virtual sink that mutes local speakers and restores the previous
+default output on stop) to compatible wireless speakers, display receivers, or
+the in-process demo sink.
 .TP
 .B audio-targets
 List active PipeWire playback streams that can be isolated with
@@ -104,7 +108,9 @@ Print version information and exit.
 .BR \-\-window ,
 .BR \-\-virtual " " \fIWxH[@Hz]\fR,
 .BR \-\-audio\-only
-(portal-free lossless audio-only streaming; cannot be combined with
+(portal-free lossless audio-only streaming via an isolated
+.I ThrowBeam
+PipeWire virtual sink; cannot be combined with
 .BR \-\-audio\-app " " none ),
 .BR \-\-audio\-app " " \fINAME|PID|none\fR,
 .BR \-q ", " \-\-quality " " \fIauto|1080p60|1080p30|720p60\fR
@@ -130,7 +136,7 @@ encoder, and audio-only readiness probes),
 .B THROWBEAM_TIMING_PROTOCOL
 Override the clock synchronization protocol negotiated with receivers.
 Accepted values are
-.BR auto " (default: unprivileged NTP primary with automatic outbound-only PTP fallback),"
+.BR auto " (default: unprivileged NTP primary with automatic PTP fallback, and automatic NTP fallback whenever PTP is unavailable or rejected),"
 .BR ntp ,
 .BR ptp ,
 .BR ntp\-only ,

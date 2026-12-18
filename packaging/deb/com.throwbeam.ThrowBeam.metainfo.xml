@@ -68,6 +68,18 @@
   </screenshots>
 
   <releases>
+    <release version="0.2.0" date="2026-12-17">
+      <description>
+        <p>Major feature and hardening release adding closed-loop adaptive bitrate, audio-only casting to AirPlay 2 speakers and TVs, automatic NTP/PTP timing and third-party TV compatibility, upgraded diagnostics, and LAN security hardening.</p>
+        <ul>
+          <li>Added closed-loop adaptive bitrate (ABR) and quality presets (Auto, 1080p60, 1080p30, 720p60) with live mid-stream bitrate updates across VA-API, OpenH264, and libx264, plus live telemetry in Stream Diagnostics across all 8 languages</li>
+          <li>Added portal-free Audio-Only casting to HomePod, AirPlay 2 speakers, and TVs with isolated PipeWire virtual sink routing, receiver render-latency playout lead sizing, and fixed RTCP audio retransmit recovery</li>
+          <li>Hardened NTP-primary timing with automatic PTP/NTP fallback and third-party TV compatibility (Samsung, LG, Roku, Sony, and older Apple TVs)</li>
+          <li>Upgraded throwbeam-cli doctor with PTP/NTP timing, per-encoder ABR readiness, audio-only readiness, and tighter privacy scrubbing</li>
+          <li>Hardened LAN security: removed silent plaintext video downgrade, added UDP peer-IP and NACK/NTP rate limits, parser DoS caps, crypto zeroization with X25519 contributory checks, and unconditional EventTcp encryption</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-07">
       <description>
         <p>Compatibility and maintenance release fixing Flatpak top-bar tray registration and adding runtime libx264 software H.264 fallback.</p>

@@ -1,4 +1,4 @@
-.TH THROWBEAM-GUI 1 "2026-12-16" "ThrowBeam 0.2.0" "User Commands"
+.TH THROWBEAM-GUI 1 "2026-12-17" "ThrowBeam 0.2.0" "User Commands"
 .SH NAME
 throwbeam-gui \- Wayland top-bar tray and Control Sheet for ThrowBeam wireless display and audio casting
 .SH SYNOPSIS
@@ -20,13 +20,17 @@ zero idle GPU memory overhead. Opening the Control Sheet provides live receiver
 discovery for display receivers and audio-only AirPlay 2 speakers (via Avahi
 D-Bus and multicast DNS, with speaker capability badges), Direct-IP connection,
 on-screen 4-digit PIN pairing, live capture-mode hot-swap (Mirror Display,
-Share Window, Virtual Display, and portal-free Audio-Only mode), a Quality
+Share Window, Virtual Display, and portal-free Audio-Only mode routing desktop
+audio through an isolated
+.I ThrowBeam
+PipeWire virtual sink that mutes local speakers and restores the previous
+default output on stop), a Quality
 preset selector
 .RB ( Auto ", " 1080p60 ", " 1080p30 ", " 720p60 )
 driving closed-loop Adaptive Bitrate (ABR), integrated PipeWire/PulseAudio and
 audio-only receiver volume control, and an expandable Stream Diagnostics drawer
 displaying live ABR bitrate/adaptation telemetry, active clock-sync status
-(PTP, NTP, or NTP fallback), and privacy-redacted Copy Report export.
+(NTP, PTP, or NTP fallback), and privacy-redacted Copy Report export.
 .PP
 When no
 .I org.kde.StatusNotifierWatcher
@@ -91,7 +95,7 @@ or
 .B THROWBEAM_TIMING_PROTOCOL
 Override the clock synchronization protocol negotiated with receivers.
 Accepted values are
-.BR auto " (default: unprivileged NTP primary with automatic outbound-only PTP fallback),"
+.BR auto " (default: unprivileged NTP primary with automatic PTP fallback, and automatic NTP fallback whenever PTP is unavailable or rejected),"
 .BR ntp ,
 .BR ptp ,
 .BR ntp\-only ,

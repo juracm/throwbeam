@@ -1,11 +1,11 @@
 <div align="center">
   <img src="assets/com.throwbeam.ThrowBeam.svg" alt="ThrowBeam logo" width="92" height="92" />
   <h1>ThrowBeam</h1>
-  <p><strong>Wirelessly mirror or extend your Linux screen and audio to an Apple TV or AirPlay 2 TV.</strong></p>
+  <p><strong>Wirelessly mirror or extend your Linux screen, or cast audio to an Apple TV, AirPlay 2 TV, or AirPlay 2 speaker.</strong></p>
 
   <p>
     <a href="https://throwbeam.com"><img src="https://img.shields.io/badge/website-throwbeam.com-0A84FF?style=flat-square" alt="Website: throwbeam.com" /></a>
-    <a href="https://github.com/juracm/throwbeam/releases/tag/v0.1.1"><img src="https://img.shields.io/badge/release-v0.1.1%20.deb%20%E2%80%A2%20Flatpak-2EA44F?style=flat-square" alt="Latest Release: v0.1.1 .deb • Flatpak" /></a>
+    <a href="https://github.com/juracm/throwbeam/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0%20.deb%20%E2%80%A2%20Flatpak-2EA44F?style=flat-square" alt="Latest Release: v0.2.0 .deb • Flatpak" /></a>
     <a href="https://github.com/juracm/throwbeam/actions/workflows/ci.yml"><img src="https://github.com/juracm/throwbeam/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-0A84FF?style=flat-square" alt="License: GPL-3.0-or-later" /></a>
     <a href="#-features"><img src="https://img.shields.io/badge/platform-Wayland%20%E2%80%A2%20PipeWire%20%E2%80%A2%20Rust-4B5563?style=flat-square" alt="Platform: Wayland • PipeWire • Rust" /></a>
@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://throwbeam.com">Website</a> &middot;
-    <a href="https://github.com/juracm/throwbeam/releases/tag/v0.1.1">Download</a> &middot;
+    <a href="https://github.com/juracm/throwbeam/releases/tag/v0.2.0">Download</a> &middot;
     <a href="#-demo">Demo</a> &middot;
     <a href="#-screenshots">Screenshots</a> &middot;
     <a href="#-install">Install</a> &middot;
@@ -73,10 +73,10 @@ I use an Ubuntu laptop every day, and it always annoyed me having to grab a MacB
 
 ## ✨ Features
 
-- **Screen, window & virtual display casting:** Mirror your desktop, share a single window with isolated app audio, or add a virtual second display on Wayland and PipeWire.
-- **Automatic Wi-Fi discovery & 4-digit PIN pairing:** Finds Apple TVs and compatible AirPlay 2 TVs on your local network automatically, supports direct IP connections, and guides you through 4-digit PIN pairing.
-- **Hardware-accelerated 1080p60 video:** Uses Intel and AMD VA-API hardware encoding when available, with automatic runtime software fallback (OpenH264 or libx264) on other GPUs and ARM64 devices.
-- **Live mode switching & TV volume:** Switch between mirror, window, and virtual display modes without disconnecting, and adjust TV volume directly from the Control Sheet.
+- **Screen, window, virtual display & audio-only casting:** Mirror your desktop, share a single window with isolated app audio, add a virtual second display, or cast lossless audio only to HomePod, AirPlay 2 speakers, and TVs via an isolated `ThrowBeam` PipeWire virtual sink (keeping local speakers silent and restoring your default output on stop) without triggering screen capture.
+- **Automatic discovery, PIN pairing & broader TV compatibility:** Finds Apple TVs, compatible AirPlay 2 smart TVs (Samsung, LG, Roku, Sony), and AirPlay 2 speakers on your local network automatically, supports direct IP connections, handles 4-digit PIN pairing, and uses pure-Rust unprivileged NTP clock sync by default with automatic PTP/NTP fallback.
+- **Adaptive bitrate & quality presets (`Auto`, `1080p60`, `1080p30`, `720p60`):** Uses Intel and AMD VA-API hardware encoding when available (with automatic OpenH264 or `libx264` software fallback) and adjusts video bitrate live mid-stream as Wi-Fi conditions change.
+- **Live mode switching, volume & diagnostics:** Switch modes without disconnecting, control TV or speaker volume directly from the Control Sheet, and inspect live bitrate, adaptation state, and clock sync (`NTP` / `PTP`) in Stream Diagnostics.
 - **Lightweight top-bar tray + CLI:** Sits quietly in your system tray when idle, paired with `throwbeam-cli` for terminal use and automation.
 - **8 languages built in:** Automatically matches your system language (English, Español, Français, Deutsch, Português, Italiano, 简体中文, 日本語) with live switching from the tray menu or `--lang`.
 - **Open-source Rust & zero telemetry:** Written in Rust under `GPL-3.0-or-later` with zero telemetry, no accounts, and privacy-scrubbed diagnostic reports.
@@ -85,19 +85,19 @@ I use an Ubuntu laptop every day, and it always annoyed me having to grab a MacB
 
 ### Ubuntu 24.04–26.10 (`.deb`, `amd64` & `arm64`)
 
-Native packages are available for **Intel/AMD (`amd64`)** and **ARM64 (`arm64`, e.g., Snapdragon X / Asahi, experimental)** from the [v0.1.1 release](https://github.com/juracm/throwbeam/releases/tag/v0.1.1) and include both `throwbeam-gui` and `throwbeam-cli`:
+Native packages are available for **Intel/AMD (`amd64`)** and **ARM64 (`arm64`, e.g., Snapdragon X / Asahi, experimental)** from the [v0.2.0 release](https://github.com/juracm/throwbeam/releases/tag/v0.2.0) and include both `throwbeam-gui` and `throwbeam-cli`:
 
 ```bash
 # Intel / AMD (amd64)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.1/throwbeam_0.1.1_amd64.deb
-sudo apt install ./throwbeam_0.1.1_amd64.deb
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.0/throwbeam_0.2.0_amd64.deb
+sudo apt install ./throwbeam_0.2.0_amd64.deb
 
 # ARM64 Linux laptops (e.g., Snapdragon X / Asahi, experimental)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.1/throwbeam_0.1.1_arm64.deb
-sudo apt install ./throwbeam_0.1.1_arm64.deb
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.0/throwbeam_0.2.0_arm64.deb
+sudo apt install ./throwbeam_0.2.0_arm64.deb
 ```
 
-Verify checksums with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.1.1/SHA256SUMS.txt) on the [v0.1.1 release page](https://github.com/juracm/throwbeam/releases/tag/v0.1.1).
+Verify checksums with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.2.0/SHA256SUMS.txt) on the [v0.2.0 release page](https://github.com/juracm/throwbeam/releases/tag/v0.2.0).
 
 > [!TIP]
 > Built on Ubuntu 24.04 LTS and compatible through Ubuntu 26.10. On ARM64 devices without hardware VA-API encoding, install `libopenh264-8` (`sudo apt install libopenh264-8`) or system `libx264` for automatic software fallback. On GNOME, the AppIndicator extension shows the top-bar icon; without it, launching ThrowBeam opens the Control Sheet directly.
@@ -111,12 +111,12 @@ Self-contained Flatpak bundles work across **Fedora, Fedora Asahi Remix (experim
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 
 # Intel / AMD (x86_64)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.1/throwbeam_0.1.1_x86_64.flatpak
-flatpak install --user --bundle ./throwbeam_0.1.1_x86_64.flatpak
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.0/throwbeam_0.2.0_x86_64.flatpak
+flatpak install --user --bundle ./throwbeam_0.2.0_x86_64.flatpak
 
 # ARM64 (aarch64, e.g., Fedora Asahi Remix (experimental) / Snapdragon X)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.1.1/throwbeam_0.1.1_aarch64.flatpak
-flatpak install --user --bundle ./throwbeam_0.1.1_aarch64.flatpak
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.0/throwbeam_0.2.0_aarch64.flatpak
+flatpak install --user --bundle ./throwbeam_0.2.0_aarch64.flatpak
 ```
 
 > [!TIP]
@@ -129,7 +129,7 @@ flatpak run com.throwbeam.ThrowBeam --inspector
 flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam doctor
 ```
 
-Verify checksums with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.1.1/SHA256SUMS.txt) on the [v0.1.1 release page](https://github.com/juracm/throwbeam/releases/tag/v0.1.1).
+Verify checksums with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.2.0/SHA256SUMS.txt) on the [v0.2.0 release page](https://github.com/juracm/throwbeam/releases/tag/v0.2.0).
 
 <details>
 <summary><strong>Build from Source (Ubuntu, Fedora, Arch)</strong></summary>
@@ -148,19 +148,22 @@ See [CONTRIBUTING.md](CONTRIBUTING.md#development-setup) for Linux build library
 
 ## 🎯 Quick Usage
 
-**Desktop App:** Launch **ThrowBeam** from your application menu (or run `throwbeam-gui`) to place the icon in your top bar. Click the tray icon (or run `throwbeam-gui --inspector`) to open the Control Sheet, pick a TV, and start casting.
+**Desktop App:** Launch **ThrowBeam** from your application menu (or run `throwbeam-gui`) to place the icon in your top bar. Click the tray icon (or run `throwbeam-gui --inspector`) to open the Control Sheet, pick a TV or speaker, and start casting.
 
 **Command Line (`throwbeam-cli`):**
 
 ```bash
-# Find compatible TVs and receivers on your Wi-Fi network
+# Find compatible TVs, displays, and audio-only speakers on your Wi-Fi network
 throwbeam-cli discover
 
 # Pair once with a PIN-protected receiver
 throwbeam-cli pair --target 192.0.2.50:7000 --pin 1234
 
-# Mirror your screen (or use --window / --virtual 1920x1080@60)
-throwbeam-cli cast --target 192.0.2.50:7000 --monitor
+# Mirror your screen (optional --quality auto|1080p60|1080p30|720p60, --window, or --virtual 1920x1080@60)
+throwbeam-cli cast --target 192.0.2.50:7000 --monitor --quality auto
+
+# Stream lossless audio only to a HomePod, AirPlay 2 speaker, or TV (no ScreenCast prompt)
+throwbeam-cli cast --target 192.0.2.50:7000 --audio-only
 
 # Check your system setup or generate a privacy-scrubbed report (--bundle)
 throwbeam-cli doctor
@@ -168,15 +171,15 @@ throwbeam-cli doctor
 
 ## 🩺 Troubleshooting
 
-- **Wayland & PipeWire required:** Screen capture requires a Wayland session with `xdg-desktop-portal` and PipeWire. X11-only sessions are not supported for capture.
+- **Wayland & PipeWire:** Screen capture requires a Wayland session with `xdg-desktop-portal` and PipeWire (X11-only screen capture is not supported). Audio-only casting only requires PipeWire (routing desktop audio through an isolated `ThrowBeam` virtual sink) and skips the ScreenCast portal.
 - **Firewall (UFW):** Discovery and streaming work out of the box with `avahi-daemon` enabled. If a TV does not appear behind a strict firewall, allow UDP `5353` (`sudo ufw allow 5353/udp`) or connect by IP (`throwbeam-cli discover --direct-ip <ip>:7000`).
-- **Diagnostics (`throwbeam-cli doctor`):** Run `throwbeam-cli doctor` to verify video acceleration, audio, and discovery, or `throwbeam-cli doctor --bundle` to export a privacy-scrubbed report for bug reports.
+- **Diagnostics (`throwbeam-cli doctor`):** Run `throwbeam-cli doctor` to check video acceleration, dynamic bitrate readiness, NTP/PTP clock-sync readiness, PipeWire audio-only setup, and speaker/TV discovery, or `throwbeam-cli doctor --bundle` to export a privacy-scrubbed report for bug reports.
 
 ## 🤝 Contributing & Developers
 
 - **Workspace crates:** `throwbeam-core` (AirPlay 2 protocol), `throwbeam-linux` (Wayland, PipeWire, and video encoding), `throwbeam-cli` (CLI), and `throwbeam-gui` (top-bar tray & Control Sheet).
 - **Contributing & architecture:** See [CONTRIBUTING.md](CONTRIBUTING.md) for workspace invariants, distro dependencies, desktop launcher setup, `--demo-sink` hardware-free testing, and verification commands.
-- **Protocol & capture specs:** See [docs/protocol-specs/linux-capture-pipeline.md](docs/protocol-specs/linux-capture-pipeline.md) for the Wayland/PipeWire capture and encode pipeline, and [docs/protocol-specs/airplay2-wire-spec.md](docs/protocol-specs/airplay2-wire-spec.md) for the clean-room AirPlay 2 wire specification.
+- **Protocol & capture specs:** See [docs/protocol-specs/linux-capture-pipeline.md](docs/protocol-specs/linux-capture-pipeline.md) for the Wayland/PipeWire capture and encode pipeline, [docs/protocol-specs/airplay2-wire-spec.md](docs/protocol-specs/airplay2-wire-spec.md) for the clean-room AirPlay 2 wire specification, and [docs/protocol-specs/v0.2-adaptive-audio-timing.md](docs/protocol-specs/v0.2-adaptive-audio-timing.md) for audio-only sessions, automatic NTP/PTP timing, and closed-loop ABR.
 - **Security:** Report security issues privately via [SECURITY.md](SECURITY.md).
 
 ## 📜 License & Trademarks
@@ -187,4 +190,4 @@ ThrowBeam is licensed under the **GNU General Public License v3.0 or later (`GPL
 
 **Commercial Licensing:** Commercial licensing options are available for embedding ThrowBeam in proprietary or non-GPL products; inquire via [GitHub](https://github.com/juracm/throwbeam).
 
-*ThrowBeam is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Apple Inc. AirPlay, Apple TV, and MacBook are trademarks of Apple Inc., registered in the U.S. and other countries. All other trademarks are the property of their respective owners.*
+*ThrowBeam is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Apple Inc. AirPlay, Apple TV, HomePod, and MacBook are trademarks of Apple Inc., registered in the U.S. and other countries. All other trademarks are the property of their respective owners.*

@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-17
+
 ### Added
 - **Closed-Loop Adaptive Bitrate (ABR) & Quality Presets (`throwbeam-core`, `throwbeam-linux`, `throwbeam-cli`, `throwbeam-gui`):**
   - Added a pure `sans-I/O` AIMD adaptive bitrate controller (`AdaptiveBitrateController`) and `StreamQualityPreset` profiles (`Auto`, `1080p60`, `1080p30`, `720p60`) that respond to transport write-latency spikes, audio NACK/retransmit bursts, and link pressure with multiplicative step-down, smooth stability-window recovery, and cooldown/hysteresis guards.
@@ -13,16 +15,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added `--quality <auto|1080p60|1080p30|720p60>` to `throwbeam-cli cast`, a Quality preset selector and live bitrate/adaptation badges in the Control Sheet & Stream Diagnostics drawer, and matching translations across all 8 built-in GUI languages.
 - **Audio-Only AirPlay 2 Casting & Speaker Discovery (`throwbeam-core`, `throwbeam-linux`, `throwbeam-cli`, `throwbeam-gui`):**
   - Added receiver capability classification distinguishing display-and-audio receivers from audio-only AirPlay 2 speakers (HomePod, HomePod mini, AirPlay 2 speakers) discovered via `_airplay._tcp` and `_raop._tcp` feature masks, retaining audio-capable speakers instead of filtering them out for lacking screen mirroring while keeping macOS receivers excluded.
-  - Added audio-only AirPlay 2 session mode streaming realtime lossless ALAC (`streamType = 96`) with live volume control and clock synchronization while skipping `streamType = 110` video setup and `xdg-desktop-portal` ScreenCast capture, backed by hardened standalone PipeWire audio-monitor capture (`linux/src/pw_audio.rs`), `--audio-only` in `throwbeam-cli cast`, and Audio-Only mode / speaker badges in the Control Sheet and tray.
-- **Automatic NTP Timing Fallback & Third-Party TV Compatibility Hardening (`throwbeam-core`):**
-  - Hardened pure-Rust (`#![forbid(unsafe_code)]`) AirPlay NTP timing fallback (`timingProtocol = "NTP"`) triggered automatically when a receiver lacks `SUPPORTS_PTP`, rejects PTP `SETUP`, or local PTP UDP ports `319`/`320` fail to bind or synchronize, with active clock-sync status (`PTP` / `NTP` / `NTP fallback`) surfaced in Stream Diagnostics.
-  - Hardened feature-bitmask, TXT/`GET /info` binary-plist, RTSP (`SETUP`, `RECORD`, `SET_PARAMETER`), and transient/persistent HAP CoreUtils pairing tolerances for third-party AirPlay 2 TVs (Samsung, LG, Roku, Sony, and older Apple TVs), verified by a headless loopback receiver compatibility regression matrix (`core/tests/receiver_compat_matrix.rs`).
+  - Added audio-only AirPlay 2 session mode (`streamType = 96`) streaming realtime lossless ALAC with live volume control and clock synchronization while skipping `streamType = 110` video setup and `xdg-desktop-portal` ScreenCast capture.
+  - Routed GUI and CLI Audio-Only capture through an isolated PipeWire virtual output sink (`ThrowBeam (<target>)`, `throwbeam_virtual_sink`, muting local laptop speakers while casting and restoring the previous default output on stop), added `--audio-only` to `throwbeam-cli cast`, added Audio-Only mode / speaker badges in the Control Sheet and tray, and wired non-RED `PT = 96` audio framing fallback for receivers that decline RFC 2198 redundancy.
+- **NTP-Primary Timing with Automatic PTP/NTP Fallback & Third-Party TV Hardening (`throwbeam-core`, `throwbeam-gui`, `throwbeam-cli`):**
+  - Retained pure-Rust (`#![forbid(unsafe_code)]`) unprivileged NTP as the primary timing protocol with automatic outbound-only PTP fallback (`TimingProtocolPreference::NtpWithPtpFallback`, plus per-device fallback caching and local-firewall UDP error hints), and added automatic NTP fallback (including implicit `200 OK` NTP downgrade re-setup) whenever a receiver lacks `SUPPORTS_PTP`, rejects PTP `SETUP`, or local PTP UDP ports `319`/`320` fail to bind or synchronize, with active clock-sync status (`NTP` / `PTP` / `NTP fallback`) surfaced in Stream Diagnostics.
+  - Hardened feature-bitmask, TXT/`GET /info` binary-plist, RTSP (`SETUP`, `RECORD`, `SET_PARAMETER`), `10 s` Pair-Verify step floor, and transient/persistent HAP CoreUtils pairing tolerances for third-party AirPlay 2 TVs (Samsung, LG, Roku, Sony, and older Apple TVs), verified by a headless loopback receiver compatibility regression matrix (`core/tests/receiver_compat_matrix.rs`).
 - **Upgraded `doctor` Diagnostics (`throwbeam-linux`, `throwbeam-cli`):**
-  - Extended `throwbeam-cli doctor` (`--bundle` / `--json`) with non-destructive UDP `319`/`320` PTP vs. NTP timing-fallback checks, per-encoder dynamic bitrate readiness (VA-API, OpenH264, `libx264`), standalone PipeWire/PulseAudio monitor and `_airplay._tcp`/`_raop._tcp` discovery checks independent of Wayland ScreenCast, and privacy-redaction regression tests.
+  - Extended `throwbeam-cli doctor` (`--bundle` / `--json`) with non-destructive UDP `319`/`320` PTP vs. NTP timing-fallback checks, per-encoder dynamic bitrate readiness (VA-API, OpenH264, `libx264`), standalone PipeWire/PulseAudio audio-only and `_airplay._tcp`/`_raop._tcp` speaker discovery checks independent of Wayland ScreenCast, and privacy-redaction regression tests.
 - **Protocol Specification Documentation (`docs/protocol-specs/`):**
-  - Added [docs/protocol-specs/v0.2-adaptive-audio-timing.md](docs/protocol-specs/v0.2-adaptive-audio-timing.md) documenting audio-only AirPlay 2 sessions (`streamType = 96`), automatic PTP/NTP timing fallback with the third-party TV quirks matrix, and closed-loop ABR / encoder `update_bitrate` invariants, and cross-linked it from `airplay2-wire-spec.md` and `linux-capture-pipeline.md`.
+  - Added [docs/protocol-specs/v0.2-adaptive-audio-timing.md](docs/protocol-specs/v0.2-adaptive-audio-timing.md) documenting audio-only AirPlay 2 sessions (`streamType = 96`), automatic NTP/PTP timing fallback with the third-party TV quirks matrix, and closed-loop ABR / encoder `update_bitrate` invariants, and cross-linked it from `airplay2-wire-spec.md` and `linux-capture-pipeline.md`.
 
 ### Changed
+- **Packaging, Capture & CI Polish (`throwbeam-linux`, `packaging/`, `.github/workflows/`):**
+  - Hardened Wayland ScreenCast portal and PipeWire video capture for `v0.2.0` quality presets.
+  - Added `--socket=pulseaudio` to the Flatpak manifest for Control Sheet `pactl` volume control and `doctor` fallback, added `libx264-165 | libx264-164` to Debian `Suggests`, updated `throwbeam-cli(1)` and `throwbeam-gui(1)` manpages, and added tag-vs-`Cargo.toml` release guards and sandboxed Flatpak `doctor --json` smoke tests.
 - **Dependencies & CI Maintenance:**
   - Updated Rust dependencies (`serde` / `serde_core` / `serde_derive` `1.0.229 -> 1.0.230`, synced with Flatpak offline `packaging/flatpak/cargo-sources.json`) and GitHub Actions workflow pins (`actions/checkout@v7`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`, `actions/upload-pages-artifact@v5` with `include-hidden-files: true`, `actions/deploy-pages@v5`).
 - **Website & README Demo Loop (`throwbeam.com`, `README.md`):**
@@ -30,6 +36,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Documentation, Packaging Metadata & Code Consolidation:**
   - Folded workspace architecture guidelines from `AGENTS.md` into `CONTRIBUTING.md`, renamed `docs/protocol-specs/m3-linux-capture-pipeline.md` to `docs/protocol-specs/linux-capture-pipeline.md` with v0.1.1 `libx264` fallback documentation, tightened public copy and consumer packaging descriptions, and added non-GPL `throwbeam-linux --no-default-features` checks to CI.
   - Deduplicated shared timing-protocol parsing and handshake timeout constants in `throwbeam-core` and cleaned up internal Rust docstrings and test-only items.
+
+### Fixed
+- **Audio-Only Playout Lead & Apple TV RTCP `0xD5` NACK Recovery (`throwbeam-core`, `throwbeam-cli`):**
+  - Parsed receiver `arrivalToRenderLatencyMs` from Phase 2 Audio `SETUP` responses and sized audio playout lead dynamically (`max(300 ms, render_ms + 200 ms)` for Audio-Only and `max(100 ms, render_ms + 70 ms)` for Video+Audio, clamped `<= 750 ms`), fixing silent Audio-Only playback caused by Apple TV's `108 ms` non-screen render pipeline dropping `100 ms`-lead packets as late.
+  - Fixed Apple RTCP `0xD5` Retransmit Request offset parsing (`[0x80, 0xD5, 0x00, 0x01, seq_hi, seq_lo, cnt_hi, cnt_lo]`) while preserving compatibility with compact synthetic fixtures.
+- **Audio-Only Send Deadline Busy-Spin Guard (`throwbeam-gui`, `throwbeam-linux`):**
+  - Fixed an Audio-Only send-deadline busy-spin guard edge case and serialized live PipeWire integration tests.
+
+### Security
+- **Hostile-LAN Protocol, Parser & Cryptographic Hardening (`throwbeam-core`):**
+  - Removed silent plaintext video downgrade from automatic cipher probing (probes encrypted modes only unless `MirrorCipherMode::Unencrypted` is explicitly selected) and enforced unconditional encrypted `EventTcp` channel setup.
+  - Added strict UDP peer-IP verification and bounded retransmit/response rate limits (`MAX_NACK_RETRANSMITS_PER_DATAGRAM = 32`, `MAX_NACK_RETRANSMITS_PER_SEC = 256`, `MAX_NTP_RESPONSES_PER_SEC = 32`, `MAX_NTP_OUT_QUEUE = 64`) on audio control and timing sockets.
+  - Hardened `bplist00`, mDNS/DNS, Direct-IP HTTP, and `HttpByteDecoder` parsers with strict header, body, buffer, and recursion caps against hostile-LAN DoS/OOM attacks.
+  - Added `zeroize` scrubbing across HAP, SRP, Pair-Verify, and stream key material and enforced X25519 `was_contributory()` checks to reject low-order server public keys during Pair-Verify.
 
 ## [0.1.1] - 2026-12-07
 
@@ -77,6 +97,7 @@ Initial open-source release (`GPL-3.0-or-later`, `Copyright (c) 2026 juracm`, MS
 - **Website, Branding & Community Metadata:**
   - Self-hosted zero-dependency `throwbeam.com` landing page (`site/` + `.github/workflows/pages.yml`), 1280×640 Open Graph / social preview banner (`assets/social-preview.png`), refreshed Control Sheet screenshots (`assets/screenshots/`), and GitHub Sponsors configuration (`.github/FUNDING.yml`).
 
-[Unreleased]: https://github.com/juracm/throwbeam/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/juracm/throwbeam/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/juracm/throwbeam/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/juracm/throwbeam/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/juracm/throwbeam/releases/tag/v0.1.0
