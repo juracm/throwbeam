@@ -1275,57 +1275,59 @@ fn test_headless_tiny_skia_all_eight_locales_no_overflow_or_damage_corruption() 
             }
         }
 
-        // Idle sheet with mixed displays + speaker at 408px min-width (Ready & Scanning headers)
+        // Idle sheet with mixed displays + speaker and empty discovery states at 408px min-width
         let snap_idle = InspectorSnapshot::default();
-        for (state_tag, disc_state) in [
-            ("ready", crate::tray::DiscoveryState::Ready),
-            ("scanning", crate::tray::DiscoveryState::Scanning),
-        ] {
-            let mut surf_idle = HeadlessWaylandSurface::new(408, 660, 1.0, AP_BG_BACKDROP);
-            surf_idle.step_and_verify_damage(
-                &[],
-                mouse::Cursor::Unavailable,
-                &theme,
-                &format!("locale_idle_{state_tag}_{}", loc.code()),
-                || {
-                    crate::inspector::view_inspector_with_discovery(
-                        InspectorViewProps {
-                            locale: loc,
-                            snapshot: &snap_idle,
-                            tray_available: true,
-                            discovered_devices: &devices,
-                            preferred_mode: CaptureModeChoice::PrimaryMonitor,
-                            quality_preset: StreamQualityPreset::Auto,
-                            volume_level: 0.72,
-                            volume_muted: false,
-                            diagnostics_expanded: false,
-                            doctor_copy_status: None,
-                            on_select_mode: |_| (),
-                            on_select_quality: |_| (),
-                            on_cast_mode: |_, _| (),
-                            on_volume_changed: |_| (),
-                            on_toggle_mute: (),
-                            on_max_volume: (),
-                            on_toggle_diagnostics: (),
-                            on_stop: (),
-                            on_refresh_discovery: (),
-                            on_open_direct_ip: (),
-                            on_copy_doctor: (),
-                            on_quit: (),
-                        },
-                        &disc_state,
-                    )
-                },
-            );
-            for y in 20..640usize {
-                for x in 398..408usize {
-                    let px = surf_idle.buffer[y * 408 + x];
-                    let r = ((px >> 16) & 0xFF) as u8;
-                    assert!(
-                        r < 42,
-                        "locale {} idle ({state_tag}) overflowed right margin at ({x}, {y}): pixel=0x{px:08X} (r={r})",
-                        loc.code()
-                    );
+        for (list_tag, list_devs) in [("populated", devices.as_slice()), ("empty", &[][..])] {
+            for (state_tag, disc_state) in [
+                ("ready", crate::tray::DiscoveryState::Ready),
+                ("scanning", crate::tray::DiscoveryState::Scanning),
+            ] {
+                let mut surf_idle = HeadlessWaylandSurface::new(408, 660, 1.0, AP_BG_BACKDROP);
+                surf_idle.step_and_verify_damage(
+                    &[],
+                    mouse::Cursor::Unavailable,
+                    &theme,
+                    &format!("locale_idle_{list_tag}_{state_tag}_{}", loc.code()),
+                    || {
+                        crate::inspector::view_inspector_with_discovery(
+                            InspectorViewProps {
+                                locale: loc,
+                                snapshot: &snap_idle,
+                                tray_available: true,
+                                discovered_devices: list_devs,
+                                preferred_mode: CaptureModeChoice::PrimaryMonitor,
+                                quality_preset: StreamQualityPreset::Auto,
+                                volume_level: 0.72,
+                                volume_muted: false,
+                                diagnostics_expanded: false,
+                                doctor_copy_status: None,
+                                on_select_mode: |_| (),
+                                on_select_quality: |_| (),
+                                on_cast_mode: |_, _| (),
+                                on_volume_changed: |_| (),
+                                on_toggle_mute: (),
+                                on_max_volume: (),
+                                on_toggle_diagnostics: (),
+                                on_stop: (),
+                                on_refresh_discovery: (),
+                                on_open_direct_ip: (),
+                                on_copy_doctor: (),
+                                on_quit: (),
+                            },
+                            &disc_state,
+                        )
+                    },
+                );
+                for y in 20..640usize {
+                    for x in 398..408usize {
+                        let px = surf_idle.buffer[y * 408 + x];
+                        let r = ((px >> 16) & 0xFF) as u8;
+                        assert!(
+                            r < 42,
+                            "locale {} idle ({list_tag}/{state_tag}) overflowed right margin at ({x}, {y}): pixel=0x{px:08X} (r={r})",
+                            loc.code()
+                        );
+                    }
                 }
             }
         }

@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-18
+
+### Changed
+- **Unified Official ThrowBeam Iconography (`throwbeam-gui`):**
+  - Unified the official ThrowBeam beam logo across the 64 px window icon, 16–48 px idle/active top-bar system tray icons, 20 px tray menu glyphs, and full-color Control Sheet idle/searching header.
+- **Receiver Copy Continuity Across All 8 Languages (`throwbeam-gui`):**
+  - Refined idle and searching receiver copy across all 8 languages (`4 receivers available`, `Searching for Receivers…`) to reflect mixed TV and audio-only speaker discovery.
+- **Refreshed Release Assets & Metadata (`assets/`, `site/`, `packaging/`):**
+  - Refreshed v0.2.1 app screenshots, `social-preview.png`, website cache-busters, and AppStream metadata.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added
@@ -97,7 +107,8 @@ Initial open-source release (`GPL-3.0-or-later`, `Copyright (c) 2026 juracm`, MS
 - **Website, Branding & Community Metadata:**
   - Self-hosted zero-dependency `throwbeam.com` landing page (`site/` + `.github/workflows/pages.yml`), 1280×640 Open Graph / social preview banner (`assets/social-preview.png`), refreshed Control Sheet screenshots (`assets/screenshots/`), and GitHub Sponsors configuration (`.github/FUNDING.yml`).
 
-[Unreleased]: https://github.com/juracm/throwbeam/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/juracm/throwbeam/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/juracm/throwbeam/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/juracm/throwbeam/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/juracm/throwbeam/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/juracm/throwbeam/releases/tag/v0.1.0

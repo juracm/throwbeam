@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://throwbeam.com"><img src="https://img.shields.io/badge/website-throwbeam.com-0A84FF?style=flat-square" alt="Website: throwbeam.com" /></a>
-    <a href="https://github.com/juracm/throwbeam/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0%20.deb%20%E2%80%A2%20Flatpak-2EA44F?style=flat-square" alt="Latest Release: v0.2.0 .deb • Flatpak" /></a>
+    <a href="https://github.com/juracm/throwbeam/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/release-v0.2.1%20.deb%20%E2%80%A2%20Flatpak-2EA44F?style=flat-square" alt="Latest Release: v0.2.1 .deb • Flatpak" /></a>
     <a href="https://github.com/juracm/throwbeam/actions/workflows/ci.yml"><img src="https://github.com/juracm/throwbeam/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-0A84FF?style=flat-square" alt="License: GPL-3.0-or-later" /></a>
     <a href="#-features"><img src="https://img.shields.io/badge/platform-Wayland%20%E2%80%A2%20PipeWire%20%E2%80%A2%20Rust-4B5563?style=flat-square" alt="Platform: Wayland • PipeWire • Rust" /></a>
@@ -13,7 +13,7 @@
 
   <p>
     <a href="https://throwbeam.com">Website</a> &middot;
-    <a href="https://github.com/juracm/throwbeam/releases/tag/v0.2.0">Download</a> &middot;
+    <a href="https://github.com/juracm/throwbeam/releases/tag/v0.2.1">Download</a> &middot;
     <a href="#-demo">Demo</a> &middot;
     <a href="#-screenshots">Screenshots</a> &middot;
     <a href="#-install">Install</a> &middot;
@@ -93,19 +93,19 @@ I use an Ubuntu laptop every day, and it always annoyed me having to grab a MacB
 
 ### Ubuntu 24.04–26.10 (`.deb`, `amd64` & `arm64`)
 
-Native packages are available for **Intel/AMD (`amd64`)** and **ARM64 (`arm64`, e.g., Snapdragon X / Asahi, experimental)** from the [v0.2.0 release](https://github.com/juracm/throwbeam/releases/tag/v0.2.0) and include both `throwbeam-gui` and `throwbeam-cli`:
+Native packages are available for **Intel/AMD (`amd64`)** and **ARM64 (`arm64`, e.g., Snapdragon X / Asahi, experimental)** from the [v0.2.1 release](https://github.com/juracm/throwbeam/releases/tag/v0.2.1) and include both `throwbeam-gui` and `throwbeam-cli`:
 
 ```bash
 # Intel / AMD (amd64)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.0/throwbeam_0.2.0_amd64.deb
-sudo apt install ./throwbeam_0.2.0_amd64.deb
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.1/throwbeam_0.2.1_amd64.deb
+sudo apt install ./throwbeam_0.2.1_amd64.deb
 
 # ARM64 Linux laptops (e.g., Snapdragon X / Asahi, experimental)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.0/throwbeam_0.2.0_arm64.deb
-sudo apt install ./throwbeam_0.2.0_arm64.deb
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.1/throwbeam_0.2.1_arm64.deb
+sudo apt install ./throwbeam_0.2.1_arm64.deb
 ```
 
-Verify checksums with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.2.0/SHA256SUMS.txt) on the [v0.2.0 release page](https://github.com/juracm/throwbeam/releases/tag/v0.2.0).
+Verify checksums with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.2.1/SHA256SUMS.txt) on the [v0.2.1 release page](https://github.com/juracm/throwbeam/releases/tag/v0.2.1).
 
 > [!TIP]
 > Built on Ubuntu 24.04 LTS and compatible through Ubuntu 26.10. On ARM64 devices without hardware VA-API encoding, install `libopenh264-8` (`sudo apt install libopenh264-8`) or system `libx264` for automatic software fallback. On GNOME, the AppIndicator extension shows the top-bar icon; without it, launching ThrowBeam opens the Control Sheet directly.
@@ -119,12 +119,12 @@ Self-contained Flatpak bundles work across **Fedora, Fedora Asahi Remix (experim
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 
 # Intel / AMD (x86_64)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.0/throwbeam_0.2.0_x86_64.flatpak
-flatpak install --user --bundle ./throwbeam_0.2.0_x86_64.flatpak
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.1/throwbeam_0.2.1_x86_64.flatpak
+flatpak install --user --bundle ./throwbeam_0.2.1_x86_64.flatpak
 
 # ARM64 (aarch64, e.g., Fedora Asahi Remix (experimental) / Snapdragon X)
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.0/throwbeam_0.2.0_aarch64.flatpak
-flatpak install --user --bundle ./throwbeam_0.2.0_aarch64.flatpak
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.1/throwbeam_0.2.1_aarch64.flatpak
+flatpak install --user --bundle ./throwbeam_0.2.1_aarch64.flatpak
 ```
 
 > [!TIP]
@@ -137,7 +137,7 @@ flatpak run com.throwbeam.ThrowBeam --inspector
 flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam doctor
 ```
 
-Verify checksums with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.2.0/SHA256SUMS.txt) on the [v0.2.0 release page](https://github.com/juracm/throwbeam/releases/tag/v0.2.0).
+Verify checksums with [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.2.1/SHA256SUMS.txt) on the [v0.2.1 release page](https://github.com/juracm/throwbeam/releases/tag/v0.2.1).
 
 <details>
 <summary><strong>Build from Source (Ubuntu, Fedora, Arch)</strong></summary>

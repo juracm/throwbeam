@@ -36,7 +36,7 @@ flatpak-builder \
 
 flatpak build-bundle \
   --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
-  repo throwbeam_0.2.0_x86_64.flatpak com.throwbeam.ThrowBeam
+  repo throwbeam_0.2.1_x86_64.flatpak com.throwbeam.ThrowBeam
 ```
 
 ## Regenerating `cargo-sources.json`
@@ -71,7 +71,7 @@ Follow these steps when publishing `com.throwbeam.ThrowBeam` to `flathub/flathub
    sources:
      - type: git
        url: https://github.com/juracm/throwbeam.git
-       tag: v0.2.0
-       commit: <v0.2.0-tag-commit-sha>
+       tag: v0.2.1
+       commit: <v0.2.1-tag-commit-sha>
      - cargo-sources.json
    ```

@@ -88,28 +88,6 @@ pub const fn mix_rgb(base: Color, accent: Color, t: f32) -> Color {
 // Embedded ThrowBeam Vector Iconography (Zero External Assets)
 // ============================================================================
 
-const THROWBEAM_ARTWORK_IDLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
-  <defs>
-    <linearGradient id="bg-idle" x1="16" y1="8" x2="114" y2="120" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#313B4D"/>
-      <stop offset="100%" stop-color="#252E3D"/>
-    </linearGradient>
-    <linearGradient id="beam-idle-lower" x1="36" y1="88" x2="92" y2="42" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#4B6283"/>
-      <stop offset="100%" stop-color="#587195"/>
-    </linearGradient>
-    <linearGradient id="beam-idle-upper" x1="36" y1="88" x2="92" y2="40" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#647EA3"/>
-      <stop offset="100%" stop-color="#7691B6"/>
-    </linearGradient>
-  </defs>
-  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg-idle)" stroke="#3F4C63" stroke-width="2.5"/>
-  <circle cx="27.91" cy="95.49" r="7.5" fill="#6D87AB"/>
-  <path d="M88.75 42.90L89.14 43.36A5.50 5.50 0 0 1 90.75 47.25V62.00Q90.75 66.00 87.11 67.65L43.73 87.32A4.20 4.20 0 0 1 38.80 86.22L38.41 85.77Z" fill="url(#beam-idle-lower)"/>
-  <path d="M38.80 86.22A4.20 4.20 0 0 1 38.11 81.91L52.99 45.45Q54.50 41.75 58.50 41.75H85.25A5.50 5.50 0 0 1 89.14 43.36L38.80 86.22Z" fill="url(#beam-idle-upper)"/>
-  <path d="M29.5 65.5V41.5A11.5 11.5 0 0 1 41.0 30.0H91.0A11.5 11.5 0 0 1 102.5 41.5V74.0A11.5 11.5 0 0 1 91.0 85.5H76.5" stroke="#CFD8E6" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
-</svg>"##;
-
 const THROWBEAM_ARTWORK_LIVE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
   <defs>
     <linearGradient id="bg-live" x1="16" y1="8" x2="114" y2="120" gradientUnits="userSpaceOnUse">
@@ -251,16 +229,10 @@ pub fn classify_device_icon_for(dev: &DiscoveredDevice) -> DeviceIconKind {
     }
 }
 
-fn artwork_handle(is_streaming: bool) -> svg::Handle {
-    static IDLE: OnceLock<svg::Handle> = OnceLock::new();
+fn artwork_handle() -> svg::Handle {
     static LIVE: OnceLock<svg::Handle> = OnceLock::new();
-    if is_streaming {
-        LIVE.get_or_init(|| svg::Handle::from_memory(THROWBEAM_ARTWORK_LIVE_SVG))
-            .clone()
-    } else {
-        IDLE.get_or_init(|| svg::Handle::from_memory(THROWBEAM_ARTWORK_IDLE_SVG))
-            .clone()
-    }
+    LIVE.get_or_init(|| svg::Handle::from_memory(THROWBEAM_ARTWORK_LIVE_SVG))
+        .clone()
 }
 
 fn refresh_icon_handle() -> svg::Handle {
@@ -1186,7 +1158,7 @@ pub(crate) fn idle_discovery_header_subtitle(
             AP_TEXT_SECONDARY,
         ),
         (0, DiscoveryState::Ready) => (
-            Cow::Borrowed(locale.no_wireless_displays_found()),
+            Cow::Borrowed(locale.no_receivers_found()),
             AP_TEXT_SECONDARY,
         ),
         (0, DiscoveryState::Error(_)) => (
@@ -1205,11 +1177,11 @@ pub(crate) fn empty_discovery_card_copy(
 ) -> (&'static str, Cow<'static, str>) {
     match discovery_state {
         DiscoveryState::Scanning => (
-            locale.searching_for_displays(),
+            locale.searching_for_receivers(),
             Cow::Borrowed(locale.empty_scanning_body()),
         ),
         DiscoveryState::Ready => (
-            locale.no_wireless_displays_found(),
+            locale.no_receivers_found(),
             Cow::Borrowed(locale.empty_ready_body()),
         ),
         DiscoveryState::Error(msg) => {
@@ -1323,7 +1295,7 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
         };
 
     let header_row = row![
-        svg(artwork_handle(is_streaming)).width(46).height(46),
+        svg(artwork_handle()).width(46).height(46),
         container(
             column![
                 text(sheet_title)
@@ -2321,7 +2293,6 @@ mod tests {
         use throwbeam_core::{AirPlayFeatures, AirPlayStatusFlags};
 
         for raw_svg in [
-            THROWBEAM_ARTWORK_IDLE_SVG,
             THROWBEAM_ARTWORK_LIVE_SVG,
             REFRESH_ICON_SVG,
             SPEAKER_LOW_SVG,
@@ -2501,7 +2472,7 @@ mod tests {
         assert_eq!(sub_scan, "Searching local network…");
         let (head_scan, body_scan) =
             empty_discovery_card_copy(&DiscoveryState::Scanning, Locale::En);
-        assert_eq!(head_scan, "Searching for Displays…");
+        assert_eq!(head_scan, "Searching for Receivers…");
         assert_eq!(
             body_scan,
             "Looking for compatible wireless displays and speakers on your local network."
@@ -2510,13 +2481,13 @@ mod tests {
         assert!(!body_scan.to_ascii_lowercase().contains("apple"));
 
         let (sub_ready, _) = idle_discovery_header_subtitle(0, &DiscoveryState::Ready, Locale::En);
-        assert_eq!(sub_ready, "No wireless displays found");
+        assert_eq!(sub_ready, "No receivers found");
         let (head_ready, body_ready) =
             empty_discovery_card_copy(&DiscoveryState::Ready, Locale::En);
-        assert_eq!(head_ready, "No wireless displays found");
+        assert_eq!(head_ready, "No receivers found");
         assert_eq!(
             body_ready,
-            "Ensure your wireless display is awake on the same network, then click Refresh or Connect by IP below."
+            "Ensure your wireless display or speaker is awake on the same network, then click Refresh or Connect by IP below."
         );
         assert!(body_ready.contains("Refresh"));
         assert!(body_ready.contains("Connect by IP"));

@@ -73,6 +73,16 @@
   </screenshots>
 
   <releases>
+    <release version="0.2.1" date="2026-12-18">
+      <description>
+        <p>Visual polish and copy continuity patch release unifying the ThrowBeam logo across tray, window, and Control Sheet states and refining receiver copy across all 8 languages.</p>
+        <ul>
+          <li>Unified the official ThrowBeam beam logo across the 64 px window icon, 16–48 px idle/active system tray icons, 20 px tray menu glyphs, and full-color Control Sheet idle and searching header</li>
+          <li>Refined idle and searching receiver copy across all 8 languages to reflect mixed TV and audio-only speaker discovery</li>
+          <li>Refreshed v0.2.1 app screenshots, social preview artwork, website cache-busters, and AppStream metadata</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-17">
       <description>
         <p>Major feature and hardening release adding closed-loop adaptive bitrate, audio-only casting to AirPlay 2 speakers and TVs, automatic NTP/PTP timing and third-party TV compatibility, upgraded diagnostics, and LAN security hardening.</p>

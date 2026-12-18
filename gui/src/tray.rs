@@ -361,8 +361,8 @@ impl Tray for ThrowBeamTray {
         // 2. Discovered Wireless Receivers — clean display names + per-receiver mode dropdown
         if self.discovered_devices.is_empty() {
             let empty_label = match &self.discovery_state {
-                DiscoveryState::Scanning => self.locale.searching_for_displays(),
-                DiscoveryState::Ready => self.locale.no_wireless_displays_found(),
+                DiscoveryState::Scanning => self.locale.searching_for_receivers(),
+                DiscoveryState::Ready => self.locale.no_receivers_found(),
                 DiscoveryState::Error(_) => self.locale.tray_discovery_unavailable(),
             };
             items.push(
@@ -2084,25 +2084,25 @@ mod tests {
                 .collect()
         };
 
-        // 1. Scanning + empty -> "Searching for Displays…", Refresh disabled while in flight
+        // 1. Scanning + empty -> "Searching for Receivers…", Refresh disabled while in flight
         tray.discovery_state = DiscoveryState::Scanning;
         let scanning_items = extract_standard(&tray.menu());
         assert!(scanning_items
             .iter()
-            .any(|(l, en)| l == "Searching for Displays…" && !en));
+            .any(|(l, en)| l == "Searching for Receivers…" && !en));
         assert!(scanning_items
             .iter()
             .any(|(l, en)| l == "Refresh Displays" && !en));
 
-        // 2. Ready + empty -> "No wireless displays found", Refresh re-enabled
+        // 2. Ready + empty -> "No receivers found", Refresh re-enabled
         tray.discovery_state = DiscoveryState::Ready;
         let ready_items = extract_standard(&tray.menu());
         assert!(ready_items
             .iter()
-            .any(|(l, en)| l == "No wireless displays found" && !en));
+            .any(|(l, en)| l == "No receivers found" && !en));
         assert!(!ready_items
             .iter()
-            .any(|(l, _)| l.contains("Searching for Displays")));
+            .any(|(l, _)| l.contains("Searching for Receivers")));
         assert!(ready_items
             .iter()
             .any(|(l, en)| l == "Refresh Displays" && *en));

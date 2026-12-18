@@ -422,29 +422,29 @@ impl Locale {
         }
     }
 
-    pub const fn searching_for_displays(self) -> &'static str {
+    pub const fn searching_for_receivers(self) -> &'static str {
         match self {
-            Self::En => "Searching for Displays…",
-            Self::Es => "Buscando pantallas…",
-            Self::Fr => "Recherche d’écrans…",
-            Self::De => "Suche nach Bildschirmen…",
-            Self::Pt => "Procurando telas…",
-            Self::It => "Ricerca schermi…",
-            Self::Zh => "正在搜索无线显示器…",
-            Self::Ja => "ディスプレイを検索中…",
+            Self::En => "Searching for Receivers…",
+            Self::Es => "Buscando receptores…",
+            Self::Fr => "Recherche de récepteurs…",
+            Self::De => "Suche nach Empfängern…",
+            Self::Pt => "Procurando receptores…",
+            Self::It => "Ricerca ricevitori…",
+            Self::Zh => "正在搜索接收器…",
+            Self::Ja => "レシーバーを検索中…",
         }
     }
 
-    pub const fn no_wireless_displays_found(self) -> &'static str {
+    pub const fn no_receivers_found(self) -> &'static str {
         match self {
-            Self::En => "No wireless displays found",
-            Self::Es => "No se encontraron pantallas inalámbricas",
-            Self::Fr => "Aucun écran sans fil trouvé",
-            Self::De => "Keine drahtlosen Bildschirme gefunden",
-            Self::Pt => "Nenhuma tela sem fio encontrada",
-            Self::It => "Nessuno schermo wireless trovato",
-            Self::Zh => "未找到无线显示器",
-            Self::Ja => "ワイヤレスディスプレイが見つかりません",
+            Self::En => "No receivers found",
+            Self::Es => "No se encontraron receptores",
+            Self::Fr => "Aucun récepteur trouvé",
+            Self::De => "Keine Empfänger gefunden",
+            Self::Pt => "Nenhum receptor encontrado",
+            Self::It => "Nessun ricevitore trovato",
+            Self::Zh => "未找到接收器",
+            Self::Ja => "レシーバーが見つかりません",
         }
     }
 
@@ -766,28 +766,28 @@ impl Locale {
     pub const fn empty_ready_body(self) -> &'static str {
         match self {
             Self::En => {
-                "Ensure your wireless display is awake on the same network, then click Refresh or Connect by IP below."
+                "Ensure your wireless display or speaker is awake on the same network, then click Refresh or Connect by IP below."
             }
             Self::Es => {
-                "Comprueba que la pantalla inalámbrica esté encendida en la misma red y pulsa Actualizar o Conectar por IP abajo."
+                "Comprueba que la pantalla inalámbrica o el altavoz esté encendido en la misma red y pulsa Actualizar o Conectar por IP abajo."
             }
             Self::Fr => {
-                "Vérifiez que votre écran sans fil est allumé sur le même réseau, puis cliquez sur Actualiser ou Connexion par IP ci-dessous."
+                "Vérifiez que votre écran sans fil ou enceinte est allumé sur le même réseau, puis cliquez sur Actualiser ou Connexion par IP ci-dessous."
             }
             Self::De => {
-                "Stelle sicher, dass der drahtlose Bildschirm im selben Netzwerk aktiv ist, und klicke unten auf Aktualisieren oder Per IP verbinden."
+                "Stelle sicher, dass der drahtlose Bildschirm oder Lautsprecher im selben Netzwerk aktiv ist, und klicke unten auf Aktualisieren oder Per IP verbinden."
             }
             Self::Pt => {
-                "Verifique se a tela sem fio está ativa na mesma rede e clique em Atualizar ou Conectar por IP abaixo."
+                "Verifique se a tela sem fio ou o alto-falante está ativo na mesma rede e clique em Atualizar ou Conectar por IP abaixo."
             }
             Self::It => {
-                "Assicurati che lo schermo wireless sia attivo sulla stessa rete, quindi fai clic su Aggiorna o Connetti per IP qui sotto."
+                "Assicurati che lo schermo wireless o l’altoparlante sia attivo sulla stessa rete, quindi fai clic su Aggiorna o Connetti per IP qui sotto."
             }
             Self::Zh => {
-                "请确保无线显示器已唤醒并处于同一网络，然后点击刷新按钮或下方的「通过 IP 连接」。"
+                "请确保无线显示器或扬声器已唤醒并处于同一网络，然后点击刷新按钮或下方的「通过 IP 连接」。"
             }
             Self::Ja => {
-                "ワイヤレスディスプレイが同じネットワーク上で起動していることを確認し、更新ボタンまたは下の「IP で接続」をクリックしてください。"
+                "ワイヤレスディスプレイやスピーカーが同じネットワーク上で起動していることを確認し、更新ボタンまたは下の「IP で接続」をクリックしてください。"
             }
         }
     }
@@ -2344,13 +2344,10 @@ mod tests {
                 ),
                 ("tray_status_error", loc.tray_status_error("timeout")),
                 (
-                    "searching_for_displays",
-                    loc.searching_for_displays().to_string(),
+                    "searching_for_receivers",
+                    loc.searching_for_receivers().to_string(),
                 ),
-                (
-                    "no_wireless_displays_found",
-                    loc.no_wireless_displays_found().to_string(),
-                ),
+                ("no_receivers_found", loc.no_receivers_found().to_string()),
                 (
                     "tray_discovery_unavailable",
                     loc.tray_discovery_unavailable().to_string(),
@@ -2890,6 +2887,11 @@ mod tests {
                     loc.header_receivers_refreshing(4),
                     Locale::En.header_receivers_refreshing(4)
                 );
+                assert_ne!(
+                    loc.searching_for_receivers(),
+                    Locale::En.searching_for_receivers()
+                );
+                assert_ne!(loc.no_receivers_found(), Locale::En.no_receivers_found());
             }
         }
     }
