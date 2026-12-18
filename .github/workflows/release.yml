@@ -61,6 +61,8 @@ jobs:
             libclang-dev \
             pkg-config \
             libpipewire-0.3-dev \
+            libpipewire-0.3-modules \
+            pipewire-bin \
             libspa-0.2-dev \
             libwayland-dev \
             libxkbcommon-dev \

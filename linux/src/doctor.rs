@@ -2551,20 +2551,49 @@ Safe: 127.0.0.1:7000 rtsp://127.0.0.1:7000/info ::1 2001:db8::1 100.63.255.254 1
         let started = Instant::now();
         let handle = thread::Builder::new()
             .name("throwbeam-test-stalled-pw".to_string())
-            .spawn(move || {
+            .spawn(move || -> Option<PipeWireAudioProbe> {
                 pw::init();
-                let mainloop = pw::main_loop::MainLoopRc::new(None).expect("pw mainloop");
-                let context = pw::context::ContextRc::new(&mainloop, None).expect("pw context");
-                let core = context
-                    .connect_fd_rc(client_fd, None)
-                    .expect("pw connect_fd_rc");
-                probe_pipewire_audio_monitor_on_core(&mainloop, &core, Duration::from_millis(120))
+                let mainloop = match pw::main_loop::MainLoopRc::new(None) {
+                    Ok(ml) => ml,
+                    Err(e) => {
+                        eprintln!(
+                            "[skip] stalled PipeWire probe test skipped: pw mainloop init failed ({e})"
+                        );
+                        return None;
+                    }
+                };
+                let context = match pw::context::ContextRc::new(&mainloop, None) {
+                    Ok(ctx) => ctx,
+                    Err(e) => {
+                        eprintln!(
+                            "[skip] stalled PipeWire probe test skipped: pw context init failed ({e}; client.conf or PipeWire modules unavailable)"
+                        );
+                        return None;
+                    }
+                };
+                let core = match context.connect_fd_rc(client_fd, None) {
+                    Ok(core) => core,
+                    Err(e) => {
+                        eprintln!(
+                            "[skip] stalled PipeWire probe test skipped: pw connect_fd_rc failed ({e}; libpipewire-0.3-modules unavailable)"
+                        );
+                        return None;
+                    }
+                };
+                Some(probe_pipewire_audio_monitor_on_core(
+                    &mainloop,
+                    &core,
+                    Duration::from_millis(120),
+                ))
             })
             .expect("spawn stalled pw probe thread");
 
-        let probe = handle
+        let Some(probe) = handle
             .join()
-            .expect("stalled pw probe thread must exit cleanly instead of hanging");
+            .expect("stalled pw probe thread must exit cleanly instead of hanging")
+        else {
+            return;
+        };
         let elapsed = started.elapsed();
 
         assert!(!probe.daemon_reachable);
