@@ -245,6 +245,9 @@ pub struct AudioSessionParams {
     pub audio_key: [u8; 32],
     pub audio_format: RealtimeAudioFormat,
     pub redundant_audio: bool,
+    /// Receiver-advertised hardware audio pipeline latency (`arrivalToRenderLatencyMs`) from
+    /// Phase 2 Audio `SETUP` `200 OK`, if present (`None` when omitted).
+    pub arrival_to_render_latency_ms: Option<u32>,
     pub local_control_socket: Option<UdpSocket>,
 }
 
@@ -257,6 +260,10 @@ impl fmt::Debug for AudioSessionParams {
             .field("audio_key", &"[REDACTED]")
             .field("audio_format", &self.audio_format)
             .field("redundant_audio", &self.redundant_audio)
+            .field(
+                "arrival_to_render_latency_ms",
+                &self.arrival_to_render_latency_ms,
+            )
             .field(
                 "has_local_control_socket",
                 &self.local_control_socket.is_some(),
@@ -890,6 +897,7 @@ impl<S: Read + Write> RtspSessionManager<S> {
 
         let parsed = parse_bplist(&resp.body)?;
         let (data_port, control_port) = extract_audio_ports_from_bplist(&parsed)?;
+        let arrival_to_render_latency_ms = extract_arrival_to_render_latency_ms(&parsed);
 
         self.audio_params = Some(AudioSessionParams {
             data_port,
@@ -898,6 +906,7 @@ impl<S: Read + Write> RtspSessionManager<S> {
             audio_key,
             audio_format: negotiated_format,
             redundant_audio,
+            arrival_to_render_latency_ms,
             local_control_socket: Some(local_socket),
         });
         Ok(())
@@ -1327,6 +1336,42 @@ fn extract_audio_ports_from_bplist(plist: &BplistValue) -> Result<(u16, u16), Co
     Ok((data_port, ctrl_port))
 }
 
+/// Extracts the receiver's advertised `arrivalToRenderLatencyMs` from a Phase 2 Audio `SETUP`
+/// `200 OK` binary plist (checking `streams[type == 96]`, then `streams[0]`, then root),
+/// clamping pathological values to `<= 2000 ms`.
+fn extract_arrival_to_render_latency_ms(plist: &BplistValue) -> Option<u32> {
+    const MAX_PARSED_ARRIVAL_TO_RENDER_MS: u32 = 2_000;
+    let parse_ms = |val: &BplistValue| -> Option<u32> {
+        match val {
+            BplistValue::UInt(v) => {
+                Some((*v).min(u64::from(MAX_PARSED_ARRIVAL_TO_RENDER_MS)) as u32)
+            }
+            BplistValue::Int(v) if *v >= 0 => {
+                Some((*v as u64).min(u64::from(MAX_PARSED_ARRIVAL_TO_RENDER_MS)) as u32)
+            }
+            BplistValue::Real(f) if f.is_finite() && *f >= 0.0 => {
+                Some((f.ceil() as u64).min(u64::from(MAX_PARSED_ARRIVAL_TO_RENDER_MS)) as u32)
+            }
+            _ => None,
+        }
+    };
+    let root = plist.as_dict()?;
+    let stream_dict = root
+        .get("streams")
+        .and_then(BplistValue::as_array)
+        .and_then(|streams| {
+            streams
+                .iter()
+                .filter_map(BplistValue::as_dict)
+                .find(|d| d.get("type").and_then(BplistValue::as_u64) == Some(96))
+                .or_else(|| streams.first().and_then(BplistValue::as_dict))
+        });
+    stream_dict
+        .and_then(|d| d.get("arrivalToRenderLatencyMs"))
+        .and_then(parse_ms)
+        .or_else(|| root.get("arrivalToRenderLatencyMs").and_then(parse_ms))
+}
+
 fn extract_video_data_port(plist: &BplistValue) -> Result<u16, CoreError> {
     let root = plist.as_dict().ok_or_else(|| {
         CoreError::BinaryPlist("Phase 3 Video SETUP response is not a dictionary".to_string())
@@ -1539,6 +1584,9 @@ pub struct SansIoAudioParams {
     pub audio_key: [u8; 32],
     pub audio_format: RealtimeAudioFormat,
     pub redundant_audio: bool,
+    /// Receiver-advertised hardware audio pipeline latency (`arrivalToRenderLatencyMs`) from
+    /// Phase 2 Audio `SETUP` `200 OK`, if present (`None` when omitted).
+    pub arrival_to_render_latency_ms: Option<u32>,
 }
 
 impl fmt::Debug for SansIoAudioParams {
@@ -1550,6 +1598,10 @@ impl fmt::Debug for SansIoAudioParams {
             .field("audio_key", &"[REDACTED]")
             .field("audio_format", &self.audio_format)
             .field("redundant_audio", &self.redundant_audio)
+            .field(
+                "arrival_to_render_latency_ms",
+                &self.arrival_to_render_latency_ms,
+            )
             .finish()
     }
 }
@@ -2806,6 +2858,7 @@ impl RtspSignalingMachine {
                 }
                 let parsed = parse_bplist(&resp.body)?;
                 let (data_port, control_port) = extract_audio_ports_from_bplist(&parsed)?;
+                let arrival_to_render_latency_ms = extract_arrival_to_render_latency_ms(&parsed);
                 self.audio_params = Some(SansIoAudioParams {
                     data_port,
                     control_port,
@@ -2813,6 +2866,7 @@ impl RtspSignalingMachine {
                     audio_key,
                     audio_format,
                     redundant_audio: !self.audio_setup_omitted_redundant,
+                    arrival_to_render_latency_ms,
                 });
 
                 if self.stream_mode.includes_video() {
@@ -4653,6 +4707,7 @@ mod tests {
             audio_key: [0xDE; 32],
             audio_format: RealtimeAudioFormat::Alac48kHz16BitStereo,
             redundant_audio: true,
+            arrival_to_render_latency_ms: Some(108),
             local_control_socket: None,
         };
         let ap_dbg = format!("{ap:?}");
@@ -4676,6 +4731,7 @@ mod tests {
             audio_key: [0xEF; 32],
             audio_format: RealtimeAudioFormat::Alac48kHz16BitStereo,
             redundant_audio: true,
+            arrival_to_render_latency_ms: Some(108),
         };
         let sap_dbg = format!("{sap:?}");
         assert!(sap_dbg.contains("[REDACTED]") && !sap_dbg.contains("239"));
@@ -4937,5 +4993,54 @@ mod tests {
             assert!(saw_event_connect);
             assert!(saw_audio_ctrl_bind);
         }
+    }
+
+    #[test]
+    fn test_extract_arrival_to_render_latency_ms_variants() {
+        let make_stream_plist = |val: BplistValue| {
+            BplistValue::Dict(BTreeMap::from([(
+                "streams".to_string(),
+                BplistValue::Array(vec![BplistValue::Dict(BTreeMap::from([
+                    ("type".to_string(), BplistValue::UInt(96)),
+                    ("arrivalToRenderLatencyMs".to_string(), val),
+                ]))]),
+            )]))
+        };
+
+        assert_eq!(
+            extract_arrival_to_render_latency_ms(&make_stream_plist(BplistValue::UInt(108))),
+            Some(108)
+        );
+        assert_eq!(
+            extract_arrival_to_render_latency_ms(&make_stream_plist(BplistValue::UInt(27))),
+            Some(27)
+        );
+        assert_eq!(
+            extract_arrival_to_render_latency_ms(&make_stream_plist(BplistValue::Int(70))),
+            Some(70)
+        );
+        assert_eq!(
+            extract_arrival_to_render_latency_ms(&make_stream_plist(BplistValue::Real(107.2))),
+            Some(108)
+        );
+        assert_eq!(
+            extract_arrival_to_render_latency_ms(&make_stream_plist(BplistValue::UInt(9_999))),
+            Some(2_000)
+        );
+        assert_eq!(
+            extract_arrival_to_render_latency_ms(&make_stream_plist(BplistValue::Int(-5))),
+            None
+        );
+        assert_eq!(
+            extract_arrival_to_render_latency_ms(&BplistValue::Dict(BTreeMap::from([(
+                "arrivalToRenderLatencyMs".to_string(),
+                BplistValue::UInt(95),
+            )]))),
+            Some(95)
+        );
+        assert_eq!(
+            extract_arrival_to_render_latency_ms(&BplistValue::Dict(BTreeMap::new())),
+            None
+        );
     }
 }

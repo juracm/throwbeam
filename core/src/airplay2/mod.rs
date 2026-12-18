@@ -43,9 +43,9 @@ use crate::airplay2::audio::{
 use crate::airplay2::hap::{HapCodec, HapStream};
 use crate::airplay2::ntp::MAX_NTP_RESPONSES_PER_SEC;
 use crate::airplay2::ptp::{
-    configure_voice_qos_udp, unpack_ptp_time_announce, ClockSyncMachine, PtpTimeAnnouncer,
-    TimingClock, DEFAULT_PTP_SYNC_INTERVAL, NTP_TIMING_PACKET_LEN, NTP_TIMING_RESP_PAYLOAD_TYPE,
-    PTP_PAYLOAD_TYPE, PTP_SYNC_PACKET_LEN,
+    compute_playout_lead_samples, configure_voice_qos_udp, unpack_ptp_time_announce,
+    ClockSyncMachine, PtpTimeAnnouncer, TimingClock, DEFAULT_PTP_SYNC_INTERVAL,
+    NTP_TIMING_PACKET_LEN, NTP_TIMING_RESP_PAYLOAD_TYPE, PTP_PAYLOAD_TYPE, PTP_SYNC_PACKET_LEN,
 };
 #[allow(deprecated)]
 use crate::airplay2::rtsp::RtspSessionManager;
@@ -268,7 +268,18 @@ impl AirPlay2Sink {
             return Ok(());
         };
         let fallback_clone = local_udp.try_clone().ok();
-        match PtpTimeAnnouncer::start_with_mode_and_rate(
+        let sr = self.negotiated_audio_format.sample_rate();
+        let arrival_render_ms = self
+            .rtsp
+            .as_ref()
+            .and_then(|r| r.audio_params())
+            .and_then(|a| a.arrival_to_render_latency_ms);
+        let lead_samples = compute_playout_lead_samples(
+            sr,
+            self.cfg.stream_mode.is_audio_only(),
+            arrival_render_ms,
+        );
+        match PtpTimeAnnouncer::start_with_mode_rate_and_lead(
             local_udp,
             remote_ctrl,
             Arc::clone(&clock),
@@ -276,7 +287,8 @@ impl AirPlay2Sink {
             Some(Arc::clone(&self.live_audio_rtp_ts)),
             self.audio_framer.as_ref().map(Arc::clone),
             self.negotiated_protocol_ptp,
-            self.negotiated_audio_format.sample_rate(),
+            sr,
+            lead_samples,
         ) {
             Ok(announcer) => {
                 self.ptp_announcer = Some(announcer);
@@ -310,7 +322,7 @@ impl AirPlay2Sink {
                     }
                 };
                 self.audio_control_endpoint = retry_sock.try_clone().ok().map(|s| (s, remote_ctrl));
-                let announcer = PtpTimeAnnouncer::start_with_mode_and_rate(
+                let announcer = PtpTimeAnnouncer::start_with_mode_rate_and_lead(
                     retry_sock,
                     remote_ctrl,
                     clock,
@@ -318,7 +330,8 @@ impl AirPlay2Sink {
                     Some(Arc::clone(&self.live_audio_rtp_ts)),
                     self.audio_framer.as_ref().map(Arc::clone),
                     false,
-                    self.negotiated_audio_format.sample_rate(),
+                    sr,
+                    lead_samples,
                 )?;
                 self.ptp_announcer = Some(announcer);
                 Ok(())
@@ -394,7 +407,18 @@ impl AirPlay2Sink {
                 .as_ref()
                 .and_then(|(sock, addr)| sock.try_clone().ok().map(|cloned| (cloned, *addr)));
             if let Some((local_udp, remote_ctrl)) = restart_endpoint {
-                if let Ok(announcer) = PtpTimeAnnouncer::start_with_mode_and_rate(
+                let sr = self.negotiated_audio_format.sample_rate();
+                let arrival_render_ms = self
+                    .rtsp
+                    .as_ref()
+                    .and_then(|r| r.audio_params())
+                    .and_then(|a| a.arrival_to_render_latency_ms);
+                let lead_samples = compute_playout_lead_samples(
+                    sr,
+                    self.cfg.stream_mode.is_audio_only(),
+                    arrival_render_ms,
+                );
+                if let Ok(announcer) = PtpTimeAnnouncer::start_with_mode_rate_and_lead(
                     local_udp,
                     remote_ctrl,
                     Arc::clone(&clock),
@@ -402,7 +426,8 @@ impl AirPlay2Sink {
                     Some(Arc::clone(&self.live_audio_rtp_ts)),
                     self.audio_framer.as_ref().map(Arc::clone),
                     false,
-                    self.negotiated_audio_format.sample_rate(),
+                    sr,
+                    lead_samples,
                 ) {
                     self.ptp_announcer = Some(announcer);
                 }
@@ -1478,6 +1503,23 @@ impl AirPlay2Session {
         self.negotiated_audio_codec().sample_rate()
     }
 
+    /// Returns the receiver-advertised `arrivalToRenderLatencyMs` from Phase 2 Audio `SETUP` `200 OK`,
+    /// if reported (e.g., `27 ms` in Mirror Display vs `108 ms` in Audio-Only on Apple TV).
+    pub fn arrival_to_render_latency_ms(&self) -> Option<u32> {
+        self.rtsp
+            .as_ref()
+            .and_then(RtspSignalingMachine::audio_params)
+            .and_then(|a| a.arrival_to_render_latency_ms)
+    }
+
+    /// Returns the active `TimeAnnounce` (`0xD4`/`0xD7`) audio playout lead in samples once Phase 2
+    /// audio negotiation completes.
+    pub fn audio_playout_lead_samples(&self) -> Option<u32> {
+        self.clock_sync
+            .as_ref()
+            .map(ClockSyncMachine::playout_lead_samples)
+    }
+
     /// Returns the exact nanosecond duration of one `352`-sample audio frame at the negotiated rate
     /// (`7,333,333 ns` at `48,000 Hz`; `7,981,859 ns` at `44,100 Hz`).
     pub fn audio_frame_duration_ns(&self) -> u64 {
@@ -1957,9 +1999,15 @@ impl AirPlay2Session {
         let Some(rtsp) = self.rtsp.as_ref() else {
             return false;
         };
-        let Some((audio_key, audio_format, redundant_audio)) = rtsp
-            .audio_params()
-            .map(|a| (a.audio_key, a.audio_format, a.redundant_audio))
+        let Some((audio_key, audio_format, redundant_audio, arrival_to_render_latency_ms)) =
+            rtsp.audio_params().map(|a| {
+                (
+                    a.audio_key,
+                    a.audio_format,
+                    a.redundant_audio,
+                    a.arrival_to_render_latency_ms,
+                )
+            })
         else {
             return false;
         };
@@ -1981,6 +2029,11 @@ impl AirPlay2Session {
         }
         let sr = audio_format.sample_rate();
         let initial_rtp = audio_format.initial_rtp_timestamp();
+        let lead_samples = compute_playout_lead_samples(
+            sr,
+            self.cfg.stream_mode.is_audio_only(),
+            arrival_to_render_latency_ms,
+        );
 
         self.audio_framer = Some(
             AudioFramer::with_format(&audio_key, self.cfg.apply_tv_loudness_gain, audio_format)
@@ -1990,11 +2043,12 @@ impl AirPlay2Session {
         // 28-byte `0xD7` PTP TimeAnnounce packets continuously even when `ClockID == 0`
         // (`tvOS 27.2+` port-override mode). Reserve `0xD4` (`TimingMode::Ntp` / `NtpFallback`)
         // strictly for sessions that negotiated `"timingProtocol": "NTP"`.
-        let mut sync = ClockSyncMachine::with_sample_rate(
+        let mut sync = ClockSyncMachine::with_sample_rate_and_lead(
             Arc::clone(&self.clock),
             negotiated_ptp,
             clock_id,
             sr,
+            lead_samples,
         );
         let fell_back_from_ptp = matches!(
             self.timing_fallback_reason,
@@ -10757,5 +10811,403 @@ mod tests {
             short_session.poll_timeout(),
             Some(3_000_000_000 + 10_000_000_000)
         );
+    }
+
+    #[test]
+    fn test_audio_only_session_respects_arrival_to_render_latency_and_apple_0xd5_nack() {
+        for (is_audio_only, render_ms, expected_lead) in [
+            (true, 108u64, 13_582u32), // Apple TV Audio-Only: 108 + 200 = 308 ms @ 44.1 kHz
+            (false, 27u64, LOW_LATENCY_PLAYOUT_LEAD_SAMPLES), // Mirror Display: 27 + 70 <= 100 ms -> exact 100.0 ms
+        ] {
+            let mut rng = DeterministicRng::new(0xA0_1080 + u64::from(is_audio_only));
+            let client_sk = SigningKey::from_bytes(&[0x31u8; 32]);
+            let server_sk = SigningKey::from_bytes(&[0x32u8; 32]);
+            let dev = DiscoveredDevice {
+                id: "02:AA:BB:CC:DD:51".to_string(),
+                name: "Living Room".to_string(),
+                host_name: "Living-Room.local".to_string(),
+                ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 51)),
+                port: 7000,
+                model: "AppleTV11,1".to_string(),
+                features: AirPlayFeatures(0x3C17_7FDE_4A7F_DFD5),
+                status_flags: AirPlayStatusFlags(0),
+                public_key_hex: None,
+                pairing_id: None,
+                source_version: Some("1005.13.2".to_string()),
+                max_display_mode: Some((1920, 1080, 60)),
+                keep_alive_send_stats_as_body: true,
+                realtime_audio_formats: 0x0004_0800,
+                discovery_source: DiscoverySource::DirectIpGetInfo,
+            };
+            let cred = DeviceCredential {
+                device_id: dev.id.clone(),
+                device_name: dev.name.clone(),
+                client_uuid: "throwbeam-audio-only-lead-test".to_string(),
+                client_ltsk_hex: encode_hex(&client_sk.to_bytes()),
+                client_ltpk_hex: encode_hex(&client_sk.verifying_key().to_bytes()),
+                device_ltpk_hex: encode_hex(&server_sk.verifying_key().to_bytes()),
+                paired_at_unix: 1_700_000_000,
+            };
+
+            let cfg = if is_audio_only {
+                AirPlay2SessionConfig::new_audio_only(dev, AirPlay2Auth::PairedCredential(cred))
+            } else {
+                AirPlay2SessionConfig::new(dev, AirPlay2Auth::PairedCredential(cred))
+            };
+            let mut session = AirPlay2Session::new(cfg);
+            let _ = drain_all_outputs(&mut session);
+
+            let mut now_ns: TimestampNs = 1_000_000_000;
+            session
+                .handle_input(
+                    now_ns,
+                    ProtocolInput::TcpConnected {
+                        channel: ChannelId::ControlTcp,
+                        local_ip: Some([192, 0, 2, 10]),
+                    },
+                    &mut rng,
+                )
+                .expect("ctrl connected");
+
+            // Pair-Verify V1 -> V2 -> V3 -> V4
+            let v1_wire = take_tcp_bytes(&drain_all_outputs(&mut session), ChannelId::ControlTcp);
+            let mut http_srv = HttpByteDecoder::new();
+            http_srv.feed(&v1_wire);
+            let v1_msg = http_srv.next_message().expect("v1").expect("v1 msg");
+            let v1_tlv = decode_tlv8(&v1_msg.body).expect("v1 tlv");
+            let client_eph_pub: [u8; 32] = v1_tlv
+                .get(&TLV_PUBLIC_KEY)
+                .expect("v1 pk")
+                .as_slice()
+                .try_into()
+                .expect("32B");
+            let srv_eph_sk = StaticSecret::from([0x77u8; 32]);
+            let srv_eph_pub = PublicKey::from(&srv_eph_sk).to_bytes();
+            let shared = srv_eph_sk
+                .diffie_hellman(&PublicKey::from(client_eph_pub))
+                .to_bytes();
+            let verify_key = hkdf_sha512_32(
+                &shared,
+                b"Pair-Verify-Encrypt-Salt",
+                b"Pair-Verify-Encrypt-Info",
+            )
+            .expect("verify key");
+            let mut srv_sig_msg = Vec::new();
+            srv_sig_msg.extend_from_slice(&srv_eph_pub);
+            srv_sig_msg.extend_from_slice(b"02:AA:BB:CC:DD:51");
+            srv_sig_msg.extend_from_slice(&client_eph_pub);
+            let srv_sig = server_sk.sign(&srv_sig_msg).to_bytes();
+            let v2_plain = encode_tlv8(&[
+                TlvItem::new(TLV_IDENTIFIER, b"02:AA:BB:CC:DD:51".to_vec()),
+                TlvItem::new(TLV_SIGNATURE, srv_sig.to_vec()),
+            ]);
+            let v2_enc = ChaCha20Poly1305::new(Key::from_slice(&verify_key))
+                .encrypt(
+                    Nonce::from_slice(b"\x00\x00\x00\x00PV-Msg02"),
+                    v2_plain.as_slice(),
+                )
+                .expect("enc v2");
+            let v2_wire = build_http_tlv_ok_bytes(&encode_tlv8(&[
+                TlvItem::byte(TLV_STATE, 2),
+                TlvItem::new(TLV_PUBLIC_KEY, srv_eph_pub.to_vec()),
+                TlvItem::new(TLV_ENCRYPTED_DATA, v2_enc),
+            ]));
+            now_ns += 1_000_000;
+            session
+                .handle_input(
+                    now_ns,
+                    ProtocolInput::TcpBytes {
+                        channel: ChannelId::ControlTcp,
+                        data: &v2_wire,
+                    },
+                    &mut rng,
+                )
+                .expect("v2");
+            let _ = drain_all_outputs(&mut session);
+
+            let v4_wire = build_http_tlv_ok_bytes(&encode_tlv8(&[TlvItem::byte(TLV_STATE, 4)]));
+            now_ns += 1_000_000;
+            session
+                .handle_input(
+                    now_ns,
+                    ProtocolInput::TcpBytes {
+                        channel: ChannelId::ControlTcp,
+                        data: &v4_wire,
+                    },
+                    &mut rng,
+                )
+                .expect("v4");
+
+            let (c2s, s2c) = derive_hap_control_keys(&shared).expect("hap keys");
+            let mut srv_hap = HapCodec::new(&s2c, &c2s);
+            let mut ctrl_http = HttpByteDecoder::new();
+
+            let next_req = |session: &mut AirPlay2Session,
+                            now_ns: &mut TimestampNs,
+                            srv_hap: &mut HapCodec,
+                            ctrl_http: &mut HttpByteDecoder,
+                            rng: &mut dyn RngSource|
+             -> (String, u32, Vec<ProtocolOutput>) {
+                let mut collected = Vec::new();
+                for _ in 0..8 {
+                    let outs = drain_all_outputs(session);
+                    for out in outs {
+                        match &out {
+                            ProtocolOutput::BindUdp { channel } => {
+                                let ch = *channel;
+                                *now_ns += 100_000;
+                                session
+                                    .handle_input(
+                                        *now_ns,
+                                        ProtocolInput::UdpBound {
+                                            channel: ch,
+                                            local_port: 54_300,
+                                        },
+                                        rng,
+                                    )
+                                    .expect("udp bound");
+                            }
+                            ProtocolOutput::SendTcp {
+                                channel: ChannelId::ControlTcp,
+                                bytes,
+                            } => {
+                                srv_hap.feed_ciphertext(bytes);
+                                while let Some(p) = srv_hap.poll_plaintext().expect("dec") {
+                                    ctrl_http.feed(&p);
+                                }
+                                if let Some(msg) = ctrl_http.next_message().expect("http") {
+                                    let cseq: u32 =
+                                        msg.header("cseq").expect("cseq").parse().expect("u32");
+                                    let method = msg.method.expect("method");
+                                    collected.push(out);
+                                    return (method, cseq, collected);
+                                }
+                            }
+                            _ => {}
+                        }
+                        collected.push(out);
+                    }
+                }
+                panic!("expected next RTSP request");
+            };
+
+            let send_rtsp = |session: &mut AirPlay2Session,
+                             now_ns: &mut TimestampNs,
+                             srv_hap: &mut HapCodec,
+                             cseq: u32,
+                             body: Option<&[u8]>,
+                             rng: &mut dyn RngSource| {
+                let raw = match body {
+                    Some(b) => {
+                        let mut v = format!(
+                            "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+                            b.len()
+                        )
+                        .into_bytes();
+                        v.extend_from_slice(b);
+                        v
+                    }
+                    None => format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n")
+                        .into_bytes(),
+                };
+                *now_ns += 1_000_000;
+                let enc = srv_hap.encrypt_bytes(&raw).expect("enc resp");
+                session
+                    .handle_input(
+                        *now_ns,
+                        ProtocolInput::TcpBytes {
+                            channel: ChannelId::ControlTcp,
+                            data: &enc,
+                        },
+                        rng,
+                    )
+                    .expect("feed resp");
+            };
+
+            // 1. OPTIONS *
+            let (m, c, _) = next_req(
+                &mut session,
+                &mut now_ns,
+                &mut srv_hap,
+                &mut ctrl_http,
+                &mut rng,
+            );
+            assert_eq!(m, "OPTIONS");
+            send_rtsp(&mut session, &mut now_ns, &mut srv_hap, c, None, &mut rng);
+
+            // 2. Phase 1 Control SETUP -> skipRecord: true, NTP
+            let (m, c, _) = next_req(
+                &mut session,
+                &mut now_ns,
+                &mut srv_hap,
+                &mut ctrl_http,
+                &mut rng,
+            );
+            assert_eq!(m, "SETUP");
+            let p1_body = encode_bplist(&BplistValue::Dict(BTreeMap::from([(
+                "skipRecord".to_string(),
+                BplistValue::Bool(true),
+            )])));
+            send_rtsp(
+                &mut session,
+                &mut now_ns,
+                &mut srv_hap,
+                c,
+                Some(&p1_body),
+                &mut rng,
+            );
+
+            // 3. Phase 2 Audio SETUP -> Feature 59 streamConnections + arrivalToRenderLatencyMs
+            let (m, c, _) = next_req(
+                &mut session,
+                &mut now_ns,
+                &mut srv_hap,
+                &mut ctrl_http,
+                &mut rng,
+            );
+            assert_eq!(m, "SETUP");
+            let p2_body = encode_bplist(&BplistValue::Dict(BTreeMap::from([(
+                "streams".to_string(),
+                BplistValue::Array(vec![BplistValue::Dict(BTreeMap::from([
+                    ("type".to_string(), BplistValue::UInt(96)),
+                    (
+                        "arrivalToRenderLatencyMs".to_string(),
+                        BplistValue::UInt(render_ms),
+                    ),
+                    (
+                        "streamConnections".to_string(),
+                        BplistValue::Dict(BTreeMap::from([
+                            (
+                                "streamConnectionTypeRTP".to_string(),
+                                BplistValue::Dict(BTreeMap::from([(
+                                    "streamConnectionKeyPort".to_string(),
+                                    BplistValue::UInt(57_100),
+                                )])),
+                            ),
+                            (
+                                "streamConnectionTypeRTCP".to_string(),
+                                BplistValue::Dict(BTreeMap::from([(
+                                    "streamConnectionKeyPort".to_string(),
+                                    BplistValue::UInt(57_101),
+                                )])),
+                            ),
+                        ])),
+                    ),
+                ]))]),
+            )])));
+            send_rtsp(
+                &mut session,
+                &mut now_ns,
+                &mut srv_hap,
+                c,
+                Some(&p2_body),
+                &mut rng,
+            );
+
+            assert_eq!(
+                session.arrival_to_render_latency_ms(),
+                Some(render_ms as u32)
+            );
+            assert_eq!(session.audio_playout_lead_samples(), Some(expected_lead));
+
+            // Initial 0x90 0xD4 TimeAnnounce must already carry exact `expected_lead`
+            let outs_p2 = drain_all_outputs(&mut session);
+            let init_d4 = outs_p2
+                .iter()
+                .find_map(|o| match o {
+                    ProtocolOutput::SendUdp {
+                        channel: ChannelId::AudioControlUdp,
+                        bytes,
+                        ..
+                    } if bytes.len() == NTP_SYNC_PACKET_LEN && bytes[1] == NTP_PAYLOAD_TYPE => {
+                        Some(bytes.clone())
+                    }
+                    _ => None,
+                })
+                .expect("initial 0x90 0xD4 emitted after Phase 2 SETUP");
+            let parsed_init = unpack_ntp_time_announce(&init_d4).expect("unpack init 0xD4");
+            assert!(parsed_init.is_first);
+            assert_eq!(
+                parsed_init.next_rtp.wrapping_sub(parsed_init.playhead_rtp),
+                expected_lead
+            );
+
+            if is_audio_only {
+                // Push first live audio frame after 250 ms PipeWire startup delay -> re-anchor 0x90 0xD4
+                now_ns += 250_000_000;
+                let pcm = vec![0u8; RAW_PCM_FRAME_BYTES];
+                session
+                    .handle_input(
+                        now_ns,
+                        ProtocolInput::EnqueueAudioFrame {
+                            payload: &pcm,
+                            is_pcm_s16le: true,
+                        },
+                        &mut rng,
+                    )
+                    .expect("enqueue first audio frame");
+                let outs_a1 = drain_all_outputs(&mut session);
+                let reanchor_d4 = outs_a1
+                    .iter()
+                    .find_map(|o| match o {
+                        ProtocolOutput::SendUdp {
+                            channel: ChannelId::AudioControlUdp,
+                            bytes,
+                            ..
+                        } if bytes.len() == NTP_SYNC_PACKET_LEN && bytes[1] == NTP_PAYLOAD_TYPE => {
+                            Some(bytes.clone())
+                        }
+                        _ => None,
+                    })
+                    .expect("re-anchor 0x90 0xD4 on first audio frame");
+                let parsed_re = unpack_ntp_time_announce(&reanchor_d4).expect("unpack reanchor");
+                assert!(parsed_re.is_first);
+                assert_eq!(
+                    parsed_re.next_rtp.wrapping_sub(parsed_re.playhead_rtp),
+                    expected_lead
+                );
+
+                // Inject real Apple TV 8-byte RTCP 0xD5 NACK for seq 1 (rtcp_len=1, seq=1, count=1)
+                let apple_d5 = [
+                    0x80u8,
+                    RTP_PAYLOAD_TYPE_NACK,
+                    0x00,
+                    0x01,
+                    0x00,
+                    0x01,
+                    0x00,
+                    0x01,
+                ];
+                now_ns += 10_000_000;
+                session
+                    .handle_input(
+                        now_ns,
+                        ProtocolInput::UdpDatagram {
+                            channel: ChannelId::AudioControlUdp,
+                            src_port: 57_101,
+                            data: &apple_d5,
+                        },
+                        &mut rng,
+                    )
+                    .expect("handle Apple 0xD5 NACK");
+                let outs_nack = drain_all_outputs(&mut session);
+                let resends: Vec<&Vec<u8>> = outs_nack
+                    .iter()
+                    .filter_map(|o| match o {
+                        ProtocolOutput::SendUdp {
+                            channel: ChannelId::AudioControlUdp,
+                            bytes,
+                            ..
+                        } if bytes.len() > 4 && bytes[1] == RTP_PAYLOAD_TYPE_RESEND => Some(bytes),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(resends.len(), 1);
+                assert_eq!(
+                    &resends[0][..4],
+                    &[0x80, RTP_PAYLOAD_TYPE_RESEND, 0x00, 0x01]
+                );
+            }
+        }
     }
 }

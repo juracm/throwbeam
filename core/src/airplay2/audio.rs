@@ -1098,8 +1098,19 @@ impl AudioFramer {
         };
 
         if raw_pt == RTP_PAYLOAD_TYPE_NACK || pt == (RTP_PAYLOAD_TYPE_NACK & 0x7F) {
-            let seq_start = u16::from_be_bytes([data[2], data[3]]);
-            let count = u16::from_be_bytes([data[4], data[5]]);
+            let word1 = u16::from_be_bytes([data[2], data[3]]);
+            let word2 = u16::from_be_bytes([data[4], data[5]]);
+            let word3 = u16::from_be_bytes([data[6], data[7]]);
+            // Standard Apple RAOP / AirPlay 2 RTCP `0xD5` Retransmit Request layout
+            // (live-verified on Apple TV `AirTunes/1005.13.2`):
+            //   `[0x80, 0xD5, rtcp_len=0x0001, seq_start, count]`
+            // Fall back to compact synthetic layout `[0x80, 0xD5, seq_start, count, 0x0000]`
+            // when trailing bytes `data[6..8]` are zero.
+            let (seq_start, count) = if word3 > 0 && word1 == 1 {
+                (word2, word3)
+            } else {
+                (word1, word2)
+            };
             self.stats.nacks_received = self.stats.nacks_received.wrapping_add(1);
             if max_emitted == 0 {
                 return Vec::new();
@@ -1673,5 +1684,81 @@ mod tests {
         assert_eq!(re_hdr.seq, 2);
         let re_decoded = decode_alac_apple_verbatim(&re_plain).expect("decode NACK ALAC");
         assert_eq!(re_decoded, expected_pcms[1]);
+    }
+
+    #[test]
+    fn test_apple_rtcp_0xd5_nack_offset_and_legacy_compat() {
+        let key = [0x6Bu8; 32];
+        let mut framer =
+            AudioFramer::with_format(&key, false, RealtimeAudioFormat::Alac44kHz16BitStereo)
+                .with_redundant_audio(false);
+        let payload = vec![0x42u8; 64];
+        for _ in 0..90 {
+            framer
+                .frame_alac_payload(&payload)
+                .expect("populate seq 1..=90");
+        }
+
+        // Exact 8-byte RTCP 0xD5 Retransmit Request sent by real Apple TV (AirTunes/1005.13.2):
+        //   [0x80, 0xD5, 0x00, 0x01 (rtcp_len=1), 0x00, 0x51 (seq=81), 0x00, 0x01 (count=1)]
+        let apple_nack_single = [
+            0x80u8,
+            RTP_PAYLOAD_TYPE_NACK,
+            0x00,
+            0x01,
+            0x00,
+            0x51,
+            0x00,
+            0x01,
+        ];
+        let resends = framer.handle_nack_datagram_at(1_000_000_000, &apple_nack_single);
+        assert_eq!(
+            resends.len(),
+            1,
+            "Apple RTCP 0xD5 must retransmit exactly 1 packet (not count=81)"
+        );
+        assert_eq!(
+            &resends[0][..4],
+            &[0x80, RTP_PAYLOAD_TYPE_RESEND, 0x00, 0x51]
+        );
+        let (hdr, _) = decrypt_audio_packet(&resends[0][4..], &key).expect("decrypt seq 81");
+        assert_eq!(hdr.seq, 81);
+
+        // Multi-packet Apple RTCP 0xD5 for seq 80..=82 (count=3)
+        let apple_nack_multi = [
+            0x80u8,
+            RTP_PAYLOAD_TYPE_NACK,
+            0x00,
+            0x01,
+            0x00,
+            0x50,
+            0x00,
+            0x03,
+        ];
+        let resends_multi = framer.handle_nack_datagram_at(1_001_000_000, &apple_nack_multi);
+        assert_eq!(resends_multi.len(), 3);
+        let seqs: Vec<u16> = resends_multi
+            .iter()
+            .map(|r| u16::from_be_bytes([r[2], r[3]]))
+            .collect();
+        assert_eq!(seqs, vec![80, 81, 82]);
+
+        // Legacy synthetic fixture `[0x80, 0xD5, seq_hi, seq_lo, cnt_hi, cnt_lo, 0x00, 0x00]` still works
+        let legacy_nack = [
+            0x80u8,
+            RTP_PAYLOAD_TYPE_NACK,
+            0x00,
+            0x05,
+            0x00,
+            0x01,
+            0x00,
+            0x00,
+        ];
+        let resends_legacy = framer.handle_nack_datagram_at(1_002_000_000, &legacy_nack);
+        assert_eq!(resends_legacy.len(), 1);
+        assert_eq!(
+            &resends_legacy[0][..4],
+            &[0x80, RTP_PAYLOAD_TYPE_RESEND, 0x00, 0x05]
+        );
     }
 }

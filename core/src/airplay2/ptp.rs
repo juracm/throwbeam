@@ -45,6 +45,71 @@ pub const PTP_PROBE_TIMEOUT_NS: TimestampNs = 1_500_000_000;
 pub const LOW_LATENCY_PLAYOUT_LEAD_SAMPLES: u32 = 4410;
 /// Low-latency AirPlay 2 playout lead at `48.0 kHz` (`4800` samples = `100.0 ms`).
 pub const LOW_LATENCY_PLAYOUT_LEAD_SAMPLES_48K: u32 = 4800;
+/// Minimum AirPlay 2 Audio-Only (`usingScreen = false`) playout lead floor in milliseconds
+/// (`300 ms`), ensuring ample jitter, PipeWire quantum, and NACK headroom even when a receiver
+/// omits `arrivalToRenderLatencyMs`.
+pub const AUDIO_ONLY_PLAYOUT_LEAD_FLOOR_MS: u32 = 300;
+/// Minimum positive playout margin in milliseconds above receiver-advertised
+/// `arrivalToRenderLatencyMs` in `AudioOnly` mode (`200 ms`; e.g., `108 ms + 200 ms = 308 ms` on
+/// `tvOS` Apple TV vs `70 ms` HomePod -> `300 ms` floor).
+pub const AUDIO_ONLY_RENDER_LATENCY_MARGIN_MS: u32 = 200;
+/// Minimum positive playout margin in milliseconds above receiver-advertised
+/// `arrivalToRenderLatencyMs` in `VideoAndAudio` screen-mirroring mode (`70 ms`, preserving exact
+/// `100.0 ms` low-latency lip-sync when `arrivalToRenderLatencyMs <= 30 ms` such as Apple TV's
+/// `27 ms` screen-mirroring pipeline).
+pub const MIRROR_RENDER_LATENCY_MARGIN_MS: u32 = 70;
+/// Upper cap on dynamic playout lead in milliseconds (`750 ms`), staying safely inside Feature 59
+/// `latencyMax` (`850 ms`) so packets are never dropped as too early.
+pub const MAX_DYNAMIC_PLAYOUT_LEAD_MS: u32 = 750;
+
+/// Computes the safe `TimeAnnounce` (`0xD4`/`0xD7`) playout lead in audio samples for the
+/// negotiated `sample_rate`, session topology (`is_audio_only`), and optional Phase 2 Audio `SETUP`
+/// `arrivalToRenderLatencyMs`.
+///
+/// In `VideoAndAudio` screen-mirroring mode on receivers with `arrivalToRenderLatencyMs <= 30 ms`
+/// (such as Apple TV's `27 ms` low-latency screen mode), returns the exact `100.0 ms` (`sr / 10`)
+/// lip-sync lead. In `AudioOnly` mode (`usingScreen = false`), where Apple TV switches to its
+/// `108 ms` HDMI/Wireless Audio Sync render pipeline (or higher on eARC/AVRs), ensures at least
+/// `max(300 ms, arrivalToRenderLatencyMs + 200 ms)` (clamped to `<= 750 ms`) so audio packets
+/// never arrive past the receiver's hardware render deadline.
+pub const fn compute_playout_lead_samples(
+    sample_rate: u32,
+    is_audio_only: bool,
+    arrival_to_render_latency_ms: Option<u32>,
+) -> u32 {
+    let sr = if sample_rate == 0 {
+        ALAC_SAMPLE_RATE
+    } else {
+        sample_rate
+    };
+    let base_ms: u32 = if is_audio_only {
+        AUDIO_ONLY_PLAYOUT_LEAD_FLOOR_MS
+    } else {
+        100
+    };
+    let render_required_ms: u32 = match arrival_to_render_latency_ms {
+        Some(render_ms) => {
+            let margin = if is_audio_only {
+                AUDIO_ONLY_RENDER_LATENCY_MARGIN_MS
+            } else {
+                MIRROR_RENDER_LATENCY_MARGIN_MS
+            };
+            render_ms.saturating_add(margin)
+        }
+        None => 0,
+    };
+    let target_ms = if render_required_ms > base_ms {
+        render_required_ms
+    } else {
+        base_ms
+    };
+    let clamped_ms = if target_ms > MAX_DYNAMIC_PLAYOUT_LEAD_MS {
+        MAX_DYNAMIC_PLAYOUT_LEAD_MS
+    } else {
+        target_ms
+    };
+    (((sr as u64) * (clamped_ms as u64)) / 1000) as u32
+}
 /// Standard NTP epoch offset from Unix epoch (Jan 1 1900 -> Jan 1 1970).
 pub const NTP_EPOCH_OFFSET_SECS: u64 = 2_208_988_800;
 /// Positive boot-relative offset (`1,000 s`) used for unanchored / `sender_master` timelines so
@@ -1170,6 +1235,28 @@ impl ClockSyncMachine {
         } else {
             sample_rate
         };
+        Self::with_sample_rate_and_lead(clock, supports_ptp, initial_clock_id, sr, sr / 10)
+    }
+
+    /// Creates a [`ClockSyncMachine`] with an explicit audio `sample_rate` and `lead_samples`
+    /// playout cushion (falling back to `sr / 10` if `lead_samples == 0`).
+    pub fn with_sample_rate_and_lead(
+        clock: Arc<TimingClock>,
+        supports_ptp: bool,
+        initial_clock_id: u64,
+        sample_rate: u32,
+        lead_samples: u32,
+    ) -> Self {
+        let sr = if sample_rate == 0 {
+            ALAC_SAMPLE_RATE
+        } else {
+            sample_rate
+        };
+        let eff_lead = if lead_samples == 0 {
+            sr / 10
+        } else {
+            lead_samples
+        };
         if supports_ptp && initial_clock_id != 0 {
             clock.set_timeline_id(initial_clock_id);
         }
@@ -1184,7 +1271,7 @@ impl ClockSyncMachine {
             clock,
             mode,
             sample_rate: sr,
-            lead_samples: sr / 10,
+            lead_samples: eff_lead,
             sync_interval_ns: SYNC_INTERVAL_NS,
             next_sync_ns: None,
             tracker: RtpPhaseLockTracker::with_sample_rate(sr),
@@ -1204,6 +1291,15 @@ impl ClockSyncMachine {
         self.sample_rate = sr;
         self.lead_samples = sr / 10;
         self.tracker.set_sample_rate(sr);
+    }
+
+    /// Overrides the playout cushion in audio samples (`lead_samples == 0` restores `sr / 10`).
+    pub fn set_playout_lead_samples(&mut self, lead_samples: u32) {
+        self.lead_samples = if lead_samples == 0 {
+            self.sample_rate / 10
+        } else {
+            lead_samples
+        };
     }
 
     #[inline]
@@ -1702,7 +1798,43 @@ impl PtpTimeAnnouncer {
         } else {
             sample_rate
         };
-        let lead_samples = sr / 10;
+        Self::start_with_mode_rate_and_lead(
+            local_socket,
+            remote_ctrl_addr,
+            clock,
+            interval,
+            live_rtp_ts,
+            audio_framer,
+            use_ptp,
+            sr,
+            sr / 10,
+        )
+    }
+
+    /// Starts the `TimeAnnounce` synchronizer (`0xD4` NTP or `0xD7` PTP) with an explicit
+    /// `sample_rate` and `lead_samples` playout cushion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_mode_rate_and_lead(
+        local_socket: UdpSocket,
+        remote_ctrl_addr: SocketAddr,
+        clock: Arc<TimingClock>,
+        interval: Duration,
+        live_rtp_ts: Option<Arc<AtomicU32>>,
+        audio_framer: Option<Arc<Mutex<AudioFramer>>>,
+        use_ptp: bool,
+        sample_rate: u32,
+        lead_samples: u32,
+    ) -> Result<Self, CoreError> {
+        let sr = if sample_rate == 0 {
+            ALAC_SAMPLE_RATE
+        } else {
+            sample_rate
+        };
+        let lead_samples = if lead_samples == 0 {
+            sr / 10
+        } else {
+            lead_samples
+        };
         configure_voice_qos_udp(&local_socket);
         let wake_addr = local_socket.local_addr().ok().map(loopback_wakeup_addr);
         local_socket.set_write_timeout(Some(Duration::from_millis(300)))?;
@@ -3164,5 +3296,77 @@ mod tests {
             "spoofed-IP NACK must never reach AudioFramer"
         );
         announcer.stop();
+    }
+
+    #[test]
+    fn test_compute_playout_lead_samples_and_clock_sync_dynamic_lead() {
+        // Mirror Display (VideoAndAudio): keeps exact 100.0 ms lip-sync lead on Apple TV's 27 ms
+        // screen-mirroring pipeline and when arrivalToRenderLatencyMs is absent.
+        assert_eq!(
+            compute_playout_lead_samples(44_100, false, None),
+            LOW_LATENCY_PLAYOUT_LEAD_SAMPLES
+        );
+        assert_eq!(
+            compute_playout_lead_samples(48_000, false, None),
+            LOW_LATENCY_PLAYOUT_LEAD_SAMPLES_48K
+        );
+        assert_eq!(
+            compute_playout_lead_samples(44_100, false, Some(27)),
+            LOW_LATENCY_PLAYOUT_LEAD_SAMPLES
+        );
+        // Slow AVR in Mirror Display (120 ms render): lifts to 120 + 70 = 190 ms so packets stay on time.
+        assert_eq!(
+            compute_playout_lead_samples(44_100, false, Some(120)),
+            (44_100u64 * 190 / 1000) as u32
+        );
+
+        // Audio-Only (usingScreen = false):
+        // - Apple TV reports arrivalToRenderLatencyMs = 108 ms -> 108 + 200 = 308 ms (13,582 samples @ 44.1 kHz),
+        //   preventing every packet from dropping as late behind the 108 ms HDMI render pipeline!
+        let atv_ao_lead = compute_playout_lead_samples(44_100, true, Some(108));
+        assert_eq!(atv_ao_lead, (44_100u64 * 308 / 1000) as u32);
+        assert_eq!(atv_ao_lead, 13_582);
+
+        // - HomePod (70 ms) or omitted -> 300 ms floor (13,230 @ 44.1 kHz, 14,400 @ 48 kHz).
+        assert_eq!(
+            compute_playout_lead_samples(44_100, true, Some(70)),
+            (44_100u64 * 300 / 1000) as u32
+        );
+        assert_eq!(
+            compute_playout_lead_samples(48_000, true, None),
+            (48_000u64 * 300 / 1000) as u32
+        );
+
+        // - Pathological huge render latency is clamped to MAX_DYNAMIC_PLAYOUT_LEAD_MS (750 ms < 850 ms latencyMax).
+        assert_eq!(
+            compute_playout_lead_samples(44_100, true, Some(1_500)),
+            (44_100u64 * u64::from(MAX_DYNAMIC_PLAYOUT_LEAD_MS) / 1000) as u32
+        );
+
+        // ClockSyncMachine emits exact `next_rtp - playhead_rtp == lead_samples` on initial 0x90,
+        // reset_anchor 0x90, and periodic 0x80 0xD4 TimeAnnounce datagrams.
+        let clock = Arc::new(TimingClock::new(0, 0));
+        clock.set_sender_master(true);
+        let mut sync =
+            ClockSyncMachine::with_sample_rate_and_lead(clock, false, 0, 44_100, atv_ao_lead);
+        assert_eq!(sync.playout_lead_samples(), atv_ao_lead);
+
+        sync.start(1_000_000_000, 44_100);
+        let pkt0 = unpack_ntp_time_announce(&sync.poll_datagram().expect("init 0xD4"))
+            .expect("unpack init 0xD4");
+        assert!(pkt0.is_first);
+        assert_eq!(pkt0.next_rtp.wrapping_sub(pkt0.playhead_rtp), atv_ao_lead);
+
+        sync.reset_anchor(1_250_000_000, 55_125);
+        let pkt1 = unpack_ntp_time_announce(&sync.poll_datagram().expect("reanchor 0xD4"))
+            .expect("unpack reanchor 0xD4");
+        assert!(pkt1.is_first);
+        assert_eq!(pkt1.next_rtp.wrapping_sub(pkt1.playhead_rtp), atv_ao_lead);
+
+        sync.handle_timeout(2_250_000_000, 99_225);
+        let pkt2 = unpack_ntp_time_announce(&sync.poll_datagram().expect("periodic 0xD4"))
+            .expect("unpack periodic 0xD4");
+        assert!(!pkt2.is_first);
+        assert_eq!(pkt2.next_rtp.wrapping_sub(pkt2.playhead_rtp), atv_ao_lead);
     }
 }

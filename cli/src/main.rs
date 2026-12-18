@@ -2648,9 +2648,22 @@ async fn run_cast_async(
     let mut client = connected.client;
     let timing_summary = format_cli_timing_status(client.protocol());
     if effective_audio_only {
+        let lead_ms = client
+            .protocol()
+            .audio_playout_lead_samples()
+            .map_or(0, |s| {
+                ((u64::from(s) * 1000) / u64::from(client.protocol().audio_sample_rate().max(1)))
+                    as u32
+            });
+        let render_ms_str = client
+            .protocol()
+            .arrival_to_render_latency_ms()
+            .map_or_else(|| "n/a".to_string(), |ms| format!("{ms}ms"));
         println!(
-            "[ThrowBeam] Session ACTIVE (sans-I/O Tokio, Audio Only)! audio={} | clockID=0x{:016X} | timing={} | eventPort={} | audioDataPort={} | audioCtrlPort={}",
+            "[ThrowBeam] Session ACTIVE (sans-I/O Tokio, Audio Only)! audio={} | lead={}ms (render={}) | clockID=0x{:016X} | timing={} | eventPort={} | audioDataPort={} | audioCtrlPort={}",
             client.protocol().negotiated_audio_codec().label(tv_boost),
+            lead_ms,
+            render_ms_str,
             client.protocol().clock_id(),
             timing_summary,
             connected.event_port,
