@@ -4,22 +4,22 @@ This directory contains the Flatpak manifest (`com.throwbeam.ThrowBeam.yml`) and
 
 ## Installing a `.flatpak` Bundle
 
-Prebuilt `x86_64` and `aarch64` `.flatpak` bundles (including Fedora Asahi Remix (experimental) `codecs-extra` support) are published on the [v0.2.2 release page](https://github.com/juracm/throwbeam/releases/tag/v0.2.2) alongside [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.2.2/SHA256SUMS.txt) (see also the [Install section in README.md](../../README.md#-install)):
+Prebuilt `x86_64` and `aarch64` `.flatpak` bundles (including Fedora Asahi Remix (experimental) `codecs-extra` support) are published on the [v0.2.3 release page](https://github.com/juracm/throwbeam/releases/tag/v0.2.3) alongside [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.2.3/SHA256SUMS.txt) (see also the [Install section in README.md](../../README.md#-install)):
 
 **Intel / AMD (`x86_64`):**
 
 ```bash
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.2/throwbeam_0.2.2_x86_64.flatpak
-flatpak install --user --bundle ./throwbeam_0.2.2_x86_64.flatpak
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.3/throwbeam_0.2.3_x86_64.flatpak
+flatpak install --user --bundle ./throwbeam_0.2.3_x86_64.flatpak
 ```
 
 **ARM64 (`aarch64` — e.g., Fedora Asahi Remix, experimental / Snapdragon X):**
 
 ```bash
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.2/throwbeam_0.2.2_aarch64.flatpak
-flatpak install --user --bundle ./throwbeam_0.2.2_aarch64.flatpak
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.3/throwbeam_0.2.3_aarch64.flatpak
+flatpak install --user --bundle ./throwbeam_0.2.3_aarch64.flatpak
 ```
 
 Quick launch commands inside the sandbox:
@@ -31,14 +31,14 @@ flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam doctor --json
 
 ## Building Locally from Source
 
-Install the Freedesktop `25.08` runtime, SDK, and toolchain extensions:
+Install the Freedesktop `26.08` runtime, SDK, and toolchain extensions:
 
 ```bash
 flatpak install --user flathub \
-  org.freedesktop.Platform//25.08 \
-  org.freedesktop.Sdk//25.08 \
-  org.freedesktop.Sdk.Extension.rust-stable//25.08 \
-  org.freedesktop.Sdk.Extension.llvm21//25.08
+  org.freedesktop.Platform//26.08 \
+  org.freedesktop.Sdk//26.08 \
+  org.freedesktop.Sdk.Extension.rust-stable//26.08 \
+  org.freedesktop.Sdk.Extension.llvm22//26.08
 ```
 
 Build the OSTree repository and standalone `.flatpak` bundle completely offline (after `flatpak-builder` fetches the crates declared in `cargo-sources.json`):
@@ -52,7 +52,7 @@ flatpak-builder \
 
 flatpak build-bundle \
   --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
-  repo throwbeam_0.2.2_x86_64.flatpak com.throwbeam.ThrowBeam
+  repo throwbeam_0.2.3_x86_64.flatpak com.throwbeam.ThrowBeam
 ```
 
 ## Regenerating `cargo-sources.json`
@@ -87,7 +87,7 @@ Follow these steps when publishing `com.throwbeam.ThrowBeam` to `flathub/flathub
    sources:
      - type: git
        url: https://github.com/juracm/throwbeam.git
-       tag: v0.2.2
-       commit: <v0.2.2-tag-commit-sha>
+       tag: v0.2.3
+       commit: <v0.2.3-tag-commit-sha>
      - cargo-sources.json
    ```

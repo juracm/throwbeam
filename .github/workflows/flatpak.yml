@@ -40,7 +40,7 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
       options: --privileged
     steps:
       - name: Checkout repository
@@ -49,13 +49,13 @@ jobs:
       - name: Verify cargo-sources.json matches Cargo.lock
         run: python3 scripts/gen-flatpak-cargo-sources.py --check
 
-      - name: Ensure Freedesktop 25.08 SDK extensions are installed
+      - name: Ensure Freedesktop 26.08 SDK extensions are installed
         run: |
           set -euo pipefail
           flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           for ext in \
-            org.freedesktop.Sdk.Extension.rust-stable//25.08 \
-            org.freedesktop.Sdk.Extension.llvm21//25.08; do
+            org.freedesktop.Sdk.Extension.rust-stable//26.08 \
+            org.freedesktop.Sdk.Extension.llvm22//26.08; do
             if ! flatpak info "${ext}" >/dev/null 2>&1; then
               flatpak install -y --noninteractive flathub "${ext}"
             fi

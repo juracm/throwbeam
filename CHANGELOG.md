@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-21
+
+### Changed
+- **Freedesktop `26.08` Flatpak Runtime Upgrade (`packaging/flatpak/`, `.github/workflows/`):**
+  - Upgraded the Flatpak runtime, SDK, and CI/Release builder images from Freedesktop `25.08` (`llvm21`) to `26.08` (`org.freedesktop.Platform//26.08`, `org.freedesktop.Sdk//26.08`, `org.freedesktop.Sdk.Extension.rust-stable//26.08`, `org.freedesktop.Sdk.Extension.llvm22//26.08`), eliminating the `flatpak-builder-lint` runtime update warning while preserving all sandbox permissions (`--socket=pulseaudio`, Wayland, PipeWire, DRI, Avahi, and `StatusNotifierWatcher`).
+  - Installed the license file to `${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/LICENSE` and placed `command: throwbeam-gui` before `sdk-extensions` per Flathub manifest guidelines.
+- **AppStream Metadata Hardening (`packaging/deb/com.throwbeam.ThrowBeam.metainfo.xml`):**
+  - Pinned all 5 AppStream screenshot URLs to the immutable `v0.2.3` git tag instead of mutable `/main/`.
+  - Added `<branding>` light (`#dbeafe`) and dark (`#1a2d50`) primary colors matching ThrowBeam's palette alongside `<requires>` minimum display length and `<supports>` pointing/keyboard input metadata.
+- **Refreshed Release Assets & Metadata (`assets/`, `site/`, `packaging/`, `README.md`):**
+  - Updated `social-preview.png` (`v0.2.3`), `throwbeam.com` links and cache-busters, manpages, and documentation for `v0.2.3`.
+
+### Fixed
+- **System Tray Signal Delivery & Async Runtime Dependencies (`Cargo.lock`, `packaging/flatpak/cargo-sources.json`):**
+  - Updated `ksni` (`0.3.8 -> 0.3.9`) so D-Bus property reads no longer suppress pending top-bar tray update signals.
+  - Updated `tokio` (`1.54.1 -> 1.54.2`) with task-harness and `LocalSet` panic-handling fixes.
+
 ## [0.2.2] - 2026-12-18
 
 ### Added
@@ -124,7 +141,8 @@ Initial open-source release (`GPL-3.0-or-later`, `Copyright (c) 2026 juracm`, MS
 - **Website, Branding & Community Metadata:**
   - Self-hosted zero-dependency `throwbeam.com` landing page (`site/` + `.github/workflows/pages.yml`), 1280×640 Open Graph / social preview banner (`assets/social-preview.png`), refreshed Control Sheet screenshots (`assets/screenshots/`), and GitHub Sponsors configuration (`.github/FUNDING.yml`).
 
-[Unreleased]: https://github.com/juracm/throwbeam/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/juracm/throwbeam/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/juracm/throwbeam/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/juracm/throwbeam/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/juracm/throwbeam/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/juracm/throwbeam/compare/v0.1.1...v0.2.0

@@ -4,7 +4,7 @@
 //! Runtime-loaded `libx264` software H.264 encoder fallback (`x264-dlopen` feature).
 //!
 //! Dynamically opens `libx264.so.165`, `libx264.so.164`, `libx264.so.163`, or ABI-verified
-//! unversioned `libx264.so` via `libc::dlopen` (including Freedesktop `25.08` Flatpak
+//! unversioned `libx264.so` via `libc::dlopen` (including Freedesktop `26.08` Flatpak
 //! `org.freedesktop.Platform.codecs-extra` on both `x86_64` and `aarch64`), resolves the exact
 //! matching `x264_encoder_open_<BUILD>` symbol (`_165`, `_164`, `_163`), configures zero-latency
 //! Constrained Baseline (`bframes=0`, `ref=1`, `repeat-headers=1`, `annexb=1`, BT.709 VUI),

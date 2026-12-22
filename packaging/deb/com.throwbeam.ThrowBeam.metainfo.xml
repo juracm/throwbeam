@@ -49,30 +49,54 @@
 
   <content_rating type="oars-1.1" />
 
+  <branding>
+    <color type="primary" scheme_preference="light">#dbeafe</color>
+    <color type="primary" scheme_preference="dark">#1a2d50</color>
+  </branding>
+
+  <requires>
+    <display_length compare="ge">408</display_length>
+  </requires>
+
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+
   <screenshots>
     <screenshot type="default">
       <caption>Control Sheet mirroring with live mode, quality, and volume controls</caption>
-      <image type="source" width="476" height="720">https://raw.githubusercontent.com/juracm/throwbeam/main/assets/screenshots/control-sheet-streaming.png</image>
+      <image type="source" width="476" height="720">https://raw.githubusercontent.com/juracm/throwbeam/v0.2.3/assets/screenshots/control-sheet-streaming.png</image>
     </screenshot>
     <screenshot>
       <caption>Control Sheet streaming lossless Audio-Only to an AirPlay 2 speaker</caption>
-      <image type="source" width="476" height="680">https://raw.githubusercontent.com/juracm/throwbeam/main/assets/screenshots/control-sheet-audio-only.png</image>
+      <image type="source" width="476" height="680">https://raw.githubusercontent.com/juracm/throwbeam/v0.2.3/assets/screenshots/control-sheet-audio-only.png</image>
     </screenshot>
     <screenshot>
       <caption>Control Sheet listing discovered TVs and speakers on the local network</caption>
-      <image type="source" width="476" height="680">https://raw.githubusercontent.com/juracm/throwbeam/main/assets/screenshots/control-sheet-idle.png</image>
+      <image type="source" width="476" height="680">https://raw.githubusercontent.com/juracm/throwbeam/v0.2.3/assets/screenshots/control-sheet-idle.png</image>
     </screenshot>
     <screenshot>
       <caption>Stream Diagnostics with hardware encoding, ABR, NTP sync, and Start at Login</caption>
-      <image type="source" width="476" height="990">https://raw.githubusercontent.com/juracm/throwbeam/main/assets/screenshots/diagnostics-drawer.png</image>
+      <image type="source" width="476" height="990">https://raw.githubusercontent.com/juracm/throwbeam/v0.2.3/assets/screenshots/diagnostics-drawer.png</image>
     </screenshot>
     <screenshot>
       <caption>Pairing dialog for entering a 4-digit receiver verification PIN</caption>
-      <image type="source" width="448" height="276">https://raw.githubusercontent.com/juracm/throwbeam/main/assets/screenshots/pin-modal.png</image>
+      <image type="source" width="448" height="276">https://raw.githubusercontent.com/juracm/throwbeam/v0.2.3/assets/screenshots/pin-modal.png</image>
     </screenshot>
   </screenshots>
 
   <releases>
+    <release version="0.2.3" date="2026-12-21">
+      <description>
+        <p>Maintenance and Flatpak runtime release upgrading to the Freedesktop 26.08 runtime, hardening AppStream metadata, and updating tray and async runtime dependencies.</p>
+        <ul>
+          <li>Updated ksni to 0.3.9 so D-Bus property reads no longer suppress pending top-bar tray update signals, and updated tokio to 1.54.2 with task-harness panic-handling fixes</li>
+          <li>Upgraded the Flatpak runtime and SDK from Freedesktop 25.08 to 26.08 (with rust-stable and llvm22 SDK extensions, standard license install path, and manifest cleanup)</li>
+          <li>Hardened AppStream metadata with immutable v0.2.3 tag-pinned screenshot URLs, light and dark branding palette colors, and display/input metadata</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.2" date="2026-12-18">
       <description>
         <p>Adds optional Start at Login in the background across native and Flatpak installs, maximizes top-bar system tray icon visibility, and splits per-architecture install instructions.</p>
