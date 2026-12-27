@@ -41,8 +41,7 @@ Apple TV and compatible AirPlay 2 TVs and speakers over Wi-Fi.
 
 It uses PipeWire for screen and audio capture, VA-API and experimental NVENC
 hardware encoding with automatic OpenH264 or libx264 software fallback, and
-includes both the desktop app (throwbeam-gui) and command-line tool
-(throwbeam-cli).
+includes both the desktop GUI application and command-line interface (CLI).
 
 %prep
 %setup -c -T
