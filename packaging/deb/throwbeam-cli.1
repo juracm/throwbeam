@@ -1,4 +1,4 @@
-.TH THROWBEAM-CLI 1 "2026-12-21" "ThrowBeam 0.2.3" "User Commands"
+.TH THROWBEAM-CLI 1 "2026-12-25" "ThrowBeam 0.3.0" "User Commands"
 .SH NAME
 throwbeam-cli \- command-line interface for ThrowBeam Wayland wireless display and audio casting
 .SH SYNOPSIS
@@ -33,6 +33,10 @@ audio-only speaker capability).
 Perform HomeKit HAP SRP-6a pairing with a receiver and persist Ed25519
 credentials to the local credential vault.
 .TP
+.B unpair
+Revoke a stored receiver credential from the local credential vault by device ID,
+MAC address, IP/host endpoint, or receiver name.
+.TP
 .B test-pattern
 Stream a synthetic H.264 video and lossless audio test pattern to a receiver or
 the in-process loopback receiver without requiring a Wayland desktop session.
@@ -40,26 +44,31 @@ the in-process loopback receiver without requiring a Wayland desktop session.
 .B cast
 Capture a Wayland monitor, single window, or virtual extended display via
 .I xdg-desktop-portal
-and PipeWire, encode via runtime-loaded VA-API, OpenH264, or libx264 with
-closed-loop adaptive bitrate (ABR) quality presets
+and PipeWire, encode via runtime-loaded VA-API, experimental NVENC (API 12.0),
+OpenH264, or libx264 with closed-loop adaptive bitrate (ABR) quality presets
 .RB ( auto ", " 1080p60 ", " 1080p30 ", " 720p60 ),
+inhibit idle sleep and stop automatically on screen lock via
+.IR org.freedesktop.portal.Inhibit ,
 and cast video and lossless audio, or stream lossless audio only via
 .B \-\-audio\-only
 (skipping screen capture and video encoding while routing desktop audio through
 an isolated
 .I ThrowBeam
-PipeWire virtual sink that mutes local speakers and restores the previous
-default output on stop) to compatible wireless speakers, display receivers, or
-the in-process demo sink.
+PipeWire virtual sink and forwarding sanitized MPRIS2 Now Playing metadata,
+playback progress, and local cover art) to compatible wireless speakers, display
+receivers, or the in-process demo sink.
 .TP
 .B audio-targets
 List active PipeWire playback streams that can be isolated with
 .BR \-\-audio\-app .
 .TP
 .B doctor
-Inspect Wayland, PipeWire, VA-API, OpenH264, and libx264 (including per-encoder
-ABR dynamic bitrate support), non-destructive UDP 319/320 PTP vs.\& NTP timing
-fallback, portal-independent PipeWire/PulseAudio audio-only monitors,
+Inspect Wayland, PipeWire, VA-API, experimental NVENC, OpenH264, and libx264
+(including per-encoder ABR dynamic bitrate support), non-destructive UDP 319/320
+PTP vs.\& NTP timing fallback, portal-independent PipeWire/PulseAudio audio-only
+monitors,
+.IR org.freedesktop.portal.Inhibit
+and MPRIS2 readiness, process/vault security posture,
 .IR _airplay._tcp / _raop._tcp
 speaker discovery, Avahi, and firewall readiness, and optionally generate a
 privacy-redacted diagnostic report or JSON output.
@@ -76,6 +85,8 @@ Print version information and exit.
 (discovery timeout in milliseconds),
 .BR \-d ", " \-\-direct\-ip " " \fIIP[:PORT]\fR
 (unicast Direct-IP probe),
+.BR \-\-allow\-non\-lan
+(allow probing a public routable IP; cloud metadata, unspecified, multicast, and broadcast addresses are always blocked),
 .BR \-f ", " \-\-features " " \fIMASK\fR
 (decode 64-bit features mask),
 .BR \-j ", " \-\-json
@@ -85,6 +96,12 @@ Print version information and exit.
 .BR \-t ", " \-\-target " " \fIIP[:PORT]\fR,
 .BR \-p ", " \-\-pin " " \fIPIN\fR,
 .BR \-\-transient ,
+.BR \-\-allow\-non\-lan ,
+.BR \-\-cred\-file " " \fIPATH\fR.
+.TP
+.B unpair options
+.IR TARGET|DEVICE-ID
+(stored device ID, MAC, IP/host, or name),
 .BR \-\-cred\-file " " \fIPATH\fR.
 .TP
 .B test-pattern options
@@ -99,6 +116,8 @@ Print version information and exit.
 .BR \-\-tv\-boost ,
 .BR \-p ", " \-\-pin " " \fIPIN\fR,
 .BR \-\-transient ,
+.BR \-\-require\-paired ,
+.BR \-\-allow\-non\-lan ,
 .BR \-\-cred\-file " " \fIPATH\fR.
 .TP
 .B cast options
@@ -112,17 +131,24 @@ Print version information and exit.
 .I ThrowBeam
 PipeWire virtual sink; cannot be combined with
 .BR \-\-audio\-app " " none ),
+.BR \-\-no\-metadata
+(disable MPRIS2 Now Playing metadata, progress, and cover art in Audio-Only mode),
+.BR \-\-allow\-cast\-while\-locked
+(disable the default Lock-Screen Privacy Guard that stops video casting on screen lock),
 .BR \-\-audio\-app " " \fINAME|PID|none\fR,
 .BR \-q ", " \-\-quality " " \fIauto|1080p60|1080p30|720p60\fR
 (quality preset and adaptive bitrate profile; default
 .BR auto ),
 .BR \-\-fps " " \fIFPS\fR,
-.BR \-\-encoder " " \fIauto|vaapi|openh264|x264|nvenc\fR,
+.BR \-\-encoder " " \fIauto|vaapi|nvenc|openh264|x264\fR,
 .BR \-d ", " \-\-duration\-secs " " \fISECS\fR,
 .BR \-\-no\-restore\-token ,
 .BR \-\-tv\-boost ,
 .BR \-p ", " \-\-pin " " \fIPIN\fR,
 .BR \-\-transient ,
+.BR \-\-require\-paired
+(refuse unauthenticated transient PIN 3939 sessions),
+.BR \-\-allow\-non\-lan ,
 .BR \-\-cred\-file " " \fIPATH\fR.
 .TP
 .B doctor options
@@ -142,6 +168,15 @@ Accepted values are
 .BR ntp\-only ,
 and
 .BR ptp\-only .
+.TP
+.B THROWBEAM_ALLOW_COREDUMP
+Set to
+.B 1
+to opt out of startup core-dump suppression
+.RI ( RLIMIT_CORE=0 ,
+compatible with
+.IR xdg-desktop-portal )
+during local debugging.
 .SH COPYRIGHT
 Copyright \(co 2026 juracm.
 Licensed under the GNU General Public License, version 3 or later

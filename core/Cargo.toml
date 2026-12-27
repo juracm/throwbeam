@@ -24,14 +24,15 @@ runtime-tokio = ["dep:tokio"]
 [dependencies]
 aes.workspace = true
 chacha20poly1305.workspace = true
+crypto-bigint.workspace = true
 ctr.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
 hkdf.workspace = true
-num-bigint.workspace = true
 sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["net", "time", "io-util", "rt", "sync", "macros"], optional = true }
 x25519-dalek.workspace = true

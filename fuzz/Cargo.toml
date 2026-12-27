@@ -1,0 +1,70 @@
+# Copyright (c) 2026 juracm
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Standalone cargo-fuzz workspace so libfuzzer-sys stays completely isolated from
+# normal workspace builds, cargo deny, and release artifacts.
+[workspace]
+members = ["."]
+
+[package]
+name = "throwbeam-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+throwbeam-core = { path = "../core", default-features = false }
+
+[[bin]]
+name = "bplist"
+path = "fuzz_targets/bplist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tlv8"
+path = "fuzz_targets/tlv8.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http"
+path = "fuzz_targets/http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mdns"
+path = "fuzz_targets/mdns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ntp"
+path = "fuzz_targets/ntp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ptp"
+path = "fuzz_targets/ptp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dmap"
+path = "fuzz_targets/dmap.rs"
+test = false
+doc = false
+bench = false

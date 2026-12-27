@@ -5,8 +5,7 @@ on:
     branches: [main]
   pull_request:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -19,9 +18,13 @@ jobs:
   linux-check-test-deny:
     name: Linux Build, Test, Clippy, Docs & Policy Audit
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Linux capture, Wayland, VA-API, bindgen, and font dependencies
         run: |
@@ -42,18 +45,19 @@ jobs:
             fonts-dejavu-core
 
       - name: Install Rust toolchain (stable + clippy + rustfmt)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy, rustfmt
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check formatting (rustfmt)
         run: cargo fmt --all -- --check
 
       - name: Audit advisories, bans, licenses, and sources (cargo-deny)
-        uses: EmbarkStudios/cargo-deny-action@v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check advisories bans licenses sources
 
@@ -89,12 +93,46 @@ jobs:
       - name: Smoke-test DemoLoopbackReceiver example
         run: cargo run -p throwbeam-core --features runtime-tokio --locked --example cast_test_pattern -- --demo-sink --duration-secs 1
 
+  miri:
+    name: Miri Memory Safety (throwbeam-core ringbuf)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust nightly toolchain with Miri and rust-src
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly
+          components: miri, rust-src
+
+      - name: Cache Cargo registry and Miri build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: miri
+
+      - name: Prepare Miri sysroot
+        run: cargo +nightly miri setup
+
+      - name: Run Miri on lock-free ringbuf concurrency & soundness tests
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance"
+        run: cargo +nightly miri test -p throwbeam-core ringbuf --locked
+
   msrv:
     name: MSRV Check (Rust 1.89)
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Linux capture, Wayland, and bindgen headers
         run: |
@@ -110,10 +148,12 @@ jobs:
             libxkbcommon-dev
 
       - name: Install Rust 1.89 toolchain (MSRV)
-        uses: dtolnay/rust-toolchain@1.89
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.89"
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check workspace compiles on MSRV 1.89
         run: cargo check --workspace --all-targets --all-features --locked

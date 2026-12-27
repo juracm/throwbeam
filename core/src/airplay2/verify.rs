@@ -326,7 +326,10 @@ fn verify_v2_and_build_v3(
             },
         )
         .map_err(|_| {
-            CoreError::PairingFailed("Pair-Verify V2 AEAD decryption failed".to_string())
+            CoreError::IdentityVerificationMismatch(
+                "Pair-Verify V2 AEAD decryption failed (receiver response tampered or incompatible; refusing silent downgrade)"
+                    .to_string(),
+            )
         })?;
 
     let v2_sub = decode_tlv8(&v2_plain)?;
@@ -362,8 +365,8 @@ fn verify_v2_and_build_v3(
     verifying_key
         .verify_strict(&verify_msg, &atv_sig)
         .map_err(|e| {
-            CoreError::PairingFailed(format!(
-                "Pair-Verify V2 receiver Ed25519 signature verification failed: {e}"
+            CoreError::IdentityVerificationMismatch(format!(
+                "Pair-Verify V2 receiver Ed25519 signature verification failed ({e}): receiver identity key does not match stored credential (possible active LAN MitM or factory reset; refusing silent downgrade)"
             ))
         })?;
 
@@ -666,7 +669,7 @@ mod tests {
 
         assert!(matches!(
             machine.handle_rx(&v2_http),
-            Err(CoreError::PairingFailed(_))
+            Err(CoreError::IdentityVerificationMismatch(_))
         ));
         assert!(matches!(machine.state(), PairVerifyState::Failed(_)));
     }

@@ -10,14 +10,17 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use crypto_bigint::modular::{FixedMontyForm, FixedMontyParams};
+use crypto_bigint::{CtSelect, Limb, Odd, U3072};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::airplay2::hap::{derive_hap_control_keys, hkdf_sha512_32};
@@ -81,14 +84,23 @@ pub const SRP_USERNAME: &str = "Pair-Setup";
 /// Standard AirPlay 2 transient pairing PIN (`TLVFlags = 0x00000010`).
 pub const TRANSIENT_PAIRING_PIN: &str = "3939";
 
-/// Returns the RFC 5054 3072-bit prime `N` as a `BigUint`.
-pub fn srp_modulus_n() -> BigUint {
-    BigUint::from_bytes_be(&RFC5054_3072_PRIME_BYTES)
+/// Compile-time validated odd RFC 5054 3072-bit safe prime modulus `N`.
+const SRP_MODULUS_ODD: Odd<U3072> = Odd::<U3072>::from_be_hex(RFC5054_3072_PRIME_HEX);
+
+/// Returns cached constant-time Montgomery parameters for the RFC 5054 3072-bit prime `N`.
+pub fn srp_monty_params() -> &'static FixedMontyParams<{ U3072::LIMBS }> {
+    static PARAMS: OnceLock<FixedMontyParams<{ U3072::LIMBS }>> = OnceLock::new();
+    PARAMS.get_or_init(|| FixedMontyParams::new_vartime(SRP_MODULUS_ODD))
 }
 
-/// Returns the RFC 5054 3072-bit generator `g = 5` as a `BigUint`.
-pub fn srp_generator_g() -> BigUint {
-    BigUint::from(SRP_GENERATOR)
+/// Returns the RFC 5054 3072-bit prime `N` as a fixed-width `U3072`.
+pub fn srp_modulus_n() -> U3072 {
+    SRP_MODULUS_ODD.get_copy()
+}
+
+/// Returns the RFC 5054 3072-bit generator `g = 5` as a fixed-width `U3072`.
+pub fn srp_generator_g() -> U3072 {
+    U3072::from_u32(SRP_GENERATOR)
 }
 
 /// Pads a big-endian byte slice with leading zero bytes to exactly 384 bytes.
@@ -102,29 +114,49 @@ pub fn pad384(bytes: &[u8]) -> [u8; 384] {
     out
 }
 
-/// Serializes a `BigUint` into a 384-byte big-endian array.
-pub fn biguint_to_pad384(n: &BigUint) -> [u8; 384] {
-    pad384(&n.to_bytes_be())
+/// Serializes a fixed-width `U3072` into a 384-byte big-endian array without heap allocation.
+pub fn u3072_to_pad384(val: &U3072) -> [u8; 384] {
+    let mut out = [0u8; 384];
+    let (chunks, _) = out.as_chunks_mut::<{ Limb::BYTES }>();
+    for (limb, chunk) in val.as_limbs().iter().rev().zip(chunks.iter_mut()) {
+        *chunk = limb.to_be_bytes();
+    }
+    out
+}
+
+/// Decodes a big-endian byte slice (`<= 384` bytes) into a fixed-width `U3072`, zero-padding on
+/// the left and scrubbing the temporary stack buffer before returning.
+pub fn u3072_from_be_bytes(bytes: &[u8]) -> Result<U3072, CoreError> {
+    if bytes.len() > 384 {
+        return Err(CoreError::PairingFailed(format!(
+            "SRP integer length {} exceeds 384-byte U3072 modulus width",
+            bytes.len()
+        )));
+    }
+    let mut padded = Zeroizing::new([0u8; 384]);
+    padded[384 - bytes.len()..].copy_from_slice(bytes);
+    Ok(U3072::from_be_slice(padded.as_slice()))
 }
 
 /// Computes SRP-6a multiplier `k = SHA512(pad384(N) || pad384(g))`.
-pub fn srp_multiplier_k() -> BigUint {
-    let n_bytes = biguint_to_pad384(&srp_modulus_n());
-    let g_bytes = biguint_to_pad384(&srp_generator_g());
+pub fn srp_multiplier_k() -> U3072 {
+    let g_bytes = u3072_to_pad384(&srp_generator_g());
     let mut hasher = Sha512::new();
-    hasher.update(n_bytes);
+    hasher.update(RFC5054_3072_PRIME_BYTES);
     hasher.update(g_bytes);
-    BigUint::from_bytes_be(&hasher.finalize())
+    let digest = hasher.finalize();
+    let mut padded = [0u8; 384];
+    padded[384 - 64..].copy_from_slice(&digest);
+    U3072::from_be_slice(&padded)
 }
 
-/// RFC 5054 3072-bit SRP-6a client implementing HomeKit HAP Pair-Setup math.
+/// RFC 5054 3072-bit SRP-6a client implementing constant-time, zeroizing HomeKit HAP Pair-Setup math.
 pub struct SrpClient {
     username: String,
     password: String,
-    n: BigUint,
-    g: BigUint,
-    a: BigUint,
-    pub_a: BigUint,
+    a: U3072,
+    a_bits: u32,
+    pub_a: [u8; 384],
     session_key: Option<[u8; 64]>,
     expected_m2: Option<[u8; 64]>,
 }
@@ -144,7 +176,7 @@ impl fmt::Debug for SrpClient {
 impl Drop for SrpClient {
     fn drop(&mut self) {
         self.password.zeroize();
-        self.a = BigUint::from(0u8);
+        self.a.zeroize();
         self.session_key.zeroize();
         self.expected_m2.zeroize();
     }
@@ -158,28 +190,37 @@ impl SrpClient {
 
     /// Initializes a new SRP-6a client using an injected [`RngSource`].
     pub fn with_rng(pin: &str, rng: &mut dyn RngSource) -> Result<Self, CoreError> {
-        let mut priv_bytes = [0u8; 32];
-        rng.fill_bytes(&mut priv_bytes)?;
-        let res = Self::with_private_key(pin, &priv_bytes);
-        priv_bytes.zeroize();
-        res
+        let mut priv_bytes = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(&mut *priv_bytes)?;
+        Self::with_private_key(pin, &*priv_bytes)
     }
 
     /// Initializes an SRP-6a client with explicit ephemeral private bytes (useful for deterministic tests).
     pub fn with_private_key(pin: &str, priv_a_bytes: &[u8]) -> Result<Self, CoreError> {
-        let n = srp_modulus_n();
-        let g = srp_generator_g();
-        let mut a = BigUint::from_bytes_be(priv_a_bytes) % &n;
-        if a == BigUint::from(0u8) {
-            a = BigUint::from(1u8);
+        if priv_a_bytes.is_empty() || priv_a_bytes.len() > 384 {
+            return Err(CoreError::InvalidArgument(format!(
+                "invalid SRP ephemeral private key length: {} bytes (expected 1..=384)",
+                priv_a_bytes.len()
+            )));
         }
-        let pub_a = g.modpow(&a, &n);
+        let params = srp_monty_params();
+        let mut a_raw = u3072_from_be_bytes(priv_a_bytes)?;
+        let mut a_rem = a_raw.rem(SRP_MODULUS_ODD.as_nz_ref());
+        a_raw.zeroize();
+        let a = a_rem.ct_select(&U3072::ONE, a_rem.is_zero());
+        a_rem.zeroize();
+        // Public exponent bound derived strictly from the public input slice width (e.g., 256 bits).
+        let a_bits = ((priv_a_bytes.len() as u32).saturating_mul(8)).min(U3072::BITS);
+
+        let g_monty = FixedMontyForm::new(&srp_generator_g(), params);
+        let pub_a_u3072 = g_monty.pow_bounded_exp(&a, a_bits).retrieve();
+        let pub_a = u3072_to_pad384(&pub_a_u3072);
+
         Ok(Self {
             username: SRP_USERNAME.to_string(),
             password: pin.to_string(),
-            n,
-            g,
             a,
+            a_bits,
             pub_a,
             session_key: None,
             expected_m2: None,
@@ -188,7 +229,7 @@ impl SrpClient {
 
     /// Returns the 384-byte client ephemeral public key `A = g^a mod N`.
     pub fn public_key_a(&self) -> [u8; 384] {
-        biguint_to_pad384(&self.pub_a)
+        self.pub_a
     }
 
     /// Processes server `salt` (1..=64 bytes, normally 16 bytes) and server public key `B`
@@ -208,28 +249,29 @@ impl SrpClient {
             )));
         }
 
-        let server_b = BigUint::from_bytes_be(server_b_bytes);
-        if server_b >= self.n {
+        let n = srp_modulus_n();
+        let server_b = u3072_from_be_bytes(server_b_bytes)?;
+        if server_b >= n {
             return Err(CoreError::PairingFailed(
                 "invalid SRP server public key: B >= N".to_string(),
             ));
         }
-        if server_b == BigUint::from(0u8) {
+        if server_b.is_zero().to_bool() {
             return Err(CoreError::PairingFailed(
                 "invalid SRP server public key: B mod N == 0".to_string(),
             ));
         }
-        let b_mod_n = &server_b;
 
-        let pad_a = biguint_to_pad384(&self.pub_a);
-        let pad_b = biguint_to_pad384(&server_b);
+        let pad_a = self.pub_a;
+        let pad_b = u3072_to_pad384(&server_b);
 
         // u = SHA512(pad384(A) || pad384(B))
         let mut h_u = Sha512::new();
         h_u.update(pad_a);
         h_u.update(pad_b);
-        let u = BigUint::from_bytes_be(&h_u.finalize());
-        if u == BigUint::from(0u8) {
+        let u_digest = h_u.finalize();
+        let u = u3072_from_be_bytes(&u_digest)?;
+        if u.is_zero().to_bool() {
             return Err(CoreError::PairingFailed(
                 "invalid SRP scrambler: u == 0".to_string(),
             ));
@@ -240,48 +282,70 @@ impl SrpClient {
         h_ip.update(self.username.as_bytes());
         h_ip.update(b":");
         h_ip.update(self.password.as_bytes());
-        let ip_digest = h_ip.finalize();
+        let mut ip_digest = h_ip.finalize();
 
         let mut h_x = Sha512::new();
         h_x.update(salt);
         h_x.update(ip_digest);
-        let x = BigUint::from_bytes_be(&h_x.finalize());
+        ip_digest.zeroize();
+        let mut x_digest = h_x.finalize();
+        let mut x = u3072_from_be_bytes(&x_digest)?;
+        x_digest.zeroize();
 
-        // v = g^x mod N
-        let v = self.g.modpow(&x, &self.n);
+        let params = srp_monty_params();
+        let g_monty = FixedMontyForm::new(&srp_generator_g(), params);
+        let k_monty = FixedMontyForm::new(&srp_multiplier_k(), params);
+        let b_monty = FixedMontyForm::new(&server_b, params);
 
-        // k = H(pad384(N) || pad384(g))
-        let k = srp_multiplier_k();
+        // v = g^x mod N (constant-time bounded 512-bit exponentiation over SHA-512 output)
+        let mut v_monty = g_monty.pow_bounded_exp(&x, 512);
+        let mut kv_monty = k_monty * v_monty;
+        v_monty.zeroize();
 
-        // base = (B - k*v) mod N using unsigned BigUint arithmetic
-        let kv = (&k * &v) % &self.n;
-        let base = if *b_mod_n >= kv {
-            b_mod_n - &kv
-        } else {
-            b_mod_n + &self.n - &kv
-        };
-        if base == BigUint::from(0u8) {
+        // base = (B - k*v) mod N in constant-time Montgomery arithmetic
+        let mut base_monty = b_monty - kv_monty;
+        kv_monty.zeroize();
+        if base_monty.as_montgomery().is_zero().to_bool() {
+            x.zeroize();
+            base_monty.zeroize();
             return Err(CoreError::PairingFailed(
                 "invalid SRP base: (B - k*v) mod N == 0".to_string(),
             ));
         }
 
-        // exp = a + u * x
-        let exp = &self.a + (&u * &x);
+        // exp = a + u * x (both u and x are 512-bit, so u*x < 2^1024 fits strictly inside U3072)
+        let mut ux = u.wrapping_mul(&x);
+        x.zeroize();
+        let (mut exp, carry) = self.a.carrying_add(&ux, Limb::ZERO);
+        let mut shared_s_monty = if carry.0 == 0 {
+            let exp_bits = self.a_bits.max(1024).saturating_add(1).min(U3072::BITS);
+            base_monty.pow_bounded_exp(&exp, exp_bits)
+        } else {
+            let mut s_a = base_monty.pow_bounded_exp(&self.a, self.a_bits);
+            let mut s_ux = base_monty.pow_bounded_exp(&ux, 1024);
+            let prod = s_a * s_ux;
+            s_a.zeroize();
+            s_ux.zeroize();
+            prod
+        };
+        ux.zeroize();
+        exp.zeroize();
+        base_monty.zeroize();
 
-        // S = base^exp mod N
-        let shared_s = base.modpow(&exp, &self.n);
-        let mut pad_s = biguint_to_pad384(&shared_s);
+        let mut shared_s = shared_s_monty.retrieve();
+        shared_s_monty.zeroize();
+        let pad_s = Zeroizing::new(u3072_to_pad384(&shared_s));
+        shared_s.zeroize();
 
         // K = SHA512(pad384(S))
-        let k_digest = Sha512::digest(pad_s);
-        pad_s.zeroize();
+        let mut k_digest = Sha512::digest(pad_s.as_slice());
         let mut session_k = [0u8; 64];
         session_k.copy_from_slice(&k_digest);
+        k_digest.zeroize();
 
         // Apple HomeKit M1 quirk: H(N) hashes pad384(N), while H(g) hashes unpadded 1-byte g (0x05)
-        let h_n = Sha512::digest(biguint_to_pad384(&self.n));
-        let h_g = Sha512::digest(self.g.to_bytes_be());
+        let h_n = Sha512::digest(RFC5054_3072_PRIME_BYTES);
+        let h_g = Sha512::digest([SRP_GENERATOR as u8]);
         let mut h_xor = [0u8; 64];
         for i in 0..64 {
             h_xor[i] = h_n[i] ^ h_g[i];
@@ -304,28 +368,24 @@ impl SrpClient {
         h_m2.update(pad_a);
         h_m2.update(m1);
         h_m2.update(session_k);
-        let m2_digest = h_m2.finalize();
+        let mut m2_digest = h_m2.finalize();
         let mut m2 = [0u8; 64];
         m2.copy_from_slice(&m2_digest);
+        m2_digest.zeroize();
 
         self.session_key = Some(session_k);
         self.expected_m2 = Some(m2);
+        session_k.zeroize();
+        m2.zeroize();
         Ok(m1)
     }
 
-    /// Constant-time verification of the receiver's `M2` server proof.
+    /// Constant-time verification of the receiver's `M2` server proof via `subtle::ConstantTimeEq`.
     pub fn verify_server_proof(&self, server_m2: &[u8]) -> bool {
         let Some(expected) = &self.expected_m2 else {
             return false;
         };
-        if server_m2.len() != expected.len() {
-            return false;
-        }
-        let mut diff = 0u8;
-        for (a, b) in expected.iter().zip(server_m2.iter()) {
-            diff |= a ^ b;
-        }
-        diff == 0
+        bool::from(expected.as_slice().ct_eq(server_m2))
     }
 
     /// Returns the 64-byte SRP session key `K` after [`SrpClient::step`].
@@ -369,6 +429,9 @@ impl Drop for DeviceCredential {
     }
 }
 
+/// Maximum allowed credential vault file size on disk (`256 KiB`) to bound JSON parsing and memory.
+pub const MAX_CREDENTIAL_VAULT_BYTES: usize = 256 * 1024;
+
 /// JSON credential vault persisting paired receiver credentials (`0600` on Unix).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CredentialVault {
@@ -376,37 +439,196 @@ pub struct CredentialVault {
 }
 
 impl CredentialVault {
-    /// Returns the default ThrowBeam credential vault path (`~/.config/throwbeam/credentials.json`).
-    pub fn default_path() -> PathBuf {
+    /// Resolves the default ThrowBeam credential vault path (`$XDG_CONFIG_HOME/throwbeam/credentials.json`
+    /// or `$HOME/.config/throwbeam/credentials.json`), failing closed if neither environment variable
+    /// is set to a non-empty absolute path (never falling back to the current working directory).
+    pub fn default_path_checked() -> Result<PathBuf, CoreError> {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            if !xdg.trim().is_empty() {
-                return PathBuf::from(xdg)
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
+                return Ok(PathBuf::from(trimmed)
                     .join("throwbeam")
-                    .join("credentials.json");
+                    .join("credentials.json"));
             }
         }
         if let Ok(home) = std::env::var("HOME") {
-            if !home.trim().is_empty() {
-                return PathBuf::from(home)
+            let trimmed = home.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
+                return Ok(PathBuf::from(trimmed)
                     .join(".config")
                     .join("throwbeam")
-                    .join("credentials.json");
+                    .join("credentials.json"));
             }
         }
-        PathBuf::from(".throwbeam-credentials.json")
+        Err(CoreError::InvalidArgument(
+            "cannot resolve credential vault path: neither XDG_CONFIG_HOME nor HOME is an absolute path"
+                .to_string(),
+        ))
+    }
+
+    /// Returns the default ThrowBeam credential vault path (`~/.config/throwbeam/credentials.json`),
+    /// or an empty `PathBuf` (which fails closed in [`Self::load`] and [`Self::save`] instead of
+    /// writing secrets into the current working directory) when neither `XDG_CONFIG_HOME` nor `HOME`
+    /// is set to an absolute path. Prefer [`Self::default_path_checked`] in new callers.
+    pub fn default_path() -> PathBuf {
+        Self::default_path_checked().unwrap_or_default()
+    }
+
+    /// Inspects whether an existing credential vault file on Unix has loose permissions
+    /// (`mode & 0o077 != 0`). Rejects symlinks and returns `Ok(false)` if the file does not exist
+    /// or on non-Unix platforms.
+    pub fn has_loose_permissions(path: &Path) -> Result<bool, CoreError> {
+        if path.as_os_str().is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "credential vault path cannot be empty (set XDG_CONFIG_HOME or HOME)".to_string(),
+            ));
+        }
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(CoreError::InvalidArgument(format!(
+                    "failed to inspect credential vault '{}': {e}",
+                    path.display()
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::InvalidArgument(format!(
+                "refusing to inspect credential vault symlink '{}'",
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            Ok((meta.permissions().mode() & 0o077) != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            Ok(false)
+        }
     }
 
     /// Loads an existing credential vault from disk, or returns an empty vault if the file does not exist.
+    ///
+    /// Security invariants:
+    /// - Rejects empty paths, symlinks (`symlink_metadata` + `O_NOFOLLOW` on Unix), and non-regular files.
+    /// - Bounds reads strictly to `<= MAX_CREDENTIAL_VAULT_BYTES` (`256 KiB`).
+    /// - Wraps raw JSON buffers in [`Zeroizing`] so private signing seeds are scrubbed on drop.
+    /// - On Unix, detects overly permissive modes (`mode & 0o077 != 0`), emits a warning, and
+    ///   tightens the file mode to `0o600`.
     pub fn load(path: &Path) -> Result<Self, CoreError> {
-        if !path.exists() {
-            return Ok(Self::default());
+        if path.as_os_str().is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "credential vault path cannot be empty (set XDG_CONFIG_HOME or HOME)".to_string(),
+            ));
         }
-        let raw = fs::read_to_string(path).map_err(|e| {
+
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => {
+                return Err(CoreError::InvalidArgument(format!(
+                    "failed to inspect credential vault '{}': {e}",
+                    path.display()
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::InvalidArgument(format!(
+                "refusing to load credential vault symlink '{}'",
+                path.display()
+            )));
+        }
+        if !meta.file_type().is_file() {
+            return Err(CoreError::InvalidArgument(format!(
+                "credential vault '{}' is not a regular file",
+                path.display()
+            )));
+        }
+        if meta.len() > MAX_CREDENTIAL_VAULT_BYTES as u64 {
+            return Err(CoreError::InvalidArgument(format!(
+                "credential vault '{}' size ({} bytes) exceeds {MAX_CREDENTIAL_VAULT_BYTES}-byte limit",
+                path.display(),
+                meta.len()
+            )));
+        }
+
+        let mut open_opts = fs::OpenOptions::new();
+        open_opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = open_opts.open(path).map_err(|e| {
             CoreError::InvalidArgument(format!(
-                "failed to read credential vault '{}': {e}",
+                "failed to open credential vault '{}': {e}",
                 path.display()
             ))
         })?;
+
+        let fd_meta = file.metadata().map_err(|e| {
+            CoreError::InvalidArgument(format!(
+                "failed to stat open credential vault '{}': {e}",
+                path.display()
+            ))
+        })?;
+        if !fd_meta.file_type().is_file() {
+            return Err(CoreError::InvalidArgument(format!(
+                "credential vault '{}' is not a regular file",
+                path.display()
+            )));
+        }
+        if fd_meta.len() > MAX_CREDENTIAL_VAULT_BYTES as u64 {
+            return Err(CoreError::InvalidArgument(format!(
+                "credential vault '{}' size ({} bytes) exceeds {MAX_CREDENTIAL_VAULT_BYTES}-byte limit",
+                path.display(),
+                fd_meta.len()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fd_meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                eprintln!(
+                    "throwbeam: warning: credential vault '{}' has loose permissions (0o{mode:03o}); tightening to 0o600",
+                    path.display()
+                );
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            }
+        }
+
+        let mut raw_bytes = Zeroizing::new(Vec::with_capacity(
+            (fd_meta.len() as usize).min(MAX_CREDENTIAL_VAULT_BYTES),
+        ));
+        file.take((MAX_CREDENTIAL_VAULT_BYTES as u64) + 1)
+            .read_to_end(&mut raw_bytes)
+            .map_err(|e| {
+                CoreError::InvalidArgument(format!(
+                    "failed to read credential vault '{}': {e}",
+                    path.display()
+                ))
+            })?;
+        if raw_bytes.len() > MAX_CREDENTIAL_VAULT_BYTES {
+            return Err(CoreError::InvalidArgument(format!(
+                "credential vault '{}' exceeded {MAX_CREDENTIAL_VAULT_BYTES}-byte read limit",
+                path.display()
+            )));
+        }
+
+        let owned_bytes = std::mem::take(&mut *raw_bytes);
+        let raw = Zeroizing::new(String::from_utf8(owned_bytes).map_err(|e| {
+            let mut invalid = e.into_bytes();
+            invalid.zeroize();
+            CoreError::ProtocolParse(format!(
+                "credential vault '{}' is not valid UTF-8",
+                path.display()
+            ))
+        })?);
         serde_json::from_str(&raw).map_err(|e| {
             CoreError::ProtocolParse(format!(
                 "invalid credential vault JSON '{}': {e}",
@@ -420,6 +642,20 @@ impl CredentialVault {
     pub fn save(&self, path: &Path) -> Result<(), CoreError> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        if path.as_os_str().is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "credential vault path cannot be empty (set XDG_CONFIG_HOME or HOME)".to_string(),
+            ));
+        }
+        if let Ok(existing_meta) = fs::symlink_metadata(path) {
+            if existing_meta.file_type().is_symlink() {
+                return Err(CoreError::InvalidArgument(format!(
+                    "refusing to overwrite credential vault symlink '{}'",
+                    path.display()
+                )));
+            }
+        }
 
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -444,8 +680,10 @@ impl CredentialVault {
                 }
             }
         }
-        let mut json = serde_json::to_string_pretty(self)
-            .map_err(|e| CoreError::ProtocolParse(format!("failed to serialize vault: {e}")))?;
+        let json =
+            Zeroizing::new(serde_json::to_string_pretty(self).map_err(|e| {
+                CoreError::ProtocolParse(format!("failed to serialize vault: {e}"))
+            })?);
 
         let file_name = path.file_name().ok_or_else(|| {
             CoreError::InvalidArgument(format!(
@@ -481,14 +719,10 @@ impl CredentialVault {
                     break;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    json.zeroize();
-                    return Err(CoreError::from(e));
-                }
+                Err(e) => return Err(CoreError::from(e)),
             }
         }
         let Some((tmp_path, mut file)) = created else {
-            json.zeroize();
             return Err(CoreError::from(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 "failed to create unique temporary credential vault file",
@@ -506,7 +740,7 @@ impl CredentialVault {
             Ok(())
         })();
         drop(file);
-        json.zeroize();
+        drop(json);
         if let Err(e) = write_res {
             let _ = fs::remove_file(&tmp_path);
             return Err(CoreError::from(e));
@@ -517,6 +751,16 @@ impl CredentialVault {
         }
 
         Ok(())
+    }
+
+    /// Returns the number of entries stored in this vault.
+    pub fn len(&self) -> usize {
+        self.devices.len()
+    }
+
+    /// Returns `true` if no credentials are stored in this vault.
+    pub fn is_empty(&self) -> bool {
+        self.devices.is_empty()
     }
 
     /// Retrieves a stored credential by device ID (case-insensitive MAC or endpoint key).
@@ -536,6 +780,33 @@ impl CredentialVault {
             }
         }
         self.devices.insert(key, cred);
+    }
+
+    /// Removes all stored entries (canonical key and any `ip:port` alias entries) associated with
+    /// `device_id_or_key` (matched case-insensitively). Returns `true` if at least one entry was removed.
+    pub fn remove_device(&mut self, device_id_or_key: &str) -> bool {
+        let needle = device_id_or_key.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let canonical_id = self
+            .devices
+            .iter()
+            .find(|(k, v)| {
+                k.eq_ignore_ascii_case(needle) || v.device_id.eq_ignore_ascii_case(needle)
+            })
+            .map(|(_, v)| v.device_id.clone());
+
+        let before = self.devices.len();
+        self.devices.retain(|k, v| {
+            let matches_needle =
+                k.eq_ignore_ascii_case(needle) || v.device_id.eq_ignore_ascii_case(needle);
+            let matches_canonical = canonical_id.as_deref().is_some_and(|cid| {
+                k.eq_ignore_ascii_case(cid) || v.device_id.eq_ignore_ascii_case(cid)
+            });
+            !(matches_needle || matches_canonical)
+        });
+        self.devices.len() < before
     }
 }
 
@@ -1060,7 +1331,11 @@ pub fn is_transient_pairing_rejected_error(err: &CoreError) -> bool {
 }
 
 /// Returns `true` when `err` indicates stored Pair-Verify credentials were rejected by the
-/// receiver and the user should re-pair.
+/// receiver (for example after a receiver reset or removed pairing) and the user should re-pair.
+///
+/// Note: Ed25519 identity key mismatches are classified separately by
+/// [`is_identity_verification_mismatch_error`] so callers can display an explicit MitM / key-change
+/// warning rather than silently downgrading or overwriting trust.
 pub fn is_credential_rejected_error(err: &CoreError) -> bool {
     let CoreError::PairingFailed(msg) = err else {
         return false;
@@ -1069,9 +1344,29 @@ pub fn is_credential_rejected_error(err: &CoreError) -> bool {
     lower.contains("pair-verify")
         && (lower.contains("0x02")
             || lower.contains("authentication")
-            || lower.contains("signature")
+            || lower.contains("status 401")
             || lower.contains("status 403")
             || lower.contains("status 470"))
+}
+
+/// Returns `true` when `err` indicates a receiver identity verification failure during Pair-Verify
+/// (receiver Ed25519 signature or AEAD mismatch against the stored `device_ltpk_hex`).
+///
+/// Callers MUST NOT silently downgrade to transient PIN `3939` or auto-replace the stored
+/// credential when this predicate is `true`; the user must explicitly forget/unpair the device first.
+pub fn is_identity_verification_mismatch_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::IdentityVerificationMismatch(_) => true,
+        CoreError::PairingFailed(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("pair-verify")
+                && (lower.contains("signature")
+                    || lower.contains("identity")
+                    || lower.contains("mismatch")
+                    || lower.contains("aead decryption failed"))
+        }
+        _ => false,
+    }
 }
 
 /// Generates an RFC 4122 version-4 UUID string using `OsRng`.
@@ -1962,6 +2257,47 @@ mod tests {
         assert_eq!(decoded.as_slice(), &RFC5054_3072_PRIME_BYTES);
     }
 
+    fn mock_srp_server_b(
+        pin: &str,
+        salt: &[u8],
+        b_bytes: &[u8],
+    ) -> (FixedMontyForm<{ U3072::LIMBS }>, U3072, [u8; 384]) {
+        let params = srp_monty_params();
+        let g = FixedMontyForm::new(&srp_generator_g(), params);
+        let k = FixedMontyForm::new(&srp_multiplier_k(), params);
+        let ip_hash = Sha512::digest(format!("{SRP_USERNAME}:{pin}").as_bytes());
+        let mut hx = Sha512::new();
+        hx.update(salt);
+        hx.update(ip_hash);
+        let x = u3072_from_be_bytes(&hx.finalize()).expect("x");
+        let v = g.pow_bounded_exp(&x, 512);
+        let b = u3072_from_be_bytes(b_bytes).expect("b");
+        let gb = g.pow_bounded_exp(&b, (b_bytes.len() as u32) * 8);
+        let server_b = ((k * v) + gb).retrieve();
+        (v, b, u3072_to_pad384(&server_b))
+    }
+
+    fn mock_srp_server_k(
+        v: FixedMontyForm<{ U3072::LIMBS }>,
+        b: &U3072,
+        b_bits: u32,
+        pad_a: &[u8],
+        pad_b: &[u8; 384],
+    ) -> [u8; 64] {
+        let params = srp_monty_params();
+        let mut hu = Sha512::new();
+        hu.update(pad_a);
+        hu.update(pad_b);
+        let u = u3072_from_be_bytes(&hu.finalize()).expect("u");
+        let a_monty = FixedMontyForm::new(&u3072_from_be_bytes(pad_a).expect("pad_a"), params);
+        let vu = v.pow_bounded_exp(&u, 512);
+        let s_srv = (a_monty * vu).pow_bounded_exp(b, b_bits).retrieve();
+        let digest = Sha512::digest(u3072_to_pad384(&s_srv));
+        let mut out = [0u8; 64];
+        out.copy_from_slice(&digest);
+        out
+    }
+
     #[test]
     fn test_pair_setup_machine_transient_3939_and_boundary_preservation() {
         let mut rng = DeterministicRng::new(0x1111_2222_3333_4444);
@@ -1980,23 +2316,13 @@ mod tests {
             &PAIRING_FLAG_TRANSIENT.to_le_bytes()
         );
 
-        let n = srp_modulus_n();
-        let g = srp_generator_g();
-        let k = srp_multiplier_k();
         let salt = [0x42u8; 16];
-        let ip_hash = Sha512::digest(format!("{SRP_USERNAME}:{TRANSIENT_PAIRING_PIN}").as_bytes());
-        let mut hx = Sha512::new();
-        hx.update(salt);
-        hx.update(ip_hash);
-        let x = BigUint::from_bytes_be(&hx.finalize());
-        let v = g.modpow(&x, &n);
-        let b = BigUint::from_bytes_be(&[0x55u8; 32]);
-        let server_b = ((&k * &v) + g.modpow(&b, &n)) % &n;
+        let (v, b, pad_b) = mock_srp_server_b(TRANSIENT_PAIRING_PIN, &salt, &[0x55u8; 32]);
 
         let m2_http = http_tlv_ok(&encode_tlv8(&[
             TlvItem::byte(TLV_STATE, 2),
             TlvItem::new(TLV_SALT, salt.to_vec()),
-            TlvItem::new(TLV_PUBLIC_KEY, biguint_to_pad384(&server_b).to_vec()),
+            TlvItem::new(TLV_PUBLIC_KEY, pad_b.to_vec()),
         ]));
         machine
             .handle_rx(10_000_000, &m2_http, &mut rng)
@@ -2006,12 +2332,7 @@ mod tests {
         let pad_a = m3_tlv.get(&TLV_PUBLIC_KEY).expect("m3 public key");
         let client_m1 = m3_tlv.get(&TLV_PROOF).expect("m3 proof");
 
-        let mut hu = Sha512::new();
-        hu.update(pad_a);
-        hu.update(biguint_to_pad384(&server_b));
-        let u = BigUint::from_bytes_be(&hu.finalize());
-        let s_srv = ((BigUint::from_bytes_be(pad_a) * v.modpow(&u, &n)) % &n).modpow(&b, &n);
-        let srv_k = Sha512::digest(biguint_to_pad384(&s_srv));
+        let srv_k = mock_srp_server_k(v, &b, 256, pad_a, &pad_b);
 
         let mut hm2 = Sha512::new();
         hm2.update(pad_a);
@@ -2101,19 +2422,8 @@ mod tests {
         assert!(machine.poll_tx().is_some());
 
         // Now complete M2 -> M6
-        let n = srp_modulus_n();
-        let g = srp_generator_g();
-        let k = srp_multiplier_k();
         let salt = [0x12u8; 16];
-        let ip_hash = Sha512::digest(format!("{SRP_USERNAME}:{pin}").as_bytes());
-        let mut hx = Sha512::new();
-        hx.update(salt);
-        hx.update(ip_hash);
-        let x = BigUint::from_bytes_be(&hx.finalize());
-        let v = g.modpow(&x, &n);
-        let b = BigUint::from_bytes_be(&[0x44u8; 32]);
-        let server_b = ((&k * &v) + g.modpow(&b, &n)) % &n;
-        let pad_b = biguint_to_pad384(&server_b);
+        let (v, b, pad_b) = mock_srp_server_b(pin, &salt, &[0x44u8; 32]);
 
         let m2_http = http_tlv_ok(&encode_tlv8(&[
             TlvItem::byte(TLV_STATE, 2),
@@ -2128,12 +2438,7 @@ mod tests {
         let pad_a = m3_tlv.get(&TLV_PUBLIC_KEY).expect("m3 public key");
         let client_m1 = m3_tlv.get(&TLV_PROOF).expect("m3 proof");
 
-        let mut hu = Sha512::new();
-        hu.update(pad_a);
-        hu.update(pad_b);
-        let u = BigUint::from_bytes_be(&hu.finalize());
-        let s_srv = ((BigUint::from_bytes_be(pad_a) * v.modpow(&u, &n)) % &n).modpow(&b, &n);
-        let srv_k = Sha512::digest(biguint_to_pad384(&s_srv));
+        let srv_k = mock_srp_server_k(v, &b, 256, pad_a, &pad_b);
 
         let mut hm2 = Sha512::new();
         hm2.update(pad_a);
@@ -2232,19 +2537,8 @@ mod tests {
         assert_eq!(m1_tlv.get(&TLV_STATE).expect("m1 state"), &[1]);
         assert!(!m1_tlv.contains_key(&TLV_FLAGS));
 
-        let n = srp_modulus_n();
-        let g = srp_generator_g();
-        let k = srp_multiplier_k();
         let salt = [0x22u8; 16];
-        let ip_hash = Sha512::digest(format!("{SRP_USERNAME}:{pin}").as_bytes());
-        let mut hx = Sha512::new();
-        hx.update(salt);
-        hx.update(ip_hash);
-        let x = BigUint::from_bytes_be(&hx.finalize());
-        let v = g.modpow(&x, &n);
-        let b = BigUint::from_bytes_be(&[0x66u8; 32]);
-        let server_b = ((&k * &v) + g.modpow(&b, &n)) % &n;
-        let pad_b = biguint_to_pad384(&server_b);
+        let (v, b, pad_b) = mock_srp_server_b(pin, &salt, &[0x66u8; 32]);
 
         let m2_http = http_tlv_ok(&encode_tlv8(&[
             TlvItem::byte(TLV_STATE, 2),
@@ -2257,12 +2551,7 @@ mod tests {
         let pad_a = m3_tlv.get(&TLV_PUBLIC_KEY).expect("m3 public key");
         let client_m1 = m3_tlv.get(&TLV_PROOF).expect("m3 proof");
 
-        let mut hu = Sha512::new();
-        hu.update(pad_a);
-        hu.update(pad_b);
-        let u = BigUint::from_bytes_be(&hu.finalize());
-        let s_srv = ((BigUint::from_bytes_be(pad_a) * v.modpow(&u, &n)) % &n).modpow(&b, &n);
-        let srv_k = Sha512::digest(biguint_to_pad384(&s_srv));
+        let srv_k = mock_srp_server_k(v, &b, 256, pad_a, &pad_b);
 
         let mut hm2 = Sha512::new();
         hm2.update(pad_a);
@@ -2340,19 +2629,8 @@ mod tests {
         use crate::airplay2::tlv8::TLV_ERR_AUTHENTICATION;
 
         let pin = "2468";
-        let n = srp_modulus_n();
-        let g = srp_generator_g();
-        let k = srp_multiplier_k();
         let salt = [0x22u8; 16];
-        let ip_hash = Sha512::digest(format!("{SRP_USERNAME}:{pin}").as_bytes());
-        let mut hx = Sha512::new();
-        hx.update(salt);
-        hx.update(ip_hash);
-        let x = BigUint::from_bytes_be(&hx.finalize());
-        let v = g.modpow(&x, &n);
-        let b = BigUint::from_bytes_be(&[0x66u8; 32]);
-        let server_b = ((&k * &v) + g.modpow(&b, &n)) % &n;
-        let pad_b = biguint_to_pad384(&server_b);
+        let (v, b, pad_b) = mock_srp_server_b(pin, &salt, &[0x66u8; 32]);
 
         // 1) M4 TLV_ERR_AUTHENTICATION transitions state to Failed
         let mut rng_m4 = DeterministicRng::new(0xAAAA_BBBB_CCCC_DDDD);
@@ -2401,12 +2679,7 @@ mod tests {
         let pad_a = m3_tlv.get(&TLV_PUBLIC_KEY).expect("m3 public key");
         let client_m1 = m3_tlv.get(&TLV_PROOF).expect("m3 proof");
 
-        let mut hu = Sha512::new();
-        hu.update(pad_a);
-        hu.update(pad_b);
-        let u = BigUint::from_bytes_be(&hu.finalize());
-        let s_srv = ((BigUint::from_bytes_be(pad_a) * v.modpow(&u, &n)) % &n).modpow(&b, &n);
-        let srv_k = Sha512::digest(biguint_to_pad384(&s_srv));
+        let srv_k = mock_srp_server_k(v, &b, 256, pad_a, &pad_b);
 
         let mut hm2 = Sha512::new();
         hm2.update(pad_a);
@@ -2602,7 +2875,7 @@ mod tests {
             srp.step(&[0x11u8; 16], &RFC5054_3072_PRIME_BYTES),
             Err(CoreError::PairingFailed(_))
         ));
-        let n_plus_one = (&srp_modulus_n() + BigUint::from(1u8)).to_bytes_be();
+        let n_plus_one = u3072_to_pad384(&srp_modulus_n().wrapping_add(&U3072::ONE));
         assert!(matches!(
             srp.step(&[0x11u8; 16], &n_plus_one),
             Err(CoreError::PairingFailed(_))
@@ -2784,5 +3057,125 @@ mod tests {
         assert_eq!(file_mode, 0o600, "vault file must be 0o600");
 
         fs::remove_dir_all(&base).expect("clean up nested test dir");
+    }
+
+    #[test]
+    fn test_credential_vault_hardening_limits_symlinks_modes_remove_and_no_cwd_fallback() {
+        let base = std::env::temp_dir().join(format!(
+            "throwbeam-vault-hardening-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).expect("create temp test dir");
+
+        // 1. Empty path fails closed (never reads/writes CWD `.throwbeam-credentials.json`).
+        assert!(matches!(
+            CredentialVault::load(Path::new("")),
+            Err(CoreError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            CredentialVault::default().save(Path::new("")),
+            Err(CoreError::InvalidArgument(_))
+        ));
+
+        // 2. Oversized (> 256 KiB) vault file is rejected before JSON parsing.
+        let huge_path = base.join("huge.json");
+        fs::write(&huge_path, vec![b' '; MAX_CREDENTIAL_VAULT_BYTES + 1]).expect("write huge");
+        assert!(matches!(
+            CredentialVault::load(&huge_path),
+            Err(CoreError::InvalidArgument(_))
+        ));
+
+        // 3. Symlink rejection on both load() and save(), plus loose mode detection & tightening.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+
+            let target_path = base.join("real.json");
+            let mut vault = CredentialVault::default();
+            vault.put(
+                DeviceCredential {
+                    device_id: "02:11:22:33:44:55".to_string(),
+                    device_name: "Bedroom TV".to_string(),
+                    client_uuid: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_string(),
+                    client_ltsk_hex: "aa".repeat(32),
+                    client_ltpk_hex: "bb".repeat(32),
+                    device_ltpk_hex: "cc".repeat(32),
+                    paired_at_unix: 1_760_000_000,
+                },
+                Some("192.168.1.50:7000"),
+            );
+            vault.save(&target_path).expect("save real vault");
+
+            let link_path = base.join("link.json");
+            symlink(&target_path, &link_path).expect("create symlink");
+            assert!(matches!(
+                CredentialVault::load(&link_path),
+                Err(CoreError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                vault.save(&link_path),
+                Err(CoreError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                CredentialVault::has_loose_permissions(&link_path),
+                Err(CoreError::InvalidArgument(_))
+            ));
+
+            // Widen mode to 0o644 -> has_loose_permissions() detects it and load() tightens back to 0o600.
+            fs::set_permissions(&target_path, fs::Permissions::from_mode(0o644))
+                .expect("widen to 0644");
+            assert!(CredentialVault::has_loose_permissions(&target_path).expect("check loose mode"));
+            let loaded = CredentialVault::load(&target_path).expect("load and tighten");
+            assert!(!CredentialVault::has_loose_permissions(&target_path).expect("recheck"));
+            assert_eq!(
+                fs::metadata(&target_path)
+                    .expect("meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+
+            // 4. remove_device removes both canonical MAC entry and ip:port alias entry!
+            let mut mutable = loaded;
+            assert!(mutable.get("02:11:22:33:44:55").is_some());
+            assert!(mutable.get("192.168.1.50:7000").is_some());
+            assert!(mutable.remove_device("192.168.1.50:7000"));
+            assert!(mutable.is_empty());
+            assert!(!mutable.remove_device("02:11:22:33:44:55"));
+        }
+
+        fs::remove_dir_all(&base).expect("clean up hardening test dir");
+    }
+
+    #[test]
+    fn test_srp_constant_time_proof_and_known_homekit_vector() {
+        let pin = "3939";
+        let salt = [0xABu8; 16];
+        let priv_a = [0x37u8; 32];
+        let priv_b = [0x73u8; 32];
+        let (v, b, pad_b) = mock_srp_server_b(pin, &salt, &priv_b);
+
+        let mut client = SrpClient::with_private_key(pin, &priv_a).expect("srp client");
+        let pad_a = client.public_key_a();
+        let m1 = client.step(&salt, &pad_b).expect("step");
+        let srv_k = mock_srp_server_k(v, &b, 256, &pad_a, &pad_b);
+        assert_eq!(client.session_key().expect("session key"), &srv_k);
+
+        let mut hm2 = Sha512::new();
+        hm2.update(pad_a);
+        hm2.update(m1);
+        hm2.update(srv_k);
+        let mut expected_m2 = [0u8; 64];
+        expected_m2.copy_from_slice(&hm2.finalize());
+        assert!(client.verify_server_proof(&expected_m2));
+        assert!(!client.verify_server_proof(&expected_m2[..63]));
+        let mut flipped = expected_m2;
+        flipped[63] ^= 0x01;
+        assert!(!client.verify_server_proof(&flipped));
     }
 }

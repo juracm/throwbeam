@@ -2187,6 +2187,422 @@ impl Locale {
             Self::Ja => "オフ",
         }
     }
+
+    // ========================================================================
+    // v0.3.0 Security Posture, Preferences Drawer, Forget Receiver,
+    // Lock-Screen Guard, MPRIS Now Playing & Non-LAN Direct-IP Guard
+    // ========================================================================
+
+    pub const fn diag_security(self) -> &'static str {
+        match self {
+            Self::En => "Security",
+            Self::Es => "Seguridad",
+            Self::Fr => "Sécurité",
+            Self::De => "Sicherheit",
+            Self::Pt => "Segurança",
+            Self::It => "Sicurezza",
+            Self::Zh => "安全性",
+            Self::Ja => "セキュリティ",
+        }
+    }
+
+    pub const fn auth_badge_verified(self) -> &'static str {
+        match self {
+            Self::En => "Verified",
+            Self::Es => "Verificado",
+            Self::Fr => "Vérifié",
+            Self::De => "Verifiziert",
+            Self::Pt => "Verificado",
+            Self::It => "Verificato",
+            Self::Zh => "已验证",
+            Self::Ja => "検証済み",
+        }
+    }
+
+    pub const fn auth_badge_unverified(self) -> &'static str {
+        match self {
+            Self::En => "Unverified",
+            Self::Es => "Sin verificar",
+            Self::Fr => "Non vérifié",
+            Self::De => "Ungeprüft",
+            Self::Pt => "Não verificado",
+            Self::It => "Non verificato",
+            Self::Zh => "未验证",
+            Self::Ja => "未検証",
+        }
+    }
+
+    pub const fn diag_auth_verified_detail(self) -> &'static str {
+        match self {
+            Self::En => "Paired Ed25519",
+            Self::Es => "Vinculado Ed25519",
+            Self::Fr => "Jumelé Ed25519",
+            Self::De => "Gekoppelt Ed25519",
+            Self::Pt => "Pareado Ed25519",
+            Self::It => "Abbinato Ed25519",
+            Self::Zh => "已配对 Ed25519",
+            Self::Ja => "ペア済み Ed25519",
+        }
+    }
+
+    pub const fn diag_auth_transient_detail(self) -> &'static str {
+        match self {
+            Self::En => "Transient PIN 3939",
+            Self::Es => "PIN temporal 3939",
+            Self::Fr => "PIN temporaire 3939",
+            Self::De => "Temporäre PIN 3939",
+            Self::Pt => "PIN temporário 3939",
+            Self::It => "PIN temporaneo 3939",
+            Self::Zh => "临时 PIN 3939",
+            Self::Ja => "一時 PIN 3939",
+        }
+    }
+
+    pub const fn identity_mismatch_title(self) -> &'static str {
+        match self {
+            Self::En => "Receiver Identity Changed",
+            Self::Es => "Identidad del receptor cambiada",
+            Self::Fr => "Identité du récepteur modifiée",
+            Self::De => "Empfängeridentität geändert",
+            Self::Pt => "Identidade do receptor alterada",
+            Self::It => "Identità ricevitore cambiata",
+            Self::Zh => "接收端身份已变更",
+            Self::Ja => "受信機の識別情報が変更されました",
+        }
+    }
+
+    pub fn identity_mismatch_warning(self, device_name: &str) -> String {
+        match self {
+            Self::En => format!(
+                "Stored identity for {device_name} could not be verified. Forget this receiver and re-pair only if you reset it."
+            ),
+            Self::Es => format!(
+                "No se pudo verificar la identidad guardada de {device_name}. Olvida este receptor y vuelve a vincularlo solo si lo restableciste."
+            ),
+            Self::Fr => format!(
+                "Impossible de vérifier l’identité enregistrée de {device_name}. Oubliez ce récepteur et jumelez-le à nouveau uniquement si vous l’avez réinitialisé."
+            ),
+            Self::De => format!(
+                "Gespeicherte Identität von {device_name} konnte nicht geprüft werden. Nur vergessen und neu koppeln, wenn das Gerät zurückgesetzt wurde."
+            ),
+            Self::Pt => format!(
+                "Não foi possível verificar a identidade salva de {device_name}. Esqueça este receptor e pareie novamente apenas se você o redefiniu."
+            ),
+            Self::It => format!(
+                "Impossibile verificare l’identità salvata di {device_name}. Dimentica il ricevitore e abbinalo di nuovo solo se lo hai ripristinato."
+            ),
+            Self::Zh => format!(
+                "无法验证 {device_name} 的已保存身份。仅当您已重置该设备时，才忘记并重新配对。"
+            ),
+            Self::Ja => format!(
+                "{device_name} の保存済み識別情報を検証できませんでした。機器をリセットした場合のみ登録を削除して再ペアリングしてください。"
+            ),
+        }
+    }
+
+    pub const fn forget_receiver(self) -> &'static str {
+        match self {
+            Self::En => "Forget Receiver",
+            Self::Es => "Olvidar receptor",
+            Self::Fr => "Oublier le récepteur",
+            Self::De => "Empfänger vergessen",
+            Self::Pt => "Esquecer receptor",
+            Self::It => "Dimentica ricevitore",
+            Self::Zh => "忘记接收端",
+            Self::Ja => "受信機を削除",
+        }
+    }
+
+    pub const fn forget_receiver_short(self) -> &'static str {
+        match self {
+            Self::En => "Forget",
+            Self::Es => "Olvidar",
+            Self::Fr => "Oublier",
+            Self::De => "Vergessen",
+            Self::Pt => "Esquecer",
+            Self::It => "Dimentica",
+            Self::Zh => "忘记",
+            Self::Ja => "削除",
+        }
+    }
+
+    pub const fn paired_receivers_section(self) -> &'static str {
+        match self {
+            Self::En => "Paired Receivers",
+            Self::Es => "Receptores vinculados",
+            Self::Fr => "Récepteurs jumelés",
+            Self::De => "Gekoppelte Empfänger",
+            Self::Pt => "Receptores pareados",
+            Self::It => "Ricevitori abbinati",
+            Self::Zh => "已配对接收端",
+            Self::Ja => "ペア済み受信機",
+        }
+    }
+
+    pub fn status_receiver_forgotten(self, device_name: &str) -> String {
+        match self {
+            Self::En => format!("Forgot saved pairing for {device_name}"),
+            Self::Es => format!("Se olvidó la vinculación de {device_name}"),
+            Self::Fr => format!("Jumelage oublié pour {device_name}"),
+            Self::De => format!("Kopplung für {device_name} entfernt"),
+            Self::Pt => format!("Pareamento removido de {device_name}"),
+            Self::It => format!("Abbinamento rimosso per {device_name}"),
+            Self::Zh => format!("已清除 {device_name} 的配对信息"),
+            Self::Ja => format!("{device_name} のペアリングを削除しました"),
+        }
+    }
+
+    pub fn status_receiver_forget_failed(self, device_name: &str) -> String {
+        match self {
+            Self::En => format!("Could not forget {device_name} — check credential storage"),
+            Self::Es => format!("No se pudo olvidar {device_name}; revisa el almacén"),
+            Self::Fr => format!("Impossible d’oublier {device_name} — vérifiez le coffre"),
+            Self::De => format!("Kopplung für {device_name} konnte nicht entfernt werden"),
+            Self::Pt => format!("Não foi possível esquecer {device_name}"),
+            Self::It => format!("Impossibile dimenticare {device_name}"),
+            Self::Zh => format!("无法清除 {device_name} 的配对信息 — 请检查凭据存储"),
+            Self::Ja => format!("{device_name} のペアリング削除に失敗しました"),
+        }
+    }
+
+    pub const fn pref_require_verified_pairing(self) -> &'static str {
+        match self {
+            Self::En => "Require Verified Pairing",
+            Self::Es => "Exigir vinculación verificada",
+            Self::Fr => "Exiger un jumelage vérifié",
+            Self::De => "Verifizierte Kopplung erzwingen",
+            Self::Pt => "Exigir pareamento verificado",
+            Self::It => "Richiedi abbinamento verificato",
+            Self::Zh => "要求已验证配对",
+            Self::Ja => "検証済みペアリングを必須にする",
+        }
+    }
+
+    pub const fn pref_require_verified_pairing_hint(self) -> &'static str {
+        match self {
+            Self::En => "Block unverified PIN 3939 sessions",
+            Self::Es => "Bloquea sesiones PIN 3939 sin verificar",
+            Self::Fr => "Bloque les sessions PIN 3939 non vérifiées",
+            Self::De => "Blockiert ungeprüfte PIN-3939-Sitzungen",
+            Self::Pt => "Bloqueia sessões PIN 3939 sem verificação",
+            Self::It => "Blocca sessioni PIN 3939 non verificate",
+            Self::Zh => "阻止未验证的临时 PIN 3939 会话",
+            Self::Ja => "未検証の一時 PIN 3939 セッションを禁止",
+        }
+    }
+
+    pub const fn pref_stop_mirror_on_lock(self) -> &'static str {
+        match self {
+            Self::En => "Stop Mirror on Lock",
+            Self::Es => "Detener al bloquear pantalla",
+            Self::Fr => "Arrêter au verrouillage",
+            Self::De => "Bei Sperrbildschirm stoppen",
+            Self::Pt => "Parar ao bloquear a tela",
+            Self::It => "Interrompi al blocco schermo",
+            Self::Zh => "锁屏时停止镜像",
+            Self::Ja => "画面ロック時にミラーリング停止",
+        }
+    }
+
+    pub const fn pref_stop_mirror_on_lock_hint(self) -> &'static str {
+        match self {
+            Self::En => "End video casting when screen locks",
+            Self::Es => "Finaliza el video al bloquear la sesión",
+            Self::Fr => "Coupe la vidéo au verrouillage d’écran",
+            Self::De => "Beendet Videostream bei Bildschirmsperre",
+            Self::Pt => "Encerra o vídeo quando a tela bloquear",
+            Self::It => "Ferma il video quando lo schermo si blocca",
+            Self::Zh => "屏幕锁定时自动停止视频投屏",
+            Self::Ja => "画面ロック時に映像キャストを終了",
+        }
+    }
+
+    pub const fn pref_keep_awake(self) -> &'static str {
+        match self {
+            Self::En => "Keep Awake While Casting",
+            Self::Es => "Mantener activo al transmitir",
+            Self::Fr => "Empêcher la veille en diffusion",
+            Self::De => "Beim Übertragen wach bleiben",
+            Self::Pt => "Manter ativo ao transmitir",
+            Self::It => "Mantieni attivo durante il cast",
+            Self::Zh => "投屏时防止休眠",
+            Self::Ja => "キャスト中はスリープを抑止",
+        }
+    }
+
+    pub const fn pref_keep_awake_hint(self) -> &'static str {
+        match self {
+            Self::En => "Prevent idle sleep during video casting",
+            Self::Es => "Evita la suspensión durante el video",
+            Self::Fr => "Évite la mise en veille pendant la vidéo",
+            Self::De => "Verhindert Ruhezustand beim Videostream",
+            Self::Pt => "Evita suspensão durante o envio de vídeo",
+            Self::It => "Impedisce la sospensione durante il video",
+            Self::Zh => "视频投屏期间阻止系统空闲休眠",
+            Self::Ja => "映像キャスト中のスリープを防止",
+        }
+    }
+
+    pub const fn pref_share_now_playing(self) -> &'static str {
+        match self {
+            Self::En => "Share Now Playing",
+            Self::Es => "Compartir reproducción actual",
+            Self::Fr => "Partager la lecture en cours",
+            Self::De => "Aktuellen Titel teilen",
+            Self::Pt => "Compartilhar reprodução atual",
+            Self::It => "Condividi in riproduzione",
+            Self::Zh => "共享正在播放",
+            Self::Ja => "再生中の曲情報を共有",
+        }
+    }
+
+    pub const fn pref_share_now_playing_hint(self) -> &'static str {
+        match self {
+            Self::En => "Send track info & cover art in Audio mode",
+            Self::Es => "Envía título y carátula en modo Audio",
+            Self::Fr => "Envoie titre et pochette en mode Audio",
+            Self::De => "Sendet Titel & Cover im Audiomodus",
+            Self::Pt => "Envia faixa e capa no modo Áudio",
+            Self::It => "Invia brano e copertina in modalità Audio",
+            Self::Zh => "音频模式下发送曲目信息与封面",
+            Self::Ja => "オーディオモードで曲名とアートワークを送信",
+        }
+    }
+
+    pub const fn status_stopped_screen_lock(self) -> &'static str {
+        match self {
+            Self::En => "Video stopped because screen was locked",
+            Self::Es => "Video detenido al bloquear la pantalla",
+            Self::Fr => "Vidéo arrêtée suite au verrouillage",
+            Self::De => "Video bei Bildschirmsperre gestoppt",
+            Self::Pt => "Vídeo parado ao bloquear a tela",
+            Self::It => "Video interrotto al blocco schermo",
+            Self::Zh => "屏幕已锁定，视频投屏已停止",
+            Self::Ja => "画面ロックのため映像キャストを停止しました",
+        }
+    }
+
+    pub const fn direct_ip_allow_non_lan(self) -> &'static str {
+        match self {
+            Self::En => "Allow non-LAN IP",
+            Self::Es => "Permitir IP fuera de la LAN",
+            Self::Fr => "Autoriser une IP hors LAN",
+            Self::De => "Nicht-LAN-IP erlauben",
+            Self::Pt => "Permitir IP fora da LAN",
+            Self::It => "Consenti IP fuori LAN",
+            Self::Zh => "允许非局域网 IP",
+            Self::Ja => "LAN 外の IP を許可",
+        }
+    }
+
+    pub const fn direct_ip_non_lan_warning(self) -> &'static str {
+        match self {
+            Self::En => {
+                "This address is outside your local network. Confirm to probe a non-LAN IP."
+            }
+            Self::Es => {
+                "Esta dirección está fuera de tu red local. Confirma para conectar a una IP externa."
+            }
+            Self::Fr => {
+                "Cette adresse est hors de votre réseau local. Confirmez pour joindre une IP externe."
+            }
+            Self::De => {
+                "Diese Adresse liegt außerhalb des lokalen Netzes. Bestätigen für externe IP."
+            }
+            Self::Pt => {
+                "Este endereço está fora da rede local. Confirme para consultar um IP externo."
+            }
+            Self::It => {
+                "Questo indirizzo è fuori dalla rete locale. Conferma per contattare un IP esterno."
+            }
+            Self::Zh => "此地址位于本地局域网之外。请确认以允许连接非局域网 IP。",
+            Self::Ja => {
+                "このアドレスはローカルネットワーク外です。LAN 外の IP への接続を許可するには確認してください。"
+            }
+        }
+    }
+
+    pub const fn direct_ip_error_cloud_metadata(self) -> &'static str {
+        match self {
+            Self::En => "Blocked: cloud metadata addresses (169.254.169.254) are not allowed.",
+            Self::Es => {
+                "Bloqueado: no se permiten direcciones de metadatos en la nube (169.254.169.254)."
+            }
+            Self::Fr => {
+                "Bloqué : les adresses de métadonnées cloud (169.254.169.254) sont interdites."
+            }
+            Self::De => {
+                "Blockiert: Cloud-Metadatenadressen (169.254.169.254) sind unzulässig."
+            }
+            Self::Pt => {
+                "Bloqueado: endereços de metadados na nuvem (169.254.169.254) não são permitidos."
+            }
+            Self::It => {
+                "Bloccato: gli indirizzi di metadati cloud (169.254.169.254) non sono consentiti."
+            }
+            Self::Zh => "已拦截：不允许访问云元数据地址 (169.254.169.254)。",
+            Self::Ja => {
+                "ブロックされました：クラウドメタデータアドレス (169.254.169.254) は許可されていません。"
+            }
+        }
+    }
+
+    pub const fn direct_ip_error_invalid_scope(self) -> &'static str {
+        match self {
+            Self::En => "Blocked: unspecified, multicast, or broadcast addresses are not allowed.",
+            Self::Es => {
+                "Bloqueado: no se permiten direcciones sin especificar, multicast o broadcast."
+            }
+            Self::Fr => {
+                "Bloqué : adresses non spécifiées, multicast ou broadcast interdites."
+            }
+            Self::De => {
+                "Blockiert: nicht angegebene, Multicast- oder Broadcast-Adressen sind unzulässig."
+            }
+            Self::Pt => {
+                "Bloqueado: endereços não especificados, multicast ou broadcast não são permitidos."
+            }
+            Self::It => {
+                "Bloccato: indirizzi non specificati, multicast o broadcast non consentiti."
+            }
+            Self::Zh => "已拦截：不允许未指定地址、组播地址或广播地址。",
+            Self::Ja => {
+                "ブロックされました：未指定・マルチキャスト・ブロードキャストアドレスは許可されていません。"
+            }
+        }
+    }
+
+    pub const fn direct_ip_error_non_lan_confirm_required(self) -> &'static str {
+        match self {
+            Self::En => "Enable \"Allow non-LAN IP\" to connect outside your local network.",
+            Self::Es => "Activa «Permitir IP fuera de la LAN» para conectar fuera de tu red local.",
+            Self::Fr => {
+                "Activez « Autoriser une IP hors LAN » pour vous connecter hors réseau local."
+            }
+            Self::De => {
+                "Aktiviere „Nicht-LAN-IP erlauben“, um außerhalb des lokalen Netzes zu verbinden."
+            }
+            Self::Pt => "Ative «Permitir IP fora da LAN» para conectar fora da sua rede local.",
+            Self::It => "Attiva «Consenti IP fuori LAN» per connetterti fuori dalla rete locale.",
+            Self::Zh => "请先启用“允许非局域网 IP”，再连接局域网外地址。",
+            Self::Ja => {
+                "ローカルネットワーク外へ接続するには「LAN 外の IP を許可」を有効にしてください。"
+            }
+        }
+    }
+
+    pub const fn now_playing_label(self) -> &'static str {
+        match self {
+            Self::En => "Now Playing",
+            Self::Es => "En reproducción",
+            Self::Fr => "Lecture en cours",
+            Self::De => "Aktueller Titel",
+            Self::Pt => "Tocando agora",
+            Self::It => "In riproduzione",
+            Self::Zh => "正在播放",
+            Self::Ja => "再生中",
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2736,6 +3152,99 @@ mod tests {
                 ("start_at_login_hint", loc.start_at_login_hint().to_string()),
                 ("autostart_on", loc.autostart_on().to_string()),
                 ("autostart_off", loc.autostart_off().to_string()),
+                ("diag_security", loc.diag_security().to_string()),
+                ("auth_badge_verified", loc.auth_badge_verified().to_string()),
+                (
+                    "auth_badge_unverified",
+                    loc.auth_badge_unverified().to_string(),
+                ),
+                (
+                    "diag_auth_verified_detail",
+                    loc.diag_auth_verified_detail().to_string(),
+                ),
+                (
+                    "diag_auth_transient_detail",
+                    loc.diag_auth_transient_detail().to_string(),
+                ),
+                (
+                    "identity_mismatch_title",
+                    loc.identity_mismatch_title().to_string(),
+                ),
+                (
+                    "identity_mismatch_warning",
+                    loc.identity_mismatch_warning("Living Room"),
+                ),
+                ("forget_receiver", loc.forget_receiver().to_string()),
+                (
+                    "forget_receiver_short",
+                    loc.forget_receiver_short().to_string(),
+                ),
+                (
+                    "paired_receivers_section",
+                    loc.paired_receivers_section().to_string(),
+                ),
+                (
+                    "status_receiver_forgotten",
+                    loc.status_receiver_forgotten("Living Room"),
+                ),
+                (
+                    "status_receiver_forget_failed",
+                    loc.status_receiver_forget_failed("Living Room"),
+                ),
+                (
+                    "pref_require_verified_pairing",
+                    loc.pref_require_verified_pairing().to_string(),
+                ),
+                (
+                    "pref_require_verified_pairing_hint",
+                    loc.pref_require_verified_pairing_hint().to_string(),
+                ),
+                (
+                    "pref_stop_mirror_on_lock",
+                    loc.pref_stop_mirror_on_lock().to_string(),
+                ),
+                (
+                    "pref_stop_mirror_on_lock_hint",
+                    loc.pref_stop_mirror_on_lock_hint().to_string(),
+                ),
+                ("pref_keep_awake", loc.pref_keep_awake().to_string()),
+                (
+                    "pref_keep_awake_hint",
+                    loc.pref_keep_awake_hint().to_string(),
+                ),
+                (
+                    "pref_share_now_playing",
+                    loc.pref_share_now_playing().to_string(),
+                ),
+                (
+                    "pref_share_now_playing_hint",
+                    loc.pref_share_now_playing_hint().to_string(),
+                ),
+                (
+                    "status_stopped_screen_lock",
+                    loc.status_stopped_screen_lock().to_string(),
+                ),
+                (
+                    "direct_ip_allow_non_lan",
+                    loc.direct_ip_allow_non_lan().to_string(),
+                ),
+                (
+                    "direct_ip_non_lan_warning",
+                    loc.direct_ip_non_lan_warning().to_string(),
+                ),
+                (
+                    "direct_ip_error_cloud_metadata",
+                    loc.direct_ip_error_cloud_metadata().to_string(),
+                ),
+                (
+                    "direct_ip_error_invalid_scope",
+                    loc.direct_ip_error_invalid_scope().to_string(),
+                ),
+                (
+                    "direct_ip_error_non_lan_confirm_required",
+                    loc.direct_ip_error_non_lan_confirm_required().to_string(),
+                ),
+                ("now_playing_label", loc.now_playing_label().to_string()),
             ];
 
             for mode in CaptureModeChoice::ALL {
@@ -3000,6 +3509,105 @@ mod tests {
                 "start_at_login_hint too wide for 408 px Control Sheet in {loc:?}: {}",
                 loc.start_at_login_hint()
             );
+        }
+    }
+
+    #[test]
+    fn test_v03_security_privacy_mpris_and_direct_ip_translations() {
+        for &loc in Locale::all() {
+            assert_ne!(
+                loc.auth_badge_verified(),
+                loc.auth_badge_unverified(),
+                "verified/unverified badges must differ in {loc:?}"
+            );
+            assert!(
+                loc.auth_badge_verified().chars().count() <= 16,
+                "auth_badge_verified too wide in {loc:?}: {}",
+                loc.auth_badge_verified()
+            );
+            assert!(
+                loc.auth_badge_unverified().chars().count() <= 16,
+                "auth_badge_unverified too wide in {loc:?}: {}",
+                loc.auth_badge_unverified()
+            );
+            assert!(
+                loc.forget_receiver_short().chars().count() <= 12,
+                "forget_receiver_short too wide in {loc:?}: {}",
+                loc.forget_receiver_short()
+            );
+            assert!(
+                loc.identity_mismatch_warning("Living Room")
+                    .contains("Living Room"),
+                "identity_mismatch_warning must include device name in {loc:?}"
+            );
+            assert!(
+                loc.status_receiver_forgotten("Living Room")
+                    .contains("Living Room"),
+                "status_receiver_forgotten must include device name in {loc:?}"
+            );
+            assert!(
+                loc.status_receiver_forget_failed("Living Room")
+                    .contains("Living Room"),
+                "status_receiver_forget_failed must include device name in {loc:?}"
+            );
+            assert_ne!(
+                loc.status_receiver_forgotten("Living Room"),
+                loc.status_receiver_forget_failed("Living Room"),
+                "forgotten and forget-failed notices must differ in {loc:?}"
+            );
+            assert!(
+                loc.direct_ip_error_cloud_metadata()
+                    .contains("169.254.169.254"),
+                "cloud metadata rejection must mention 169.254.169.254 in {loc:?}"
+            );
+
+            if loc != Locale::En {
+                assert_ne!(loc.diag_security(), Locale::En.diag_security());
+                assert_ne!(loc.auth_badge_verified(), Locale::En.auth_badge_verified());
+                assert_ne!(
+                    loc.auth_badge_unverified(),
+                    Locale::En.auth_badge_unverified()
+                );
+                assert_ne!(
+                    loc.identity_mismatch_title(),
+                    Locale::En.identity_mismatch_title()
+                );
+                assert_ne!(loc.forget_receiver(), Locale::En.forget_receiver());
+                assert_ne!(
+                    loc.paired_receivers_section(),
+                    Locale::En.paired_receivers_section()
+                );
+                assert_ne!(
+                    loc.pref_require_verified_pairing(),
+                    Locale::En.pref_require_verified_pairing()
+                );
+                assert_ne!(
+                    loc.pref_stop_mirror_on_lock(),
+                    Locale::En.pref_stop_mirror_on_lock()
+                );
+                assert_ne!(loc.pref_keep_awake(), Locale::En.pref_keep_awake());
+                assert_ne!(
+                    loc.pref_share_now_playing(),
+                    Locale::En.pref_share_now_playing()
+                );
+                assert_ne!(
+                    loc.status_stopped_screen_lock(),
+                    Locale::En.status_stopped_screen_lock()
+                );
+                assert_ne!(
+                    loc.direct_ip_allow_non_lan(),
+                    Locale::En.direct_ip_allow_non_lan()
+                );
+                assert_ne!(
+                    loc.direct_ip_error_cloud_metadata(),
+                    Locale::En.direct_ip_error_cloud_metadata()
+                );
+                assert_ne!(
+                    loc.direct_ip_error_invalid_scope(),
+                    Locale::En.direct_ip_error_invalid_scope()
+                );
+                assert_ne!(loc.now_playing_label(), Locale::En.now_playing_label());
+            }
         }
     }
 }

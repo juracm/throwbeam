@@ -2,28 +2,33 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::collections::HashSet;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use throwbeam_core::airplay2::{
-    can_fallback_to_ntp, recommended_auth_strategy, SessionStreamMode, TimingFallbackReason,
-    TimingProtocol,
+    can_fallback_to_ntp, recommended_auth_strategy_with_policy, SessionStreamMode,
+    TimingFallbackReason, TimingProtocol,
 };
 use throwbeam_core::{
     best_effort_teardown, can_fallback_to_ptp, consume_notify_permit, is_handshake_timeout_error,
-    probe_direct_ip_async, AdaptiveBitrateController, AdaptiveBitrateSample, AdaptiveBitrateState,
-    AirPlay2Auth, AirPlay2Session, AirPlay2SessionConfig, AudioFormat, AudioFrame,
-    AudioIsolationTarget, CaptureTargetMode, ClientStepWake, CongestionLevel, CoreError,
-    CredentialVault, DeviceCredential, DiscoveredDevice, FramePoolRingBuffer, HandshakeBudget,
-    HandshakeTimeouts, MirrorCipherMode, OsRng, ProtocolInput, RealtimeAudioFormat, SansIoProtocol,
-    SessionEvent, SinkTransportStats, StreamQualityPreset, TimingMode, TimingProtocolPreference,
-    TokioAirPlay2Client, ZeroCopyRingBuffer, CANCEL_CONNECTING_TEARDOWN_TIMEOUT,
+    is_identity_verification_mismatch_error, probe_direct_ip_async, sanitize_dmap_string,
+    AdaptiveBitrateController, AdaptiveBitrateSample, AdaptiveBitrateState, AirPlay2Auth,
+    AirPlay2Session, AirPlay2SessionConfig, AudioFormat, AudioFrame, AudioIsolationTarget,
+    CaptureTargetMode, ClientStepWake, CongestionLevel, CoreError, CredentialVault,
+    DeviceCredential, DiscoveredDevice, FramePoolRingBuffer, HandshakeBudget, HandshakeTimeouts,
+    MirrorCipherMode, NowPlayingMetadata, OsRng, ProtocolInput, RealtimeAudioFormat,
+    SansIoProtocol, SessionAuthMode, SessionEvent, SinkTransportStats, StreamQualityPreset,
+    TimingMode, TimingProtocolPreference, TokioAirPlay2Client, ZeroCopyRingBuffer,
+    CANCEL_CONNECTING_TEARDOWN_TIMEOUT, MIME_IMAGE_PNG,
 };
 use throwbeam_linux::pw_audio::{PipeWireAudioCapture, StandaloneAudioCaptureConfig};
 use throwbeam_linux::{
     EncoderPreference, EngineTelemetry, EngineTelemetrySnapshot, LinuxCastPipeline,
-    LinuxCastPipelineConfig, LinuxCodecBackend, MonotonicClockBase, WifiLinkMetrics,
+    LinuxCastPipelineConfig, LinuxCodecBackend, MonotonicClockBase, MprisWatcher, NowPlayingUpdate,
+    ScreenLockEvent, ScreenLockMonitor, SessionInhibitGuard, WifiLinkMetrics,
+    DEFAULT_INHIBIT_REASON,
 };
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
@@ -40,6 +45,23 @@ pub enum SessionPhase {
     Streaming,
     Stopping,
     Error(String),
+}
+
+/// Structured, locale-friendly status notice emitted by session privacy/security guards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusNotice {
+    /// Video casting was automatically stopped because the desktop lock screen activated.
+    StoppedOnScreenLock,
+    /// Stored Ed25519 receiver identity failed `Pair-Verify` (silent downgrade refused).
+    IdentityMismatch {
+        device_id: String,
+        endpoint_alias: String,
+        device_name: String,
+    },
+    /// User explicitly removed stored credentials for a paired receiver.
+    ReceiverForgotten { device_name: String },
+    /// Removing stored credentials for a paired receiver failed (e.g., vault inaccessible).
+    ForgetReceiverFailed { device_name: String },
 }
 
 /// Snapshot of session metadata + lock-free telemetry polled at 4 Hz by the ThrowBeam Control Sheet.
@@ -59,6 +81,8 @@ pub struct InspectorSnapshot {
     pub backend: Option<LinuxCodecBackend>,
     pub encoder_label: String,
     pub video_cipher: Option<MirrorCipherMode>,
+    /// Active HAP authentication posture (`VerifiedEd25519` vs `TransientPin3939`).
+    pub auth_mode: Option<SessionAuthMode>,
     pub timing_mode: Option<TimingMode>,
     pub timing_protocol: Option<TimingProtocol>,
     pub timing_fallback_reason: Option<TimingFallbackReason>,
@@ -69,6 +93,10 @@ pub struct InspectorSnapshot {
     /// Active PipeWire global `node.id` of `throwbeam_virtual_sink` while streaming (`None` when idle).
     pub node_id: Option<u32>,
     pub audio_label: String,
+    /// Compact sanitized MPRIS "Now Playing" line (`Artist — Title`) during Audio-Only streaming.
+    pub now_playing_line: Option<String>,
+    /// Optional structured security/privacy notice (e.g. lock-screen stop or identity mismatch).
+    pub status_notice: Option<StatusNotice>,
     pub telemetry: EngineTelemetrySnapshot,
 }
 
@@ -89,6 +117,7 @@ impl Default for InspectorSnapshot {
             backend: None,
             encoder_label: "Standby".to_string(),
             video_cipher: None,
+            auth_mode: None,
             timing_mode: None,
             timing_protocol: None,
             timing_fallback_reason: None,
@@ -98,6 +127,8 @@ impl Default for InspectorSnapshot {
             audio_gain_boost: false,
             node_id: None,
             audio_label: "System Audio".to_string(),
+            now_playing_line: None,
+            status_notice: None,
             telemetry: EngineTelemetrySnapshot::default(),
         }
     }
@@ -107,6 +138,8 @@ impl Default for InspectorSnapshot {
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
     StatusChanged,
+    /// Emitted when stored pairing credentials were updated so UI/tray refresh paired receivers.
+    CredentialsChanged,
     /// Emitted when the active capture mode changes (e.g., auto-fallback from Single Window back
     /// to Mirror Display when the shared window is closed, or live tray/Studio mode switch).
     CaptureModeChanged(CaptureModeChoice),
@@ -127,6 +160,9 @@ enum LiveControlCommand {
     },
     QualityPreset(StreamQualityPreset),
     VolumeLinear(f32),
+    StopMirrorOnLock(bool),
+    InhibitSleep(bool),
+    ShareNowPlaying(bool),
 }
 
 /// Request to start a zero-copy cast session.
@@ -134,6 +170,22 @@ pub struct StartCastRequest {
     pub device: DiscoveredDevice,
     pub capture_mode: CaptureModeChoice,
     pub quality_preset: StreamQualityPreset,
+    pub require_verified_pairing: bool,
+    pub stop_mirror_on_screen_lock: bool,
+    pub inhibit_sleep_while_casting: bool,
+    pub share_now_playing: bool,
+}
+
+/// Formats a compact sanitized MPRIS Now Playing line (`"Artist — Title"`).
+pub fn format_now_playing_line(title: &str, artist: &str) -> Option<String> {
+    let clean_title = sanitize_dmap_string(title);
+    let clean_artist = sanitize_dmap_string(artist);
+    match (!clean_artist.is_empty(), !clean_title.is_empty()) {
+        (true, true) => Some(format!("{clean_artist} — {clean_title}")),
+        (false, true) => Some(clean_title),
+        (true, false) => Some(clean_artist),
+        (false, false) => None,
+    }
 }
 
 /// Per-session race-free cancellation token.
@@ -142,6 +194,7 @@ pub struct StartCastRequest {
 /// between loop steps can never be missed.
 pub(crate) struct SessionStop {
     flag: AtomicBool,
+    handoff_superseded: AtomicBool,
     notify: Notify,
 }
 
@@ -149,6 +202,7 @@ impl SessionStop {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             flag: AtomicBool::new(false),
+            handoff_superseded: AtomicBool::new(false),
             notify: Notify::new(),
         })
     }
@@ -158,8 +212,18 @@ impl SessionStop {
         self.notify.notify_waiters();
     }
 
+    pub(crate) fn trigger_same_device_handoff(&self) {
+        self.handoff_superseded.store(true, Ordering::Release);
+        self.flag.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
     pub(crate) fn is_stopped(&self) -> bool {
         self.flag.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_same_device_handoff(&self) -> bool {
+        self.handoff_superseded.load(Ordering::Acquire)
     }
 
     pub(crate) async fn wait(&self) {
@@ -202,6 +266,25 @@ fn is_user_portal_cancel(err: &CoreError) -> bool {
 
 const NO_SINK_NODE_ID: u32 = u32::MAX;
 const MAX_CACHED_PTP_FALLBACK_DEVICES: usize = 64;
+/// Bounded wait in `start_session()` for the outgoing task to finish RTSP `TEARDOWN` and
+/// PipeWire `pw_audio.stop()` (`throwbeam_virtual_sink` destruction + default-sink restoration)
+/// before the incoming session creates its virtual sink or connects TCP.
+const PREV_SESSION_DRAIN_TIMEOUT: Duration = Duration::from_millis(3000);
+/// Cooperative Dual `TEARDOWN` budget for normal Stop / Quit transitions.
+const NORMAL_TEARDOWN_TIMEOUT: Duration = Duration::from_millis(1200);
+/// Crisp Dual `TEARDOWN` budget when superseded by a same-device `AudioOnly <-> Video` handoff so
+/// `TEARDOWN` + `pw_audio.stop()` always fit cleanly inside [`PREV_SESSION_DRAIN_TIMEOUT`].
+const HANDOFF_TEARDOWN_TIMEOUT: Duration = Duration::from_millis(800);
+/// Short cancellable post-teardown settle pause on same-device handoffs so `tvOS` and PipeWire
+/// finish releasing the previous session before the new connection opens.
+const SAME_DEVICE_HANDOFF_SETTLE_DELAY: Duration = Duration::from_millis(300);
+/// Single-shot cancellable retry backoff when the first handshake attempt on a same-device
+/// handoff hits a transient post-teardown busy or transport-reset error (`453`, `455`, `5xx`,
+/// `ConnectionReset`, `ConnectionRefused`, `BrokenPipe`, or unexpected EOF).
+const SAME_DEVICE_HANDOFF_RETRY_BACKOFF: Duration = Duration::from_millis(450);
+/// Recency window for treating a just-torn-down session on the same `(ip, port)` as a same-device
+/// handoff even across rapid back-to-back clicks or immediate Stop -> reconnect sequences.
+const SAME_DEVICE_RECENT_TEARDOWN_WINDOW: Duration = Duration::from_millis(1500);
 
 struct SharedEngineState {
     current_session_id: AtomicU64,
@@ -217,9 +300,67 @@ struct SharedEngineState {
     /// fell back to PTP; subsequent retries start directly in `PtpOnly` to avoid re-triggering
     /// the ~30s tvOS firewalled NTP lockup.
     ptp_fallback_devices: Mutex<HashSet<String>>,
+    /// Active session `(session_id, (ip, port))` while a casting task is live.
+    active_endpoint: Mutex<Option<(u64, (IpAddr, u16))>>,
+    /// Most recent receiver `(ip, port)` that completed RTSP teardown and when it finished.
+    last_teardown_endpoint: Mutex<Option<((IpAddr, u16), tokio::time::Instant)>>,
+}
+
+struct ActiveEndpointGuard {
+    shared: Arc<SharedEngineState>,
+    session_id: u64,
+}
+
+impl ActiveEndpointGuard {
+    fn new(shared: Arc<SharedEngineState>, session_id: u64) -> Self {
+        Self { shared, session_id }
+    }
+}
+
+impl Drop for ActiveEndpointGuard {
+    fn drop(&mut self) {
+        self.shared.clear_active_endpoint_if(self.session_id);
+    }
 }
 
 impl SharedEngineState {
+    fn is_active_endpoint(&self, endpoint: (IpAddr, u16)) -> bool {
+        self.active_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|(_, ep)| ep == endpoint)
+    }
+
+    fn set_active_endpoint(&self, session_id: u64, endpoint: (IpAddr, u16)) {
+        *self
+            .active_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((session_id, endpoint));
+    }
+
+    fn clear_active_endpoint_if(&self, session_id: u64) {
+        let mut guard = self
+            .active_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_some_and(|(sid, _)| sid == session_id) {
+            *guard = None;
+        }
+    }
+
+    fn record_teardown_endpoint(&self, endpoint: (IpAddr, u16)) {
+        *self
+            .last_teardown_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((endpoint, tokio::time::Instant::now()));
+    }
+
+    fn had_recent_teardown(&self, endpoint: (IpAddr, u16), window: Duration) -> bool {
+        self.last_teardown_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|(ep, at)| ep == endpoint && at.elapsed() <= window)
+    }
     fn resolve_initial_timing_preference(
         &self,
         device: &DiscoveredDevice,
@@ -289,6 +430,7 @@ struct SessionMeta {
     backend: Option<LinuxCodecBackend>,
     encoder_label: String,
     video_cipher: Option<MirrorCipherMode>,
+    auth_mode: Option<SessionAuthMode>,
     timing_mode: Option<TimingMode>,
     timing_protocol: Option<TimingProtocol>,
     timing_fallback_reason: Option<TimingFallbackReason>,
@@ -298,6 +440,8 @@ struct SessionMeta {
     audio_gain_boost: bool,
     node_id: Option<u32>,
     audio_label: String,
+    now_playing_line: Option<String>,
+    status_notice: Option<StatusNotice>,
 }
 
 impl Default for SessionMeta {
@@ -312,6 +456,7 @@ impl Default for SessionMeta {
             backend: None,
             encoder_label: "Standby".to_string(),
             video_cipher: None,
+            auth_mode: None,
             timing_mode: None,
             timing_protocol: None,
             timing_fallback_reason: None,
@@ -321,14 +466,30 @@ impl Default for SessionMeta {
             audio_gain_boost: false,
             node_id: None,
             audio_label: "System Audio".to_string(),
+            now_playing_line: None,
+            status_notice: None,
         }
     }
+}
+
+/// Context passed to a spawned casting session task (shared between production `run_cast_session`
+/// and deterministic unit tests of `CastEngineController` handoff sequencing).
+struct StartSessionTaskCtx {
+    session_id: u64,
+    req: StartCastRequest,
+    shared: Arc<SharedEngineState>,
+    stop: Arc<SessionStop>,
+    pin_rx: mpsc::UnboundedReceiver<String>,
+    ctrl_rx: mpsc::UnboundedReceiver<LiveControlCommand>,
+    event_tx: mpsc::UnboundedSender<EngineEvent>,
+    is_same_device_handoff: bool,
 }
 
 /// Async controller driving `LinuxCastPipeline` + `AirPlay2Session` + `TokioAirPlay2Client`
 /// exclusively on a background Tokio task with linearizable session handoffs.
 pub struct CastEngineController {
     shared: Arc<SharedEngineState>,
+    intent_lock: Mutex<()>,
     requested_seq: AtomicU64,
     next_session_id: AtomicU64,
     current_stop: Mutex<Option<Arc<SessionStop>>>,
@@ -352,7 +513,10 @@ impl CastEngineController {
                 meta: Mutex::new(SessionMeta::default()),
                 telemetry: Mutex::new(None),
                 ptp_fallback_devices: Mutex::new(HashSet::new()),
+                active_endpoint: Mutex::new(None),
+                last_teardown_endpoint: Mutex::new(None),
             }),
+            intent_lock: Mutex::new(()),
             requested_seq: AtomicU64::new(0),
             next_session_id: AtomicU64::new(1),
             current_stop: Mutex::new(None),
@@ -379,6 +543,7 @@ impl CastEngineController {
             dst.backend = meta.backend;
             dst.encoder_label.clone_from(&meta.encoder_label);
             dst.video_cipher = meta.video_cipher;
+            dst.auth_mode = meta.auth_mode;
             dst.timing_mode = meta.timing_mode;
             dst.timing_protocol = meta.timing_protocol;
             dst.timing_fallback_reason = meta.timing_fallback_reason;
@@ -388,6 +553,8 @@ impl CastEngineController {
             dst.audio_gain_boost = meta.audio_gain_boost;
             dst.node_id = meta.node_id;
             dst.audio_label.clone_from(&meta.audio_label);
+            dst.now_playing_line.clone_from(&meta.now_playing_line);
+            dst.status_notice.clone_from(&meta.status_notice);
             dst.meta_generation = locked_gen;
         }
 
@@ -481,6 +648,101 @@ impl CastEngineController {
         }
     }
 
+    /// Updates lock-screen privacy stop behavior on an active video session.
+    pub fn set_stop_mirror_on_screen_lock(&self, enabled: bool) {
+        let active_sid = self.shared.current_session_id.load(Ordering::Acquire);
+        if let Some((sid, tx)) = self
+            .ctrl_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            if *sid == active_sid {
+                let _ = tx.send(LiveControlCommand::StopMirrorOnLock(enabled));
+            }
+        }
+    }
+
+    /// Updates sleep inhibition on an active video session.
+    pub fn set_inhibit_sleep_while_casting(&self, enabled: bool) {
+        let active_sid = self.shared.current_session_id.load(Ordering::Acquire);
+        if let Some((sid, tx)) = self
+            .ctrl_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            if *sid == active_sid {
+                let _ = tx.send(LiveControlCommand::InhibitSleep(enabled));
+            }
+        }
+    }
+
+    /// Updates MPRIS Now Playing sharing on an active Audio-Only session.
+    pub fn set_share_now_playing(&self, enabled: bool) {
+        let active_sid = self.shared.current_session_id.load(Ordering::Acquire);
+        if let Some((sid, tx)) = self
+            .ctrl_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            if *sid == active_sid {
+                let _ = tx.send(LiveControlCommand::ShareNowPlaying(enabled));
+            }
+        }
+    }
+
+    /// Updates any transient security/privacy status notice (e.g., after forgetting a receiver or
+    /// starting a new action).
+    pub fn set_status_notice(&self, notice: Option<StatusNotice>) {
+        let mut meta = self.shared.meta.lock().unwrap_or_else(|e| e.into_inner());
+        if meta.status_notice != notice {
+            meta.status_notice = notice;
+            self.shared.meta_generation.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Transitions a terminal `SessionPhase::Error` back to `Idle` while setting `notice`
+    /// atomically inside engine metadata (e.g. after a receiver is successfully forgotten).
+    pub fn clear_error_phase_with_notice(&self, notice: Option<StatusNotice>) {
+        let mut meta = self.shared.meta.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        if matches!(meta.phase, SessionPhase::Error(_)) {
+            meta.phase = SessionPhase::Idle;
+            changed = true;
+        }
+        if meta.status_notice != notice {
+            meta.status_notice = notice;
+            changed = true;
+        }
+        if changed {
+            self.shared.meta_generation.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_phase_for_test(&self, phase: SessionPhase) {
+        let mut meta = self.shared.meta.lock().unwrap_or_else(|e| e.into_inner());
+        meta.phase = phase;
+        self.shared.meta_generation.fetch_add(1, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn set_session_meta_for_test(
+        &self,
+        phase: SessionPhase,
+        active_device_id: Option<String>,
+        active_mode: CaptureModeChoice,
+    ) {
+        let mut meta = self.shared.meta.lock().unwrap_or_else(|e| e.into_inner());
+        meta.phase = phase;
+        meta.active_device_id = active_device_id;
+        meta.active_mode = active_mode;
+        meta.audio_only = active_mode.is_audio_only();
+        self.shared.meta_generation.fetch_add(1, Ordering::Release);
+    }
+
     /// Submits a user-entered 4-digit PIN to an active `WaitingPin` session.
     pub fn submit_pin(&self, pin: String) {
         let active_sid = self.shared.current_session_id.load(Ordering::Acquire);
@@ -507,9 +769,21 @@ impl CastEngineController {
         }
     }
 
+    fn trigger_current_stop_for_same_device_handoff(&self) {
+        if let Some(stop) = self
+            .current_stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            stop.trigger_same_device_handoff();
+        }
+    }
+
     /// Requests cooperative Dual `TEARDOWN` on the active session (non-blocking) and cancels any
     /// queued session start waiting behind teardown.
     pub fn request_stop(&self) {
+        let _intent = self.intent_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.requested_seq.fetch_add(1, Ordering::AcqRel);
         self.trigger_current_stop();
     }
@@ -526,42 +800,30 @@ impl CastEngineController {
     /// Stops any previous session gracefully (serialized across rapid receiver clicks) and starts
     /// a new casting task.
     pub async fn start_session(&self, req: StartCastRequest) {
-        let my_seq = self.requested_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        self.trigger_current_stop();
+        self.start_session_with_runner(req, |ctx| {
+            tokio::spawn(async move {
+                run_cast_session(
+                    ctx.session_id,
+                    ctx.req,
+                    ctx.shared,
+                    ctx.stop,
+                    ctx.pin_rx,
+                    ctx.ctrl_rx,
+                    ctx.event_tx,
+                    ctx.is_same_device_handoff,
+                )
+                .await;
+            })
+        })
+        .await;
+    }
 
-        let mut lifecycle_guard = self.lifecycle_lock.lock().await;
-        if let Some(prev_handle) = lifecycle_guard.take() {
-            let _ = tokio::time::timeout(Duration::from_millis(1500), prev_handle).await;
-        }
-
-        // If a newer start_session or request_stop arrived while tearing down the old session,
-        // yield immediately so only the latest user intent executes.
-        if self.requested_seq.load(Ordering::Acquire) != my_seq {
-            return;
-        }
-
-        let session_id = self.next_session_id.fetch_add(1, Ordering::AcqRel);
-        self.shared
-            .current_session_id
-            .store(session_id, Ordering::Release);
-
-        let stop = SessionStop::new();
-        {
-            let mut stop_guard = self.current_stop.lock().unwrap_or_else(|e| e.into_inner());
-            *stop_guard = Some(Arc::clone(&stop));
-        }
-
-        let (pin_tx, pin_rx) = mpsc::unbounded_channel();
-        {
-            let mut guard = self.pin_tx.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some((session_id, pin_tx));
-        }
-        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
-        {
-            let mut guard = self.ctrl_tx.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some((session_id, ctrl_tx));
-        }
-
+    async fn start_session_with_runner(
+        &self,
+        req: StartCastRequest,
+        spawn_runner: impl FnOnce(StartSessionTaskCtx) -> JoinHandle<()>,
+    ) {
+        let target_endpoint = (req.device.ip, req.device.port);
         let target_name = friendly_device_name(&req.device);
         let is_audio_only = req.capture_mode.is_audio_only() || req.device.is_audio_only();
         let effective_mode = if is_audio_only {
@@ -569,59 +831,153 @@ impl CastEngineController {
         } else {
             req.capture_mode
         };
-        {
+
+        // Allocate & publish the new `session_id` + transition metadata BEFORE stopping and
+        // draining `prev_handle`. That guarantees the outgoing task's `update_phase(Stopping/Idle)`
+        // and `emit_session_event(Stopped)` observe `current_session_id != old_session_id` and
+        // never flash Disconnected/Idle onto the Control Sheet or tray mid-handoff.
+        let (my_seq, session_id, same_device_active) = {
+            let _intent = self.intent_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let my_seq = self.requested_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let session_id = self.next_session_id.fetch_add(1, Ordering::AcqRel);
+            let same_device_active = self.shared.is_active_endpoint(target_endpoint);
+
+            self.shared
+                .current_session_id
+                .store(session_id, Ordering::Release);
             self.shared
                 .active_sink_node_id
                 .store(NO_SINK_NODE_ID, Ordering::Release);
             self.shared.reset_abr_state();
-            let mut t_guard = self
-                .shared
-                .telemetry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            *t_guard = None;
-            let mut meta = self.shared.meta.lock().unwrap_or_else(|e| e.into_inner());
-            *meta = SessionMeta {
-                phase: if is_audio_only {
-                    SessionPhase::Connecting
-                } else {
-                    SessionPhase::WaitingPortal
-                },
-                active_device_id: Some(req.device.id.clone()),
-                target_name: target_name.clone(),
-                active_mode: effective_mode,
-                quality_preset: req.quality_preset,
-                audio_only: is_audio_only,
-                backend: None,
-                encoder_label: if is_audio_only {
-                    "Audio Only".to_string()
-                } else {
-                    "Initializing…".to_string()
-                },
-                video_cipher: None,
-                timing_mode: None,
-                timing_protocol: None,
-                timing_fallback_reason: None,
-                clock_id: 0,
-                fps: if is_audio_only {
-                    0
-                } else {
-                    req.quality_preset.target_fps()
-                },
-                audio_format: None,
-                audio_gain_boost: false,
-                node_id: None,
-                audio_label: format!("ThrowBeam ({target_name})"),
-            };
-            self.shared.meta_generation.fetch_add(1, Ordering::Release);
+            {
+                let mut t_guard = self
+                    .shared
+                    .telemetry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *t_guard = None;
+            }
+            {
+                let mut meta = self.shared.meta.lock().unwrap_or_else(|e| e.into_inner());
+                *meta = SessionMeta {
+                    phase: if is_audio_only {
+                        SessionPhase::Connecting
+                    } else {
+                        SessionPhase::WaitingPortal
+                    },
+                    active_device_id: Some(req.device.id.clone()),
+                    target_name: target_name.clone(),
+                    active_mode: effective_mode,
+                    quality_preset: req.quality_preset,
+                    audio_only: is_audio_only,
+                    backend: None,
+                    encoder_label: if is_audio_only {
+                        "Audio Only".to_string()
+                    } else {
+                        "Initializing…".to_string()
+                    },
+                    video_cipher: None,
+                    auth_mode: None,
+                    timing_mode: None,
+                    timing_protocol: None,
+                    timing_fallback_reason: None,
+                    clock_id: 0,
+                    fps: if is_audio_only {
+                        0
+                    } else {
+                        req.quality_preset.target_fps()
+                    },
+                    audio_format: None,
+                    audio_gain_boost: false,
+                    node_id: None,
+                    audio_label: format!("ThrowBeam ({target_name})"),
+                    now_playing_line: None,
+                    status_notice: None,
+                };
+                self.shared.meta_generation.fetch_add(1, Ordering::Release);
+            }
+            let _ = self.event_tx.send(EngineEvent::StatusChanged);
+
+            if same_device_active {
+                self.trigger_current_stop_for_same_device_handoff();
+            } else {
+                self.trigger_current_stop();
+            }
+
+            (my_seq, session_id, same_device_active)
+        };
+
+        let mut lifecycle_guard = self.lifecycle_lock.lock().await;
+        if let Some(prev_handle) = lifecycle_guard.take() {
+            let _ = tokio::time::timeout(PREV_SESSION_DRAIN_TIMEOUT, prev_handle).await;
         }
-        let _ = self.event_tx.send(EngineEvent::StatusChanged);
 
-        let shared = Arc::clone(&self.shared);
-        let event_tx = self.event_tx.clone();
+        let is_same_device_handoff = same_device_active
+            || self
+                .shared
+                .had_recent_teardown(target_endpoint, SAME_DEVICE_RECENT_TEARDOWN_WINDOW);
 
-        let task = tokio::spawn(async move {
-            run_cast_session(session_id, req, shared, stop, pin_rx, ctrl_rx, event_tx).await;
+        let stop = SessionStop::new();
+        let (pin_tx, pin_rx) = mpsc::unbounded_channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+
+        // Re-check `requested_seq` atomically under `intent_lock` while installing the new stop
+        // token and control channels so a concurrent `request_stop()` or newer `start_session()`
+        // can never race between checking `requested_seq` and spawning the new task.
+        let superseded = {
+            let _intent = self.intent_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.requested_seq.load(Ordering::Acquire) != my_seq {
+                true
+            } else {
+                {
+                    let mut stop_guard =
+                        self.current_stop.lock().unwrap_or_else(|e| e.into_inner());
+                    *stop_guard = Some(Arc::clone(&stop));
+                }
+                {
+                    let mut guard = self.pin_tx.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = Some((session_id, pin_tx));
+                }
+                {
+                    let mut guard = self.ctrl_tx.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = Some((session_id, ctrl_tx));
+                }
+                self.shared.set_active_endpoint(session_id, target_endpoint);
+                false
+            }
+        };
+
+        // If a newer start_session or request_stop arrived while tearing down the old session,
+        // yield immediately. When superseded by `request_stop()`, `current_session_id` is still
+        // `session_id`, so these calls cleanly transition UI back to Idle + Stopped; when
+        // superseded by a newer `start_session()`, `current_session_id` already advanced, so both
+        // calls are no-ops.
+        if superseded {
+            update_phase(
+                &self.shared,
+                session_id,
+                &self.event_tx,
+                SessionPhase::Idle,
+                None,
+            );
+            emit_session_event(
+                &self.shared,
+                session_id,
+                &self.event_tx,
+                EngineEvent::Stopped,
+            );
+            return;
+        }
+
+        let task = spawn_runner(StartSessionTaskCtx {
+            session_id,
+            req,
+            shared: Arc::clone(&self.shared),
+            stop,
+            pin_rx,
+            ctrl_rx,
+            event_tx: self.event_tx.clone(),
+            is_same_device_handoff,
         });
 
         *lifecycle_guard = Some(task);
@@ -690,9 +1046,12 @@ fn update_phase(
         }
         if matches!(phase, SessionPhase::Idle | SessionPhase::Error(_)) {
             meta.active_device_id = None;
+            meta.auth_mode = None;
+            meta.now_playing_line = None;
         }
         if !matches!(phase, SessionPhase::Streaming) {
             meta.node_id = None;
+            meta.now_playing_line = None;
             shared
                 .active_sink_node_id
                 .store(NO_SINK_NODE_ID, Ordering::Release);
@@ -736,6 +1095,7 @@ const SILENCE_VIRTUAL_SINK_STARVATION: Duration = Duration::from_millis(500);
 struct ConnectedHandshake {
     client: TokioAirPlay2Client<AirPlay2Session, OsRng>,
     video_cipher: Option<MirrorCipherMode>,
+    auth_mode: Option<SessionAuthMode>,
     #[allow(dead_code)]
     fell_back_to_ptp: bool,
     #[allow(dead_code)]
@@ -745,6 +1105,8 @@ struct ConnectedHandshake {
 enum HandshakeOutcome {
     Ready(Box<ConnectedHandshake>),
     Cancelled,
+    /// Stored receiver Ed25519 identity failed Pair-Verify; silent downgrade MUST be refused.
+    IdentityMismatch(String),
     Error(String),
 }
 
@@ -756,6 +1118,54 @@ fn format_handshake_error(base: String, fell_back_to_ptp: bool) -> String {
         format!("{base}{NTP_STALL_FIREWALL_HINT}")
     } else {
         base
+    }
+}
+
+/// Classifies transient post-teardown busy or transport-reset failures (`RTSP 453`, `RTSP 455`,
+/// `RTSP 500..=599`, `ConnectionReset`, `ConnectionRefused`, `BrokenPipe`, `unexpected EOF`, or
+/// immediate control-channel close) that occur on `tvOS` immediately after tearing down a previous
+/// session on the same `(ip, port)`.
+///
+/// NEVER classifies identity mismatches, PIN/authentication rejections, crypto errors, or invalid
+/// arguments as retryable.
+fn is_transient_post_teardown_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::RtspStatus { status, .. } => {
+            *status == 453 || *status == 455 || (500..=599).contains(status)
+        }
+        CoreError::Network(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("connection reset")
+                || lower.contains("connectionreset")
+                || lower.contains("connection refused")
+                || lower.contains("connectionrefused")
+                || lower.contains("broken pipe")
+                || lower.contains("brokenpipe")
+                || lower.contains("unexpected eof")
+                || lower.contains("unexpected end of file")
+                || lower.contains("early eof")
+                || lower.contains("receiver closed the rtsp control channel")
+                || lower.contains("closed by peer")
+                || lower.contains("peer closed")
+        }
+        CoreError::PairingFailed(msg) => {
+            if let Some((_, tail)) = msg.split_once("returned HTTP status ") {
+                let code_str: String = tail.chars().take_while(char::is_ascii_digit).collect();
+                if let Ok(code) = code_str.parse::<u16>() {
+                    return code == 453 || code == 455 || (500..=599).contains(&code);
+                }
+            }
+            false
+        }
+        CoreError::IdentityVerificationMismatch(_)
+        | CoreError::Crypto(_)
+        | CoreError::InvalidArgument(_)
+        | CoreError::ProtocolParse(_)
+        | CoreError::BinaryPlist(_)
+        | CoreError::Capture(_)
+        | CoreError::Encode(_)
+        | CoreError::RingBufferFull { .. }
+        | CoreError::Unsupported(_) => false,
     }
 }
 
@@ -778,6 +1188,7 @@ fn build_audio_only_capture_config(
         .without_silence_pacing()
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn connect_and_drive_handshake(
     device: &DiscoveredDevice,
@@ -790,6 +1201,85 @@ async fn connect_and_drive_handshake(
     timeouts: HandshakeTimeouts,
     stop: &SessionStop,
     pin_rx: &mut mpsc::UnboundedReceiver<String>,
+    on_pin_required: impl FnMut(),
+    on_connecting_resumed: impl FnMut(),
+    on_paired: impl FnMut(DeviceCredential),
+    on_ptp_fallback: impl FnMut(),
+) -> HandshakeOutcome {
+    connect_and_drive_handshake_with_policy(
+        device,
+        initial_auth,
+        false,
+        initial_timing_pref,
+        stream_mode,
+        source_width,
+        source_height,
+        client_epoch,
+        timeouts,
+        stop,
+        pin_rx,
+        on_pin_required,
+        on_connecting_resumed,
+        on_paired,
+        on_ptp_fallback,
+    )
+    .await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+async fn connect_and_drive_handshake_with_policy(
+    device: &DiscoveredDevice,
+    initial_auth: AirPlay2Auth,
+    require_paired: bool,
+    initial_timing_pref: TimingProtocolPreference,
+    stream_mode: SessionStreamMode,
+    source_width: u32,
+    source_height: u32,
+    client_epoch: tokio::time::Instant,
+    timeouts: HandshakeTimeouts,
+    stop: &SessionStop,
+    pin_rx: &mut mpsc::UnboundedReceiver<String>,
+    on_pin_required: impl FnMut(),
+    on_connecting_resumed: impl FnMut(),
+    on_paired: impl FnMut(DeviceCredential),
+    on_ptp_fallback: impl FnMut(),
+) -> HandshakeOutcome {
+    connect_and_drive_handshake_with_handoff(
+        device,
+        initial_auth,
+        require_paired,
+        initial_timing_pref,
+        stream_mode,
+        source_width,
+        source_height,
+        client_epoch,
+        timeouts,
+        None,
+        stop,
+        pin_rx,
+        on_pin_required,
+        on_connecting_resumed,
+        on_paired,
+        on_ptp_fallback,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_and_drive_handshake_with_handoff(
+    device: &DiscoveredDevice,
+    initial_auth: AirPlay2Auth,
+    require_paired: bool,
+    initial_timing_pref: TimingProtocolPreference,
+    stream_mode: SessionStreamMode,
+    source_width: u32,
+    source_height: u32,
+    client_epoch: tokio::time::Instant,
+    timeouts: HandshakeTimeouts,
+    handoff_retry_backoff: Option<Duration>,
+    stop: &SessionStop,
+    pin_rx: &mut mpsc::UnboundedReceiver<String>,
     mut on_pin_required: impl FnMut(),
     mut on_connecting_resumed: impl FnMut(),
     mut on_paired: impl FnMut(DeviceCredential),
@@ -800,6 +1290,8 @@ async fn connect_and_drive_handshake(
     let mut attempt_timing = initial_timing_pref;
     let mut fell_back_to_ptp = false;
     let mut fell_back_to_ntp = false;
+    let mut handoff_retried = false;
+    let mut pin_prompted = false;
     let idle_notify = Notify::new();
 
     'attempt: loop {
@@ -819,7 +1311,8 @@ async fn connect_and_drive_handshake(
             AirPlay2SessionConfig::new_audio_only(device.clone(), current_auth.clone())
         } else {
             AirPlay2SessionConfig::new(device.clone(), current_auth.clone())
-        };
+        }
+        .with_require_paired(require_paired);
         session_cfg.timing_protocol = attempt_timing;
         if !stream_mode.is_audio_only() {
             session_cfg.source_width = source_width;
@@ -830,6 +1323,7 @@ async fn connect_and_drive_handshake(
         let mut client =
             TokioAirPlay2Client::with_rng_and_epoch(device.ip, session, OsRng, client_epoch);
         let mut pin_submitted_awaiting_pair = false;
+        let mut established_auth_mode: Option<SessionAuthMode> = None;
 
         // 1. Connect TCP control channel (bounded by NTP stall / outer network budget)
         let watch_fallback_connect = can_fallback_to_ptp(
@@ -851,6 +1345,29 @@ async fn connect_and_drive_handshake(
         let mut pending_batch: Vec<SessionEvent> = match connect_res {
             Ok(Ok(events)) => events,
             Ok(Err(e)) => {
+                if is_identity_verification_mismatch_error(&e) {
+                    return HandshakeOutcome::IdentityMismatch(e.to_string());
+                }
+                if let Some(backoff) = handoff_retry_backoff {
+                    if !handoff_retried && !pin_prompted && is_transient_post_teardown_error(&e) {
+                        eprintln!(
+                            "[ThrowBeam][gui] same-device handoff connect hit transient post-teardown error ({e}); retrying once after {} ms",
+                            backoff.as_millis()
+                        );
+                        drop(client);
+                        handoff_retried = true;
+                        tokio::select! {
+                            biased;
+                            _ = stop.wait() => return HandshakeOutcome::Cancelled,
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                        budget = HandshakeBudget::new(
+                            timeouts.outer_connecting,
+                            timeouts.ntp_stall_fallback,
+                        );
+                        continue 'attempt;
+                    }
+                }
                 let now = tokio::time::Instant::now();
                 if is_handshake_timeout_error(&e)
                     && can_fallback_to_ptp(
@@ -936,6 +1453,9 @@ async fn connect_and_drive_handshake(
                         pin_submitted_awaiting_pair = false;
                         budget.reset_attempt(tokio::time::Instant::now());
                     }
+                    SessionEvent::AuthModeEstablished(mode) => {
+                        established_auth_mode = Some(mode);
+                    }
                     SessionEvent::PinRequired => {
                         pin_requested = true;
                     }
@@ -947,8 +1467,10 @@ async fn connect_and_drive_handshake(
             }
 
             if let Some(video_cipher) = ready_cipher {
+                let auth_mode = established_auth_mode.or_else(|| client.protocol().auth_mode());
                 return HandshakeOutcome::Ready(Box::new(ConnectedHandshake {
                     video_cipher: (!stream_mode.is_audio_only()).then_some(video_cipher),
+                    auth_mode,
                     client,
                     fell_back_to_ptp,
                     fell_back_to_ntp,
@@ -956,6 +1478,7 @@ async fn connect_and_drive_handshake(
             }
 
             if pin_requested {
+                pin_prompted = true;
                 budget.pause_for_pin(tokio::time::Instant::now());
                 on_pin_required();
 
@@ -1001,6 +1524,9 @@ async fn connect_and_drive_handshake(
                             if let SessionEvent::Paired(cred) = ev {
                                 on_paired(cred);
                             }
+                        }
+                        if is_identity_verification_mismatch_error(&e) {
+                            return HandshakeOutcome::IdentityMismatch(e.to_string());
                         }
                         return HandshakeOutcome::Error(format!("PIN verification failed: {e}"));
                     }
@@ -1057,10 +1583,16 @@ async fn connect_and_drive_handshake(
                 Ok(Ok(ClientStepWake::AudioNotified | ClientStepWake::VideoNotified)) => {}
                 Ok(Ok(ClientStepWake::ExternalDeadline)) => {
                     while let Some(ev) = client.pop_event() {
-                        if let SessionEvent::Paired(cred) = ev {
-                            on_paired(cred.clone());
-                            current_auth = AirPlay2Auth::PairedCredential(cred);
-                            pin_submitted_awaiting_pair = false;
+                        match ev {
+                            SessionEvent::Paired(cred) => {
+                                on_paired(cred.clone());
+                                current_auth = AirPlay2Auth::PairedCredential(cred);
+                                pin_submitted_awaiting_pair = false;
+                            }
+                            SessionEvent::AuthModeEstablished(mode) => {
+                                established_auth_mode = Some(mode);
+                            }
+                            _ => {}
                         }
                     }
 
@@ -1108,6 +1640,30 @@ async fn connect_and_drive_handshake(
                             on_paired(cred.clone());
                             current_auth = AirPlay2Auth::PairedCredential(cred);
                             pin_submitted_awaiting_pair = false;
+                        }
+                    }
+                    if is_identity_verification_mismatch_error(&e) {
+                        return HandshakeOutcome::IdentityMismatch(e.to_string());
+                    }
+                    if let Some(backoff) = handoff_retry_backoff {
+                        if !handoff_retried && !pin_prompted && is_transient_post_teardown_error(&e)
+                        {
+                            eprintln!(
+                                "[ThrowBeam][gui] same-device handoff handshake hit transient post-teardown error ({e}); retrying once after {} ms",
+                                backoff.as_millis()
+                            );
+                            drop(client);
+                            handoff_retried = true;
+                            tokio::select! {
+                                biased;
+                                _ = stop.wait() => return HandshakeOutcome::Cancelled,
+                                _ = tokio::time::sleep(backoff) => {}
+                            }
+                            budget = HandshakeBudget::new(
+                                timeouts.outer_connecting,
+                                timeouts.ntp_stall_fallback,
+                            );
+                            continue 'attempt;
                         }
                     }
                     let now = tokio::time::Instant::now();
@@ -1678,6 +2234,15 @@ impl StreamPumpCtx {
     ) {
         for ev in events {
             match ev {
+                SessionEvent::AuthModeEstablished(mode) => {
+                    if shared.current_session_id.load(Ordering::Acquire) == session_id {
+                        let mut meta = shared.meta.lock().unwrap_or_else(|e| e.into_inner());
+                        if shared.current_session_id.load(Ordering::Acquire) == session_id {
+                            meta.auth_mode = Some(mode);
+                            shared.meta_generation.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                }
                 SessionEvent::TimingNegotiated { mode, clock_id } => {
                     let proto = Some(TimingProtocol::from_timing_mode(mode));
                     self.last_synced_timing.0 = Some(mode);
@@ -1782,7 +2347,30 @@ async fn run_cast_session(
     mut pin_rx: mpsc::UnboundedReceiver<String>,
     mut ctrl_rx: mpsc::UnboundedReceiver<LiveControlCommand>,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
+    is_same_device_handoff: bool,
 ) {
+    let _active_endpoint_guard = ActiveEndpointGuard::new(Arc::clone(&shared), session_id);
+    if stop.is_stopped() {
+        update_phase(&shared, session_id, &event_tx, SessionPhase::Idle, None);
+        emit_session_event(&shared, session_id, &event_tx, EngineEvent::Stopped);
+        return;
+    }
+
+    // When handing off between Audio-Only and Video on the same receiver immediately after
+    // tearing down a live session, give tvOS & PipeWire a brief cancellable settle window before
+    // opening a new TCP control connection or recreating `throwbeam_virtual_sink`.
+    if is_same_device_handoff {
+        tokio::select! {
+            biased;
+            _ = stop.wait() => {
+                update_phase(&shared, session_id, &event_tx, SessionPhase::Idle, None);
+                emit_session_event(&shared, session_id, &event_tx, EngineEvent::Stopped);
+                return;
+            }
+            _ = tokio::time::sleep(SAME_DEVICE_HANDOFF_SETTLE_DELAY) => {}
+        }
+    }
+
     let mut device = req.device;
     // If the target came from multicast mDNS (`realtime_audio_formats == 0`), run a fast bounded
     // `GET /info` probe (~600 ms) BEFORE starting PipeWire capture so `realtime_audio_formats`
@@ -1839,6 +2427,9 @@ async fn run_cast_session(
             session_id,
             device,
             target_name,
+            req.require_verified_pairing,
+            req.share_now_playing,
+            is_same_device_handoff,
             client_epoch,
             clock_base,
             shared,
@@ -1929,28 +2520,34 @@ async fn run_cast_session(
         Some(target_name.clone()),
     );
 
-    let vault_path = CredentialVault::default_path();
-    let mut vault = CredentialVault::load(&vault_path).unwrap_or_default();
+    let vault_path = CredentialVault::default_path_checked().ok();
+    let mut vault = vault_path
+        .as_deref()
+        .and_then(|p| CredentialVault::load(p).ok())
+        .unwrap_or_default();
     let endpoint_alias = format!("{}:{}", device.ip, device.port);
 
     let stored_cred = vault
         .get(&device.id)
         .or_else(|| vault.get(&endpoint_alias))
         .cloned();
-    let auth = recommended_auth_strategy(&device, stored_cred);
+    let auth =
+        recommended_auth_strategy_with_policy(&device, stored_cred, req.require_verified_pairing);
 
     let initial_timing_pref =
         shared.resolve_initial_timing_preference(&device, TimingProtocolPreference::from_env());
 
-    let handshake = connect_and_drive_handshake(
+    let handshake = connect_and_drive_handshake_with_handoff(
         &device,
         auth,
+        req.require_verified_pairing,
         initial_timing_pref,
         SessionStreamMode::VideoAndAudio,
         canvas_w,
         canvas_h,
         client_epoch,
         HandshakeTimeouts::DEFAULT,
+        is_same_device_handoff.then_some(SAME_DEVICE_HANDOFF_RETRY_BACKOFF),
         &stop,
         &mut pin_rx,
         || {
@@ -1987,7 +2584,15 @@ async fn run_cast_session(
             if device.id != cred.device_id {
                 vault.put(cred, Some(&device.id));
             }
-            let _ = vault.save(&vault_path);
+            if let Some(ref vp) = vault_path {
+                let _ = vault.save(vp);
+            }
+            emit_session_event(
+                &shared,
+                session_id,
+                &event_tx,
+                EngineEvent::CredentialsChanged,
+            );
         },
         || {
             shared.record_ptp_fallback_device(&device.id);
@@ -1995,11 +2600,39 @@ async fn run_cast_session(
     )
     .await;
 
-    let (mut client, video_cipher) = match handshake {
-        HandshakeOutcome::Ready(connected) => (connected.client, connected.video_cipher),
+    let (mut client, video_cipher, auth_mode) = match handshake {
+        HandshakeOutcome::Ready(connected) => (
+            connected.client,
+            connected.video_cipher,
+            connected.auth_mode,
+        ),
         HandshakeOutcome::Cancelled => {
             pipeline.stop().await;
             update_phase(&shared, session_id, &event_tx, SessionPhase::Idle, None);
+            emit_session_event(&shared, session_id, &event_tx, EngineEvent::Stopped);
+            return;
+        }
+        HandshakeOutcome::IdentityMismatch(msg) => {
+            eprintln!("[ThrowBeam][gui] receiver identity verification mismatch: {msg}");
+            pipeline.stop().await;
+            if shared.current_session_id.load(Ordering::Acquire) == session_id {
+                let mut meta = shared.meta.lock().unwrap_or_else(|e| e.into_inner());
+                if shared.current_session_id.load(Ordering::Acquire) == session_id {
+                    meta.status_notice = Some(StatusNotice::IdentityMismatch {
+                        device_id: device.id.clone(),
+                        endpoint_alias: endpoint_alias.clone(),
+                        device_name: target_name.clone(),
+                    });
+                    shared.meta_generation.fetch_add(1, Ordering::Release);
+                }
+            }
+            update_phase(
+                &shared,
+                session_id,
+                &event_tx,
+                SessionPhase::Error(msg),
+                None,
+            );
             emit_session_event(&shared, session_id, &event_tx, EngineEvent::Stopped);
             return;
         }
@@ -2026,10 +2659,12 @@ async fn run_cast_session(
     );
     let negotiated_audio = client.protocol().negotiated_audio_codec();
     let gain_boost = client.protocol().config().apply_tv_loudness_gain;
+    let effective_auth_mode = auth_mode.or_else(|| client.protocol().auth_mode());
     if shared.current_session_id.load(Ordering::Acquire) == session_id {
         let mut meta = shared.meta.lock().unwrap_or_else(|e| e.into_inner());
         if shared.current_session_id.load(Ordering::Acquire) == session_id {
             meta.video_cipher = video_cipher;
+            meta.auth_mode = effective_auth_mode;
             meta.timing_mode = negotiated_timing.0;
             meta.timing_protocol = negotiated_timing.1;
             meta.timing_fallback_reason = negotiated_timing.2;
@@ -2042,6 +2677,7 @@ async fn run_cast_session(
 
     if stop.is_stopped() {
         best_effort_teardown(&mut client, CANCEL_CONNECTING_TEARDOWN_TIMEOUT).await;
+        shared.record_teardown_endpoint((device.ip, device.port));
         pipeline.stop().await;
         update_phase(&shared, session_id, &event_tx, SessionPhase::Idle, None);
         emit_session_event(&shared, session_id, &event_tx, EngineEvent::Stopped);
@@ -2067,6 +2703,7 @@ async fn run_cast_session(
 
     if stop.is_stopped() {
         best_effort_teardown(&mut client, CANCEL_CONNECTING_TEARDOWN_TIMEOUT).await;
+        shared.record_teardown_endpoint((device.ip, device.port));
         pipeline.stop().await;
         update_phase(&shared, session_id, &event_tx, SessionPhase::Idle, None);
         emit_session_event(&shared, session_id, &event_tx, EngineEvent::Stopped);
@@ -2146,8 +2783,27 @@ async fn run_cast_session(
         session_err: None,
     };
 
+    let mut inhibit_guard = if req.inhibit_sleep_while_casting {
+        SessionInhibitGuard::acquire_best_effort(None, DEFAULT_INHIBIT_REASON).await
+    } else {
+        SessionInhibitGuard::inactive()
+    };
+    let mut lock_monitor = if req.stop_mirror_on_screen_lock {
+        ScreenLockMonitor::start(None).await
+    } else {
+        ScreenLockMonitor::inactive()
+    };
+    let mut lock_monitor_active = lock_monitor.is_active();
+    let mut stopped_by_screen_lock = false;
+
+    if lock_monitor_active && lock_monitor.is_locked() {
+        eprintln!("[ThrowBeam][gui] desktop screen already locked — stopping video cast");
+        stopped_by_screen_lock = true;
+        stop.trigger();
+    }
+
     while !stop.is_stopped() && !client.protocol().is_closed() {
-        // 0a. Process any pending explicit live capture-mode / quality / volume commands first
+        // 0a. Process any pending explicit live capture-mode / quality / volume / guard commands first
         while let Ok(cmd) = ctrl_rx.try_recv() {
             handle_live_control_command(
                 cmd,
@@ -2155,6 +2811,9 @@ async fn run_cast_session(
                 &mut active_capture_mode,
                 &mut pump,
                 &mut client,
+                &mut inhibit_guard,
+                &mut lock_monitor,
+                &mut lock_monitor_active,
                 &stop,
                 &shared,
                 session_id,
@@ -2167,6 +2826,22 @@ async fn run_cast_session(
         }
         if stop.is_stopped() || client.protocol().is_closed() {
             break;
+        }
+
+        if lock_monitor_active {
+            while let Some(ev) = lock_monitor.try_recv() {
+                if matches!(ev, ScreenLockEvent::Locked) {
+                    eprintln!(
+                        "[ThrowBeam][gui] screen lock detected — stopping video cast for privacy"
+                    );
+                    stopped_by_screen_lock = true;
+                    stop.trigger();
+                    break;
+                }
+            }
+            if stop.is_stopped() {
+                break;
+            }
         }
 
         // 0b. If a shared Single Window was closed in GNOME, gracefully fall back to Mirror Display!
@@ -2206,6 +2881,20 @@ async fn run_cast_session(
         tokio::select! {
             biased;
             _ = stop.wait() => break,
+            maybe_lock = lock_monitor.next_event(), if lock_monitor_active => {
+                match maybe_lock {
+                    Some(ScreenLockEvent::Locked) => {
+                        eprintln!("[ThrowBeam][gui] screen lock detected — stopping video cast for privacy");
+                        stopped_by_screen_lock = true;
+                        stop.trigger();
+                        break;
+                    }
+                    Some(ScreenLockEvent::Unlocked) => {}
+                    None => {
+                        lock_monitor_active = false;
+                    }
+                }
+            }
             Some(cmd) = ctrl_rx.recv() => {
                 handle_live_control_command(
                     cmd,
@@ -2213,6 +2902,9 @@ async fn run_cast_session(
                     &mut active_capture_mode,
                     &mut pump,
                     &mut client,
+                    &mut inhibit_guard,
+                    &mut lock_monitor,
+                    &mut lock_monitor_active,
                     &stop,
                     &shared,
                     session_id,
@@ -2243,9 +2935,18 @@ async fn run_cast_session(
         }
     }
 
-    // Cooperative Dual TEARDOWN (bounded to 1.2 s so Stop / Quit is always crisp & clean)
+    // Release sleep inhibition & lock-screen monitor concurrently on stop/error.
+    tokio::join!(inhibit_guard.release(), lock_monitor.stop());
+
+    // Cooperative Dual TEARDOWN (crisp 800 ms deadline on same-device handoff so `pipeline.stop()`
+    // always completes well inside `PREV_SESSION_DRAIN_TIMEOUT`; 1.2 s for normal Stop / Quit).
     update_phase(&shared, session_id, &event_tx, SessionPhase::Stopping, None);
-    let td_deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+    let teardown_budget = if stop.is_same_device_handoff() {
+        HANDOFF_TEARDOWN_TIMEOUT
+    } else {
+        NORMAL_TEARDOWN_TIMEOUT
+    };
+    let td_deadline = tokio::time::Instant::now() + teardown_budget;
     if matches!(
         tokio::time::timeout_at(td_deadline, client.request_teardown()).await,
         Ok(Ok(_))
@@ -2261,8 +2962,17 @@ async fn run_cast_session(
             }
         }
     }
+    shared.record_teardown_endpoint((device.ip, device.port));
 
     pipeline.stop().await;
+
+    if stopped_by_screen_lock && shared.current_session_id.load(Ordering::Acquire) == session_id {
+        let mut meta = shared.meta.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.current_session_id.load(Ordering::Acquire) == session_id {
+            meta.status_notice = Some(StatusNotice::StoppedOnScreenLock);
+            shared.meta_generation.fetch_add(1, Ordering::Release);
+        }
+    }
 
     let final_phase = match &pump.session_err {
         Some(err) => SessionPhase::Error(err.clone()),
@@ -2270,6 +2980,100 @@ async fn run_cast_session(
     };
     update_phase(&shared, session_id, &event_tx, final_phase, None);
     emit_session_event(&shared, session_id, &event_tx, EngineEvent::Stopped);
+}
+
+/// Forwards a sanitized MPRIS2 [`NowPlayingUpdate`] to the remote receiver over encrypted RTSP
+/// `SET_PARAMETER` (`NowPlayingMetadata`, `MIME_IMAGE_PNG` cover art, and microsecond playback
+/// progress) and updates `InspectorSnapshot::now_playing_line`.
+#[allow(clippy::too_many_arguments)]
+async fn apply_mpris_now_playing_update(
+    update: NowPlayingUpdate,
+    client: &mut TokioAirPlay2Client<AirPlay2Session, OsRng>,
+    pump: &mut StreamPumpCtx,
+    last_sent_meta: &mut Option<NowPlayingMetadata>,
+    last_sent_artwork: &mut Option<Vec<u8>>,
+    shared: &SharedEngineState,
+    session_id: u64,
+    stop: &SessionStop,
+    event_tx: &mpsc::UnboundedSender<EngineEvent>,
+) {
+    let display_line = if update.playing || !update.title.is_empty() || !update.artist.is_empty() {
+        format_now_playing_line(&update.title, &update.artist)
+    } else {
+        None
+    };
+
+    if shared.current_session_id.load(Ordering::Acquire) == session_id {
+        let changed = {
+            let mut meta = shared.meta.lock().unwrap_or_else(|e| e.into_inner());
+            if shared.current_session_id.load(Ordering::Acquire) == session_id
+                && meta.now_playing_line != display_line
+            {
+                meta.now_playing_line = display_line;
+                shared.meta_generation.fetch_add(1, Ordering::Release);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            emit_session_event(shared, session_id, event_tx, EngineEvent::StatusChanged);
+        }
+    }
+
+    if !update.title.is_empty() || !update.artist.is_empty() || !update.album.is_empty() {
+        let mut meta = NowPlayingMetadata::new(update.title);
+        if !update.artist.is_empty() {
+            meta = meta.with_artist(update.artist);
+        }
+        if !update.album.is_empty() {
+            meta = meta.with_album(update.album);
+        }
+        if last_sent_meta.as_ref() != Some(&meta) {
+            match client.set_now_playing_metadata(&meta).await {
+                Ok(events) => {
+                    *last_sent_meta = Some(meta);
+                    if !events.is_empty() {
+                        pump.handle_events(events, shared, session_id, stop);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[ThrowBeam][gui] now-playing metadata update ignored: {e}");
+                }
+            }
+        }
+    }
+
+    if let Some(png_bytes) = update.artwork_png {
+        if !png_bytes.is_empty() && last_sent_artwork.as_deref() != Some(png_bytes.as_slice()) {
+            match client.set_artwork(MIME_IMAGE_PNG, &png_bytes).await {
+                Ok(events) => {
+                    *last_sent_artwork = Some(png_bytes);
+                    if !events.is_empty() {
+                        pump.handle_events(events, shared, session_id, stop);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[ThrowBeam][gui] now-playing artwork update ignored: {e}");
+                }
+            }
+        }
+    }
+
+    if update.length_us > 0 {
+        let pos_us = u64::try_from(update.position_us.max(0)).unwrap_or(0);
+        let len_us = u64::try_from(update.length_us.max(0)).unwrap_or(0);
+        match client.set_playback_progress_us(pos_us, len_us).await {
+            Ok(events) => {
+                if !events.is_empty() {
+                    pump.handle_events(events, shared, session_id, stop);
+                }
+            }
+            Err(e) => {
+                eprintln!("[ThrowBeam][gui] playback progress update ignored: {e}");
+            }
+        }
+    }
 }
 
 /// Runs a pure Audio-Only session (`AirPlay2SessionConfig::new_audio_only` + standalone
@@ -2280,6 +3084,9 @@ async fn run_audio_only_session(
     session_id: u64,
     device: DiscoveredDevice,
     target_name: String,
+    require_verified_pairing: bool,
+    share_now_playing: bool,
+    is_same_device_handoff: bool,
     client_epoch: tokio::time::Instant,
     clock_base: Arc<MonotonicClockBase>,
     shared: Arc<SharedEngineState>,
@@ -2296,26 +3103,32 @@ async fn run_audio_only_session(
         Some(target_name.clone()),
     );
 
-    let vault_path = CredentialVault::default_path();
-    let mut vault = CredentialVault::load(&vault_path).unwrap_or_default();
+    let vault_path = CredentialVault::default_path_checked().ok();
+    let mut vault = vault_path
+        .as_deref()
+        .and_then(|p| CredentialVault::load(p).ok())
+        .unwrap_or_default();
     let endpoint_alias = format!("{}:{}", device.ip, device.port);
     let stored_cred = vault
         .get(&device.id)
         .or_else(|| vault.get(&endpoint_alias))
         .cloned();
-    let auth = recommended_auth_strategy(&device, stored_cred);
+    let auth =
+        recommended_auth_strategy_with_policy(&device, stored_cred, require_verified_pairing);
     let initial_timing_pref =
         shared.resolve_initial_timing_preference(&device, TimingProtocolPreference::from_env());
 
-    let handshake = connect_and_drive_handshake(
+    let handshake = connect_and_drive_handshake_with_handoff(
         &device,
         auth,
+        require_verified_pairing,
         initial_timing_pref,
         SessionStreamMode::AudioOnly,
         0,
         0,
         client_epoch,
         HandshakeTimeouts::DEFAULT,
+        is_same_device_handoff.then_some(SAME_DEVICE_HANDOFF_RETRY_BACKOFF),
         &stop,
         &mut pin_rx,
         || {
@@ -2352,7 +3165,15 @@ async fn run_audio_only_session(
             if device.id != cred.device_id {
                 vault.put(cred, Some(&device.id));
             }
-            let _ = vault.save(&vault_path);
+            if let Some(ref vp) = vault_path {
+                let _ = vault.save(vp);
+            }
+            emit_session_event(
+                &shared,
+                session_id,
+                &event_tx,
+                EngineEvent::CredentialsChanged,
+            );
         },
         || {
             shared.record_ptp_fallback_device(&device.id);
@@ -2360,10 +3181,33 @@ async fn run_audio_only_session(
     )
     .await;
 
-    let mut client = match handshake {
-        HandshakeOutcome::Ready(connected) => connected.client,
+    let (mut client, auth_mode) = match handshake {
+        HandshakeOutcome::Ready(connected) => (connected.client, connected.auth_mode),
         HandshakeOutcome::Cancelled => {
             update_phase(&shared, session_id, &event_tx, SessionPhase::Idle, None);
+            emit_session_event(&shared, session_id, &event_tx, EngineEvent::Stopped);
+            return;
+        }
+        HandshakeOutcome::IdentityMismatch(msg) => {
+            eprintln!("[ThrowBeam][gui] receiver identity verification mismatch: {msg}");
+            if shared.current_session_id.load(Ordering::Acquire) == session_id {
+                let mut meta = shared.meta.lock().unwrap_or_else(|e| e.into_inner());
+                if shared.current_session_id.load(Ordering::Acquire) == session_id {
+                    meta.status_notice = Some(StatusNotice::IdentityMismatch {
+                        device_id: device.id.clone(),
+                        endpoint_alias: endpoint_alias.clone(),
+                        device_name: target_name.clone(),
+                    });
+                    shared.meta_generation.fetch_add(1, Ordering::Release);
+                }
+            }
+            update_phase(
+                &shared,
+                session_id,
+                &event_tx,
+                SessionPhase::Error(msg),
+                None,
+            );
             emit_session_event(&shared, session_id, &event_tx, EngineEvent::Stopped);
             return;
         }
@@ -2383,6 +3227,7 @@ async fn run_audio_only_session(
 
     if stop.is_stopped() {
         best_effort_teardown(&mut client, CANCEL_CONNECTING_TEARDOWN_TIMEOUT).await;
+        shared.record_teardown_endpoint((device.ip, device.port));
         update_phase(&shared, session_id, &event_tx, SessionPhase::Idle, None);
         emit_session_event(&shared, session_id, &event_tx, EngineEvent::Stopped);
         return;
@@ -2404,24 +3249,30 @@ async fn run_audio_only_session(
     let pw_ring = Arc::clone(&audio_ring);
     let pw_notify = Arc::clone(&audio_notify);
 
+    let mut pw_start_handle = tokio::task::spawn_blocking(move || {
+        PipeWireAudioCapture::start_standalone(audio_cfg, pw_clock, pw_ring, pw_notify, None, None)
+    });
     let capture_res = tokio::select! {
         biased;
         _ = stop.wait() => None,
-        res = tokio::task::spawn_blocking(move || {
-            PipeWireAudioCapture::start_standalone(
-                audio_cfg,
-                pw_clock,
-                pw_ring,
-                pw_notify,
-                None,
-                None,
-            )
-        }) => Some(res),
+        res = &mut pw_start_handle => Some(res),
     };
 
     let mut pw_audio = match capture_res {
         None => {
             best_effort_teardown(&mut client, CANCEL_CONNECTING_TEARDOWN_TIMEOUT).await;
+            shared.record_teardown_endpoint((device.ip, device.port));
+            // Wait briefly for any in-flight `start_standalone` blocking call to finish and stop
+            // its virtual sink cleanly before returning so an incoming Video session cannot race
+            // with an orphaned `throwbeam_virtual_sink`.
+            if let Ok(Ok(Ok(mut cap))) =
+                tokio::time::timeout(Duration::from_millis(1200), pw_start_handle).await
+            {
+                let _ = tokio::task::spawn_blocking(move || {
+                    cap.stop();
+                })
+                .await;
+            }
             update_phase(&shared, session_id, &event_tx, SessionPhase::Idle, None);
             emit_session_event(&shared, session_id, &event_tx, EngineEvent::Stopped);
             return;
@@ -2429,6 +3280,7 @@ async fn run_audio_only_session(
         Some(Ok(Ok(capture))) => capture,
         Some(Ok(Err(e))) => {
             best_effort_teardown(&mut client, CANCEL_CONNECTING_TEARDOWN_TIMEOUT).await;
+            shared.record_teardown_endpoint((device.ip, device.port));
             update_phase(
                 &shared,
                 session_id,
@@ -2441,6 +3293,7 @@ async fn run_audio_only_session(
         }
         Some(Err(e)) => {
             best_effort_teardown(&mut client, CANCEL_CONNECTING_TEARDOWN_TIMEOUT).await;
+            shared.record_teardown_endpoint((device.ip, device.port));
             update_phase(
                 &shared,
                 session_id,
@@ -2466,6 +3319,7 @@ async fn run_audio_only_session(
     );
     let negotiated_audio = client.protocol().negotiated_audio_codec();
     let gain_boost = client.protocol().config().apply_tv_loudness_gain;
+    let effective_auth_mode = auth_mode.or_else(|| client.protocol().auth_mode());
     if shared.current_session_id.load(Ordering::Acquire) == session_id {
         shared.reset_abr_state();
         let mut t_guard = shared.telemetry.lock().unwrap_or_else(|e| e.into_inner());
@@ -2477,6 +3331,7 @@ async fn run_audio_only_session(
             meta.backend = None;
             meta.encoder_label = "Audio Only".to_string();
             meta.video_cipher = None;
+            meta.auth_mode = effective_auth_mode;
             meta.timing_mode = negotiated_timing.0;
             meta.timing_protocol = negotiated_timing.1;
             meta.timing_fallback_reason = negotiated_timing.2;
@@ -2484,6 +3339,7 @@ async fn run_audio_only_session(
             meta.fps = 0;
             meta.audio_format = Some(negotiated_audio);
             meta.audio_gain_boost = gain_boost;
+            meta.now_playing_line = None;
             shared.meta_generation.fetch_add(1, Ordering::Release);
         }
     }
@@ -2522,15 +3378,29 @@ async fn run_audio_only_session(
         session_err: None,
     };
 
+    let mut mpris_watcher = if share_now_playing {
+        MprisWatcher::start().await
+    } else {
+        MprisWatcher::inactive()
+    };
+    let mut mpris_active = mpris_watcher.is_active();
+    let mut last_sent_meta: Option<NowPlayingMetadata> = None;
+    let mut last_sent_artwork: Option<Vec<u8>> = None;
+
     while !stop.is_stopped() && !client.protocol().is_closed() {
         while let Ok(cmd) = ctrl_rx.try_recv() {
             handle_audio_only_control_command(
                 cmd,
                 &mut pump,
                 &mut client,
+                &mut mpris_watcher,
+                &mut mpris_active,
+                &mut last_sent_meta,
+                &mut last_sent_artwork,
                 &stop,
                 &shared,
                 session_id,
+                &event_tx,
             )
             .await;
             if stop.is_stopped() || client.protocol().is_closed() {
@@ -2539,6 +3409,29 @@ async fn run_audio_only_session(
         }
         if stop.is_stopped() || client.protocol().is_closed() {
             break;
+        }
+
+        if mpris_active {
+            while let Some(update) = mpris_watcher.try_recv() {
+                apply_mpris_now_playing_update(
+                    update,
+                    &mut client,
+                    &mut pump,
+                    &mut last_sent_meta,
+                    &mut last_sent_artwork,
+                    &shared,
+                    session_id,
+                    &stop,
+                    &event_tx,
+                )
+                .await;
+                if stop.is_stopped() || client.protocol().is_closed() {
+                    break;
+                }
+            }
+            if stop.is_stopped() || client.protocol().is_closed() {
+                break;
+            }
         }
 
         pump.pump_once(
@@ -2563,14 +3456,40 @@ async fn run_audio_only_session(
         tokio::select! {
             biased;
             _ = stop.wait() => break,
+            maybe_np = mpris_watcher.next_update(), if mpris_active => {
+                match maybe_np {
+                    Some(update) => {
+                        apply_mpris_now_playing_update(
+                            update,
+                            &mut client,
+                            &mut pump,
+                            &mut last_sent_meta,
+                            &mut last_sent_artwork,
+                            &shared,
+                            session_id,
+                            &stop,
+                            &event_tx,
+                        )
+                        .await;
+                    }
+                    None => {
+                        mpris_active = false;
+                    }
+                }
+            }
             Some(cmd) = ctrl_rx.recv() => {
                 handle_audio_only_control_command(
                     cmd,
                     &mut pump,
                     &mut client,
+                    &mut mpris_watcher,
+                    &mut mpris_active,
+                    &mut last_sent_meta,
+                    &mut last_sent_artwork,
                     &stop,
                     &shared,
                     session_id,
+                    &event_tx,
                 )
                 .await;
             }
@@ -2584,8 +3503,15 @@ async fn run_audio_only_session(
         }
     }
 
+    mpris_watcher.stop();
+
     update_phase(&shared, session_id, &event_tx, SessionPhase::Stopping, None);
-    let td_deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+    let teardown_budget = if stop.is_same_device_handoff() {
+        HANDOFF_TEARDOWN_TIMEOUT
+    } else {
+        NORMAL_TEARDOWN_TIMEOUT
+    };
+    let td_deadline = tokio::time::Instant::now() + teardown_budget;
     if matches!(
         tokio::time::timeout_at(td_deadline, client.request_teardown()).await,
         Ok(Ok(_))
@@ -2601,6 +3527,7 @@ async fn run_audio_only_session(
             }
         }
     }
+    shared.record_teardown_endpoint((device.ip, device.port));
 
     let _ = tokio::task::spawn_blocking(move || {
         pw_audio.stop();
@@ -2615,13 +3542,19 @@ async fn run_audio_only_session(
     emit_session_event(&shared, session_id, &event_tx, EngineEvent::Stopped);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_audio_only_control_command(
     cmd: LiveControlCommand,
     pump: &mut StreamPumpCtx,
     client: &mut TokioAirPlay2Client<AirPlay2Session, OsRng>,
+    mpris_watcher: &mut MprisWatcher,
+    mpris_active: &mut bool,
+    last_sent_meta: &mut Option<NowPlayingMetadata>,
+    last_sent_artwork: &mut Option<Vec<u8>>,
     stop: &SessionStop,
     shared: &SharedEngineState,
     session_id: u64,
+    event_tx: &mpsc::UnboundedSender<EngineEvent>,
 ) {
     match cmd {
         LiveControlCommand::VolumeLinear(linear) => {
@@ -2645,9 +3578,36 @@ async fn handle_audio_only_control_command(
                 }
             }
         }
-        LiveControlCommand::CaptureMode { .. } => {
-            // Video <-> AudioOnly mode transitions require a full RTSP session restart
-            // handled by `ThrowBeamApp::cast_or_switch_mode`.
+        LiveControlCommand::ShareNowPlaying(enabled) => {
+            if enabled {
+                if !*mpris_active {
+                    let started = MprisWatcher::start().await;
+                    *mpris_active = started.is_active();
+                    let prev = std::mem::replace(mpris_watcher, started);
+                    prev.stop();
+                }
+            } else {
+                let prev = std::mem::replace(mpris_watcher, MprisWatcher::inactive());
+                prev.stop();
+                *mpris_active = false;
+                *last_sent_meta = None;
+                *last_sent_artwork = None;
+                if shared.current_session_id.load(Ordering::Acquire) == session_id {
+                    let mut meta = shared.meta.lock().unwrap_or_else(|e| e.into_inner());
+                    if shared.current_session_id.load(Ordering::Acquire) == session_id
+                        && meta.now_playing_line.take().is_some()
+                    {
+                        shared.meta_generation.fetch_add(1, Ordering::Release);
+                    }
+                }
+                emit_session_event(shared, session_id, event_tx, EngineEvent::StatusChanged);
+            }
+        }
+        LiveControlCommand::CaptureMode { .. }
+        | LiveControlCommand::StopMirrorOnLock(_)
+        | LiveControlCommand::InhibitSleep(_) => {
+            // Video <-> AudioOnly mode transitions require a full RTSP session restart;
+            // lock-screen stop and video sleep inhibition apply exclusively to video casting.
         }
     }
 }
@@ -2731,6 +3691,9 @@ async fn handle_live_control_command(
     active_capture_mode: &mut CaptureModeChoice,
     pump: &mut StreamPumpCtx,
     client: &mut TokioAirPlay2Client<AirPlay2Session, OsRng>,
+    inhibit_guard: &mut SessionInhibitGuard,
+    lock_monitor: &mut ScreenLockMonitor,
+    lock_monitor_active: &mut bool,
     stop: &SessionStop,
     shared: &SharedEngineState,
     session_id: u64,
@@ -2831,6 +3794,35 @@ async fn handle_live_control_command(
                 }
             }
         }
+        LiveControlCommand::InhibitSleep(enabled) => {
+            if enabled {
+                if !inhibit_guard.is_active() {
+                    let next =
+                        SessionInhibitGuard::acquire_best_effort(None, DEFAULT_INHIBIT_REASON)
+                            .await;
+                    let prev = std::mem::replace(inhibit_guard, next);
+                    prev.release().await;
+                }
+            } else if inhibit_guard.is_active() {
+                let prev = std::mem::replace(inhibit_guard, SessionInhibitGuard::inactive());
+                prev.release().await;
+            }
+        }
+        LiveControlCommand::StopMirrorOnLock(enabled) => {
+            if enabled {
+                if !*lock_monitor_active {
+                    let next = ScreenLockMonitor::start(None).await;
+                    *lock_monitor_active = next.is_active();
+                    let prev = std::mem::replace(lock_monitor, next);
+                    prev.stop().await;
+                }
+            } else {
+                let prev = std::mem::replace(lock_monitor, ScreenLockMonitor::inactive());
+                prev.stop().await;
+                *lock_monitor_active = false;
+            }
+        }
+        LiveControlCommand::ShareNowPlaying(_) => {}
     }
 }
 
@@ -2936,6 +3928,8 @@ mod tests {
             }),
             telemetry: Mutex::new(None),
             ptp_fallback_devices: Mutex::new(HashSet::new()),
+            active_endpoint: Mutex::new(None),
+            last_teardown_endpoint: Mutex::new(None),
         };
 
         // Stale session #1 finishes late and attempts to set Idle + emit Stopped
@@ -3084,6 +4078,8 @@ mod tests {
             meta: Mutex::new(SessionMeta::default()),
             telemetry: Mutex::new(None),
             ptp_fallback_devices: Mutex::new(HashSet::new()),
+            active_endpoint: Mutex::new(None),
+            last_teardown_endpoint: Mutex::new(None),
         };
         let stop = SessionStop::new();
         let mut pump = StreamPumpCtx {
@@ -3254,6 +4250,8 @@ mod tests {
             meta: Mutex::new(SessionMeta::default()),
             telemetry: Mutex::new(None),
             ptp_fallback_devices: Mutex::new(HashSet::new()),
+            active_endpoint: Mutex::new(None),
+            last_teardown_endpoint: Mutex::new(None),
         };
         let stop = SessionStop::new();
         let mut pump = StreamPumpCtx {
@@ -3529,6 +4527,8 @@ mod tests {
             meta: Mutex::new(SessionMeta::default()),
             telemetry: Mutex::new(None),
             ptp_fallback_devices: Mutex::new(HashSet::new()),
+            active_endpoint: Mutex::new(None),
+            last_teardown_endpoint: Mutex::new(None),
         };
         let stop = SessionStop::new();
         let mut pump = StreamPumpCtx {
@@ -3803,6 +4803,9 @@ mod tests {
                 drop(connected);
             }
             HandshakeOutcome::Cancelled => panic!("unexpected handshake cancellation"),
+            HandshakeOutcome::IdentityMismatch(msg) => {
+                panic!("unexpected identity mismatch: {msg}")
+            }
             HandshakeOutcome::Error(msg) => {
                 panic!("expected PTP fallback recovery, got error: {msg}")
             }
@@ -3891,6 +4894,9 @@ mod tests {
             }
             HandshakeOutcome::Ready(_) => panic!("stalled server must not succeed"),
             HandshakeOutcome::Cancelled => panic!("unexpected cancellation"),
+            HandshakeOutcome::IdentityMismatch(msg) => {
+                panic!("unexpected identity mismatch: {msg}")
+            }
         }
         assert_eq!(
             accepted_connections.load(Ordering::Acquire),
@@ -4218,6 +5224,9 @@ mod tests {
         let mut connected = match outcome {
             HandshakeOutcome::Ready(c) => c,
             HandshakeOutcome::Cancelled => panic!("unexpected cancellation"),
+            HandshakeOutcome::IdentityMismatch(msg) => {
+                panic!("unexpected identity mismatch: {msg}")
+            }
             HandshakeOutcome::Error(msg) => panic!("audio-only handshake failed: {msg}"),
         };
         assert!(connected.client.protocol().is_audio_only());
@@ -4240,6 +5249,8 @@ mod tests {
             meta: Mutex::new(SessionMeta::default()),
             telemetry: Mutex::new(None),
             ptp_fallback_devices: Mutex::new(HashSet::new()),
+            active_endpoint: Mutex::new(None),
+            last_teardown_endpoint: Mutex::new(None),
         };
         let audio_ring = Arc::new(ZeroCopyRingBuffer::<AudioFrame, 64>::new());
         let audio_notify = Arc::new(Notify::new());
@@ -4294,13 +5305,23 @@ mod tests {
         assert_eq!(connected.client.protocol().video_stats().frames_sent, 0);
 
         // Live volume control via encrypted RTSP SET_PARAMETER works in Audio-Only mode
+        let mut mpris_watcher = MprisWatcher::inactive();
+        let mut mpris_active = false;
+        let mut last_sent_meta = None;
+        let mut last_sent_artwork = None;
+        let (ctrl_ev_tx, _ctrl_ev_rx) = mpsc::unbounded_channel();
         handle_audio_only_control_command(
             LiveControlCommand::VolumeLinear(0.5),
             &mut pump,
             &mut connected.client,
+            &mut mpris_watcher,
+            &mut mpris_active,
+            &mut last_sent_meta,
+            &mut last_sent_artwork,
             &stop,
             &shared,
             1,
+            &ctrl_ev_tx,
         )
         .await;
         assert!(connected.client.protocol().volume_db() < 0.0);
@@ -4450,6 +5471,9 @@ mod tests {
         let mut connected = match outcome {
             HandshakeOutcome::Ready(c) => c,
             HandshakeOutcome::Cancelled => panic!("unexpected cancellation"),
+            HandshakeOutcome::IdentityMismatch(msg) => {
+                panic!("unexpected identity mismatch: {msg}")
+            }
             HandshakeOutcome::Error(msg) => panic!("handshake failed: {msg}"),
         };
 
@@ -4466,6 +5490,8 @@ mod tests {
             meta: Mutex::new(SessionMeta::default()),
             telemetry: Mutex::new(Some(Arc::clone(&telemetry))),
             ptp_fallback_devices: Mutex::new(HashSet::new()),
+            active_endpoint: Mutex::new(None),
+            last_teardown_endpoint: Mutex::new(None),
         };
         let mut pump = StreamPumpCtx {
             audio_ring: Arc::new(ZeroCopyRingBuffer::<AudioFrame, 64>::new()),
@@ -4614,6 +5640,9 @@ mod tests {
             HandshakeOutcome::Cancelled => {
                 panic!("expected HandshakeOutcome::Error, got Cancelled")
             }
+            HandshakeOutcome::IdentityMismatch(msg) => {
+                panic!("expected HandshakeOutcome::Error, got IdentityMismatch: {msg}")
+            }
         }
         assert_eq!(accepted.load(Ordering::Acquire), 2);
 
@@ -4688,5 +5717,1073 @@ mod tests {
         assert!(hinted.contains("UFW"));
         assert!(hinted.contains("inbound LAN UDP"));
         assert!(!hinted.to_ascii_lowercase().contains("airplay"));
+    }
+
+    #[test]
+    fn test_format_now_playing_line_sanitizes_and_formats() {
+        assert_eq!(
+            format_now_playing_line("Midnight City", "M83").as_deref(),
+            Some("M83 — Midnight City")
+        );
+        assert_eq!(
+            format_now_playing_line("  Ambient Track ", "").as_deref(),
+            Some("Ambient Track")
+        );
+        assert_eq!(
+            format_now_playing_line("", "Boards of Canada").as_deref(),
+            Some("Boards of Canada")
+        );
+        assert_eq!(format_now_playing_line("   ", "\t\n"), None);
+        assert_eq!(
+            format_now_playing_line("\x1b[31mTitle\u{202E}", "Art\x07ist").as_deref(),
+            Some("Artist — Title")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_auth_mode_require_paired_identity_mismatch_and_mpris_forwarding() {
+        use throwbeam_core::DemoLoopbackReceiver;
+
+        let demo = DemoLoopbackReceiver::start()
+            .await
+            .expect("start demo loopback receiver");
+        let dev = demo.discovered_device();
+        let stop = SessionStop::new();
+        let (_pin_tx, mut pin_rx) = mpsc::unbounded_channel::<String>();
+
+        // 1. Verified Ed25519 Pair-Verify establishes SessionAuthMode::VerifiedEd25519
+        let outcome_verified = connect_and_drive_handshake_with_policy(
+            &dev,
+            AirPlay2Auth::PairedCredential(demo.paired_credential()),
+            true,
+            TimingProtocolPreference::NtpWithPtpFallback,
+            SessionStreamMode::AudioOnly,
+            0,
+            0,
+            tokio::time::Instant::now(),
+            HandshakeTimeouts::DEFAULT,
+            &stop,
+            &mut pin_rx,
+            || {},
+            || {},
+            |_| {},
+            || {},
+        )
+        .await;
+        let mut connected = match outcome_verified {
+            HandshakeOutcome::Ready(c) => c,
+            other => panic!(
+                "expected Ready for verified credential, got {}",
+                match other {
+                    HandshakeOutcome::Cancelled => "Cancelled".to_string(),
+                    HandshakeOutcome::IdentityMismatch(m) => format!("IdentityMismatch({m})"),
+                    HandshakeOutcome::Error(m) => format!("Error({m})"),
+                    HandshakeOutcome::Ready(_) => unreachable!(),
+                }
+            ),
+        };
+        assert_eq!(connected.auth_mode, Some(SessionAuthMode::VerifiedEd25519));
+
+        // 2. MPRIS Now Playing metadata + sanitized PNG artwork + progress forward over RTSP
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let shared = SharedEngineState {
+            current_session_id: AtomicU64::new(1),
+            meta_generation: AtomicU64::new(1),
+            active_sink_node_id: AtomicU32::new(NO_SINK_NODE_ID),
+            abr_current_bitrate_bps: AtomicU32::new(0),
+            abr_target_bitrate_bps: AtomicU32::new(0),
+            abr_congestion_level: AtomicU8::new(CongestionLevel::None.as_u8()),
+            abr_adjustments_count: AtomicU64::new(0),
+            meta: Mutex::new(SessionMeta {
+                phase: SessionPhase::Streaming,
+                audio_only: true,
+                ..Default::default()
+            }),
+            telemetry: Mutex::new(None),
+            ptp_fallback_devices: Mutex::new(HashSet::new()),
+            active_endpoint: Mutex::new(None),
+            last_teardown_endpoint: Mutex::new(None),
+        };
+        let mut pump = StreamPumpCtx {
+            audio_ring: Arc::new(ZeroCopyRingBuffer::new()),
+            audio_notify: Arc::new(Notify::new()),
+            audio_batch: Vec::new(),
+            video_ring: Arc::new(FramePoolRingBuffer::new(64)),
+            video_notify: Arc::new(Notify::new()),
+            keyframe_requested: Arc::new(AtomicBool::new(false)),
+            latest_avcc: Arc::new(Mutex::new(None)),
+            avcc_generation: Arc::new(AtomicU64::new(0)),
+            awaiting_idr: false,
+            telemetry: EngineTelemetry::new(),
+            abr: None,
+            last_sent_avcc: None,
+            seen_avcc_gen: 0,
+            last_synced_timing: (None, None, None, 0),
+            last_synced_sink_node_id: None,
+            event_tx: ev_tx.clone(),
+            wifi_tick_counter: 0,
+            next_sync_at: tokio::time::Instant::now() + Duration::from_secs(10),
+            next_silence_at: tokio::time::Instant::now() + Duration::from_secs(10),
+            local_rng: OsRng,
+            session_err: None,
+        };
+        let mut last_meta = None;
+        let mut last_art = None;
+        let sample_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+        let np_update = NowPlayingUpdate {
+            title: "Time".to_string(),
+            artist: "Hans Zimmer".to_string(),
+            album: "Inception".to_string(),
+            position_us: 30_000_000,
+            length_us: 275_000_000,
+            playing: true,
+            artwork_png: Some(sample_png.clone()),
+        };
+        apply_mpris_now_playing_update(
+            np_update,
+            &mut connected.client,
+            &mut pump,
+            &mut last_meta,
+            &mut last_art,
+            &shared,
+            1,
+            &stop,
+            &ev_tx,
+        )
+        .await;
+
+        // Drive receiver loop briefly so demo sink records all SET_PARAMETER payloads
+        for _ in 0..8 {
+            if demo.latest_metadata().is_some()
+                && demo.latest_artwork().is_some()
+                && demo.latest_progress().is_some()
+            {
+                break;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(40), connected.client.step()).await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            shared
+                .meta
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .now_playing_line
+                .as_deref(),
+            Some("Hans Zimmer — Time")
+        );
+        let rx_meta = demo.latest_metadata().expect("demo sink received metadata");
+        assert_eq!(rx_meta.title, "Time");
+        assert_eq!(rx_meta.artist.as_deref(), Some("Hans Zimmer"));
+        assert_eq!(rx_meta.album.as_deref(), Some("Inception"));
+        let (rx_mime, rx_bytes) = demo.latest_artwork().expect("demo sink received artwork");
+        assert_eq!(rx_mime, MIME_IMAGE_PNG);
+        assert_eq!(rx_bytes, sample_png);
+        assert!(demo.latest_progress().is_some());
+
+        best_effort_teardown(&mut connected.client, Duration::from_millis(200)).await;
+        drop(connected);
+
+        // 3. recommended_auth_strategy_with_policy enforces require_verified_pairing policy
+        let strategy_allow_transient = recommended_auth_strategy_with_policy(&dev, None, false);
+        assert!(
+            matches!(strategy_allow_transient, AirPlay2Auth::TransientPin3939),
+            "require_paired = false on transient-capable device should allow TransientPin3939"
+        );
+        let strategy_require_paired = recommended_auth_strategy_with_policy(&dev, None, true);
+        assert!(
+            matches!(
+                strategy_require_paired,
+                AirPlay2Auth::InteractiveOnScreenPin
+            ),
+            "require_paired = true without saved credential must require InteractiveOnScreenPin"
+        );
+        let strategy_with_cred =
+            recommended_auth_strategy_with_policy(&dev, Some(demo.paired_credential()), true);
+        assert!(matches!(
+            strategy_with_cred,
+            AirPlay2Auth::PairedCredential(_)
+        ));
+
+        // 4. TransientPin3939 with require_paired = true is hard-blocked before streaming
+        let outcome_blocked = connect_and_drive_handshake_with_policy(
+            &dev,
+            AirPlay2Auth::TransientPin3939,
+            true,
+            TimingProtocolPreference::NtpWithPtpFallback,
+            SessionStreamMode::AudioOnly,
+            0,
+            0,
+            tokio::time::Instant::now(),
+            HandshakeTimeouts::DEFAULT,
+            &stop,
+            &mut pin_rx,
+            || {},
+            || {},
+            |_| {},
+            || {},
+        )
+        .await;
+        match outcome_blocked {
+            HandshakeOutcome::Error(msg) => {
+                assert!(
+                    msg.to_ascii_lowercase().contains("pair")
+                        || msg.to_ascii_lowercase().contains("verified")
+                        || msg.to_ascii_lowercase().contains("transient"),
+                    "unexpected require_paired error text: {msg}"
+                );
+            }
+            _ => panic!("require_paired = true must block unauthenticated TransientPin3939"),
+        }
+
+        // 5. Wrong stored Ed25519 device key triggers HandshakeOutcome::IdentityMismatch
+        let mut wrong_cred = demo.paired_credential();
+        wrong_cred.device_ltpk_hex = "11".repeat(32);
+        let outcome_mismatch = connect_and_drive_handshake_with_policy(
+            &dev,
+            AirPlay2Auth::PairedCredential(wrong_cred),
+            false,
+            TimingProtocolPreference::NtpWithPtpFallback,
+            SessionStreamMode::AudioOnly,
+            0,
+            0,
+            tokio::time::Instant::now(),
+            HandshakeTimeouts::DEFAULT,
+            &stop,
+            &mut pin_rx,
+            || {},
+            || {},
+            |_| {},
+            || {},
+        )
+        .await;
+        assert!(
+            matches!(outcome_mismatch, HandshakeOutcome::IdentityMismatch(_)),
+            "wrong stored receiver Ed25519 key must produce HandshakeOutcome::IdentityMismatch without silent downgrade"
+        );
+
+        demo.shutdown().await;
+    }
+
+    #[test]
+    fn test_is_transient_post_teardown_error_classification() {
+        // Retryable RTSP busy / server errors
+        for status in [453u16, 455, 500, 502, 503, 599] {
+            assert!(
+                is_transient_post_teardown_error(&CoreError::RtspStatus {
+                    status,
+                    message: format!("RTSP {status}"),
+                }),
+                "RTSP {status} must be classified as transient post-teardown error"
+            );
+        }
+
+        // Non-retryable RTSP auth / client errors
+        for status in [400u16, 401, 403, 404, 461, 470] {
+            assert!(
+                !is_transient_post_teardown_error(&CoreError::RtspStatus {
+                    status,
+                    message: format!("RTSP {status}"),
+                }),
+                "RTSP {status} must NOT be retried"
+            );
+        }
+
+        // Retryable transport reset / refusal / pipe / EOF errors
+        for msg in [
+            "Connection reset by peer (os error 104)",
+            "Connection refused (os error 111)",
+            "Broken pipe (os error 32)",
+            "unexpected EOF while reading HTTP/RTSP response headers",
+            "receiver closed the RTSP control channel",
+        ] {
+            assert!(
+                is_transient_post_teardown_error(&CoreError::Network(msg.to_string())),
+                "Network error '{msg}' must be classified as transient post-teardown error"
+            );
+        }
+
+        // Retryable HTTP 453 / 455 / 5xx on /pair-verify before any PIN prompt
+        for msg in [
+            "POST /pair-verify V2 returned HTTP status 453",
+            "POST /pair-verify V2 returned HTTP status 455",
+            "POST /pair-verify V2 returned HTTP status 503",
+        ] {
+            assert!(
+                is_transient_post_teardown_error(&CoreError::PairingFailed(msg.to_string())),
+                "PairingFailed busy status '{msg}' must be retryable"
+            );
+        }
+
+        // Non-retryable security, PIN, crypto, and argument errors
+        assert!(!is_transient_post_teardown_error(
+            &CoreError::IdentityVerificationMismatch("Ed25519 key mismatch".to_string())
+        ));
+        assert!(!is_transient_post_teardown_error(
+            &CoreError::PairingFailed(
+                "POST /pair-verify V2 returned HTTP status 403 (rejected)".to_string()
+            )
+        ));
+        assert!(!is_transient_post_teardown_error(
+            &CoreError::PairingFailed("Pair-Setup M4 failed: TLV_ERROR Authentication".to_string())
+        ));
+        assert!(!is_transient_post_teardown_error(&CoreError::Crypto(
+            "AEAD decrypt failed".to_string()
+        )));
+        assert!(!is_transient_post_teardown_error(
+            &CoreError::InvalidArgument("invalid parameter".to_string())
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_same_device_audio_video_handoff_suppresses_idle_flash_and_drains_prev_handle() {
+        use std::sync::atomic::AtomicUsize;
+
+        let demo = throwbeam_core::DemoLoopbackReceiver::start()
+            .await
+            .expect("start demo loopback receiver");
+        let dev = demo.discovered_device();
+        let cred = demo.paired_credential();
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let ctrl = Arc::new(CastEngineController::new(ev_tx));
+
+        let build_req = |mode: CaptureModeChoice| StartCastRequest {
+            device: dev.clone(),
+            capture_mode: mode,
+            quality_preset: StreamQualityPreset::Auto,
+            require_verified_pairing: true,
+            stop_mirror_on_screen_lock: false,
+            inhibit_sleep_while_casting: false,
+            share_now_playing: false,
+        };
+
+        let spawn_demo_session =
+            |ctx: StartSessionTaskCtx,
+             cred: DeviceCredential,
+             pw_stop_delay: Duration,
+             prev_cleaned_flag: Option<Arc<AtomicBool>>,
+             require_prev_cleaned: Option<Arc<AtomicBool>>,
+             saw_handoff_stop: Arc<AtomicBool>,
+             saw_handoff_start: Arc<AtomicBool>,
+             active_sessions: Arc<AtomicUsize>| {
+                tokio::spawn(async move {
+                    let _ep_guard =
+                        ActiveEndpointGuard::new(Arc::clone(&ctx.shared), ctx.session_id);
+                    if let Some(req_clean) = require_prev_cleaned {
+                        assert!(
+                        req_clean.load(Ordering::Acquire),
+                        "incoming session MUST NOT start until previous session finished teardown & virtual sink cleanup"
+                    );
+                    }
+                    assert_eq!(
+                        active_sessions.fetch_add(1, Ordering::AcqRel),
+                        0,
+                        "outgoing and incoming sessions must never overlap"
+                    );
+                    if ctx.is_same_device_handoff {
+                        saw_handoff_start.store(true, Ordering::Release);
+                    }
+
+                    let target_name = friendly_device_name(&ctx.req.device);
+                    let stream_mode = if ctx.req.capture_mode.is_audio_only() {
+                        SessionStreamMode::AudioOnly
+                    } else {
+                        SessionStreamMode::VideoAndAudio
+                    };
+                    let mut pin_rx = ctx.pin_rx;
+                    let outcome = connect_and_drive_handshake_with_handoff(
+                        &ctx.req.device,
+                        AirPlay2Auth::PairedCredential(cred),
+                        true,
+                        TimingProtocolPreference::PtpWithNtpFallback,
+                        stream_mode,
+                        1920,
+                        1080,
+                        tokio::time::Instant::now(),
+                        HandshakeTimeouts::DEFAULT,
+                        ctx.is_same_device_handoff
+                            .then_some(SAME_DEVICE_HANDOFF_RETRY_BACKOFF),
+                        &ctx.stop,
+                        &mut pin_rx,
+                        || {},
+                        || {},
+                        |_| {},
+                        || {},
+                    )
+                    .await;
+                    let mut client = match outcome {
+                        HandshakeOutcome::Ready(c) => c.client,
+                        HandshakeOutcome::Cancelled => {
+                            active_sessions.fetch_sub(1, Ordering::AcqRel);
+                            update_phase(
+                                &ctx.shared,
+                                ctx.session_id,
+                                &ctx.event_tx,
+                                SessionPhase::Idle,
+                                None,
+                            );
+                            emit_session_event(
+                                &ctx.shared,
+                                ctx.session_id,
+                                &ctx.event_tx,
+                                EngineEvent::Stopped,
+                            );
+                            return;
+                        }
+                        HandshakeOutcome::IdentityMismatch(m) => {
+                            panic!("unexpected identity mismatch: {m}")
+                        }
+                        HandshakeOutcome::Error(m) => panic!("unexpected handshake error: {m}"),
+                    };
+
+                    update_phase(
+                        &ctx.shared,
+                        ctx.session_id,
+                        &ctx.event_tx,
+                        SessionPhase::Streaming,
+                        Some(target_name),
+                    );
+
+                    ctx.stop.wait().await;
+                    if ctx.stop.is_same_device_handoff() {
+                        saw_handoff_stop.store(true, Ordering::Release);
+                    }
+
+                    // Run full Stopping -> TEARDOWN -> virtual sink cleanup -> Idle -> Stopped teardown
+                    update_phase(
+                        &ctx.shared,
+                        ctx.session_id,
+                        &ctx.event_tx,
+                        SessionPhase::Stopping,
+                        None,
+                    );
+                    let td_budget = if ctx.stop.is_same_device_handoff() {
+                        HANDOFF_TEARDOWN_TIMEOUT
+                    } else {
+                        NORMAL_TEARDOWN_TIMEOUT
+                    };
+                    best_effort_teardown(&mut client, td_budget).await;
+                    ctx.shared
+                        .record_teardown_endpoint((ctx.req.device.ip, ctx.req.device.port));
+
+                    if !pw_stop_delay.is_zero() {
+                        tokio::time::sleep(pw_stop_delay).await;
+                    }
+                    if let Some(flag) = prev_cleaned_flag {
+                        flag.store(true, Ordering::Release);
+                    }
+                    active_sessions.fetch_sub(1, Ordering::AcqRel);
+
+                    update_phase(
+                        &ctx.shared,
+                        ctx.session_id,
+                        &ctx.event_tx,
+                        SessionPhase::Idle,
+                        None,
+                    );
+                    emit_session_event(
+                        &ctx.shared,
+                        ctx.session_id,
+                        &ctx.event_tx,
+                        EngineEvent::Stopped,
+                    );
+                })
+            };
+
+        let active_sessions = Arc::new(AtomicUsize::new(0));
+        let audio_sink_cleaned = Arc::new(AtomicBool::new(false));
+        let audio_saw_handoff_stop = Arc::new(AtomicBool::new(false));
+        let audio_saw_handoff_start = Arc::new(AtomicBool::new(false));
+
+        // 1. Start Audio-Only session (with simulated 1650 ms `pw_audio.stop()` teardown — longer
+        //    than the old 1500 ms drain timeout and cleanly inside the new 3000 ms timeout!).
+        ctrl.start_session_with_runner(build_req(CaptureModeChoice::AudioOnly), {
+            let cred = cred.clone();
+            let cleaned = Arc::clone(&audio_sink_cleaned);
+            let saw_stop = Arc::clone(&audio_saw_handoff_stop);
+            let saw_start = Arc::clone(&audio_saw_handoff_start);
+            let active = Arc::clone(&active_sessions);
+            move |ctx| {
+                spawn_demo_session(
+                    ctx,
+                    cred,
+                    Duration::from_millis(1650),
+                    Some(cleaned),
+                    None,
+                    saw_stop,
+                    saw_start,
+                    active,
+                )
+            }
+        })
+        .await;
+
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if ctrl.snapshot().phase == SessionPhase::Streaming {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Audio-Only session must reach Streaming");
+        assert!(ctrl.snapshot().audio_only);
+        assert!(!audio_saw_handoff_start.load(Ordering::Acquire));
+        while ev_rx.try_recv().is_ok() {}
+
+        // 2. Hand off Audio-Only -> PrimaryMonitor (Video) on the SAME DemoLoopbackReceiver while
+        //    polling snapshots continuously to verify ZERO Stopping/Idle flash or Stopped event!
+        let saw_spurious_disconnect = Arc::new(AtomicBool::new(false));
+        let watcher_done = Arc::new(AtomicBool::new(false));
+        let watcher_task = {
+            let ctrl_obs = Arc::clone(&ctrl);
+            let spurious = Arc::clone(&saw_spurious_disconnect);
+            let done = Arc::clone(&watcher_done);
+            tokio::spawn(async move {
+                while !done.load(Ordering::Acquire) {
+                    let snap = ctrl_obs.snapshot();
+                    if matches!(snap.phase, SessionPhase::Stopping | SessionPhase::Idle)
+                        || snap.active_device_id.is_none()
+                    {
+                        spurious.store(true, Ordering::Release);
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+
+        let video_sink_cleaned = Arc::new(AtomicBool::new(false));
+        let video_saw_handoff_stop = Arc::new(AtomicBool::new(false));
+        let video_saw_handoff_start = Arc::new(AtomicBool::new(false));
+        ctrl.start_session_with_runner(build_req(CaptureModeChoice::PrimaryMonitor), {
+            let cred = cred.clone();
+            let req_clean = Arc::clone(&audio_sink_cleaned);
+            let vid_clean = Arc::clone(&video_sink_cleaned);
+            let saw_stop = Arc::clone(&video_saw_handoff_stop);
+            let saw_start = Arc::clone(&video_saw_handoff_start);
+            let active = Arc::clone(&active_sessions);
+            move |ctx| {
+                spawn_demo_session(
+                    ctx,
+                    cred,
+                    Duration::from_millis(120),
+                    Some(vid_clean),
+                    Some(req_clean),
+                    saw_stop,
+                    saw_start,
+                    active,
+                )
+            }
+        })
+        .await;
+
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if ctrl.snapshot().phase == SessionPhase::Streaming {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Video handoff session must reach Streaming");
+
+        watcher_done.store(true, Ordering::Release);
+        let _ = watcher_task.await;
+
+        assert!(
+            !saw_spurious_disconnect.load(Ordering::Acquire),
+            "AudioOnly -> Video handoff must NEVER flash Stopping/Idle or clear active_device_id"
+        );
+        assert!(audio_saw_handoff_stop.load(Ordering::Acquire));
+        assert!(audio_sink_cleaned.load(Ordering::Acquire));
+        assert!(video_saw_handoff_start.load(Ordering::Acquire));
+        let snap_video = ctrl.snapshot();
+        assert_eq!(snap_video.phase, SessionPhase::Streaming);
+        assert!(!snap_video.audio_only);
+        assert_eq!(snap_video.active_mode, CaptureModeChoice::PrimaryMonitor);
+        assert_eq!(
+            snap_video.active_device_id.as_deref(),
+            Some(dev.id.as_str())
+        );
+
+        let mut handoff_events = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            handoff_events.push(ev);
+        }
+        assert!(
+            !handoff_events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Stopped)),
+            "AudioOnly -> Video handoff must NEVER emit EngineEvent::Stopped, got: {handoff_events:?}"
+        );
+
+        // 3. Hand off Video -> Audio-Only on the SAME DemoLoopbackReceiver!
+        let audio2_saw_handoff_stop = Arc::new(AtomicBool::new(false));
+        let audio2_saw_handoff_start = Arc::new(AtomicBool::new(false));
+        ctrl.start_session_with_runner(build_req(CaptureModeChoice::AudioOnly), {
+            let cred = cred.clone();
+            let req_clean = Arc::clone(&video_sink_cleaned);
+            let saw_stop = Arc::clone(&audio2_saw_handoff_stop);
+            let saw_start = Arc::clone(&audio2_saw_handoff_start);
+            let active = Arc::clone(&active_sessions);
+            move |ctx| {
+                spawn_demo_session(
+                    ctx,
+                    cred,
+                    Duration::from_millis(120),
+                    None,
+                    Some(req_clean),
+                    saw_stop,
+                    saw_start,
+                    active,
+                )
+            }
+        })
+        .await;
+
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if ctrl.snapshot().phase == SessionPhase::Streaming {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Video -> AudioOnly handoff must reach Streaming");
+
+        assert!(video_saw_handoff_stop.load(Ordering::Acquire));
+        assert!(video_sink_cleaned.load(Ordering::Acquire));
+        assert!(audio2_saw_handoff_start.load(Ordering::Acquire));
+        let snap_audio2 = ctrl.snapshot();
+        assert_eq!(snap_audio2.phase, SessionPhase::Streaming);
+        assert!(snap_audio2.audio_only);
+        assert_eq!(snap_audio2.active_mode, CaptureModeChoice::AudioOnly);
+
+        let mut rev_events = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            rev_events.push(ev);
+        }
+        assert!(
+            !rev_events.iter().any(|e| matches!(e, EngineEvent::Stopped)),
+            "Video -> AudioOnly handoff must NEVER emit EngineEvent::Stopped, got: {rev_events:?}"
+        );
+
+        // 4. Explicit request_stop() arriving mid-handoff drain MUST cleanly revert to Idle + Stopped!
+        let cancel_ctrl = Arc::clone(&ctrl);
+        let cancel_req = build_req(CaptureModeChoice::PrimaryMonitor);
+        let handoff_fut = tokio::spawn(async move {
+            cancel_ctrl
+                .start_session_with_runner(cancel_req, |_| {
+                    panic!("superseded start_session must not spawn a new task");
+                })
+                .await;
+        });
+        // Give start_session a moment to publish WaitingPortal and begin draining the 120 ms AudioOnly task
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        ctrl.request_stop();
+        handoff_fut.await.expect("cancelled handoff finishes");
+
+        let final_snap = ctrl.snapshot();
+        assert_eq!(
+            final_snap.phase,
+            SessionPhase::Idle,
+            "request_stop() during handoff drain must transition cleanly to Idle"
+        );
+        assert!(final_snap.active_device_id.is_none());
+        let mut stop_events = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            stop_events.push(ev);
+        }
+        assert!(
+            stop_events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Stopped)),
+            "request_stop() during handoff drain must emit EngineEvent::Stopped"
+        );
+
+        demo.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_same_device_handoff_retries_once_on_transient_453_and_reset_never_on_mismatch_or_pin(
+    ) {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let demo = throwbeam_core::DemoLoopbackReceiver::start()
+            .await
+            .expect("start demo loopback receiver");
+        let demo_addr = demo.control_addr();
+        let cred = demo.paired_credential();
+
+        // 1. Simulated transient `453 Not Enough Bandwidth` on attempt #1 -> retry succeeds!
+        {
+            let proxy = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind 453 proxy");
+            let mut dev = demo.discovered_device();
+            dev.port = proxy.local_addr().expect("453 proxy addr").port();
+
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let accepted_bg = Arc::clone(&accepted);
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut inbound, _)) = proxy.accept().await else {
+                        break;
+                    };
+                    let idx = accepted_bg.fetch_add(1, Ordering::AcqRel) + 1;
+                    if idx == 1 {
+                        let mut buf = [0u8; 512];
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(200),
+                            inbound.read(&mut buf),
+                        )
+                        .await;
+                        let _ = inbound
+                            .write_all(
+                                b"HTTP/1.1 453 Not Enough Bandwidth\r\nContent-Length: 0\r\n\r\n",
+                            )
+                            .await;
+                        drop(inbound);
+                    } else {
+                        if let Ok(mut upstream) = TcpStream::connect(demo_addr).await {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await;
+                        }
+                        break;
+                    }
+                }
+            });
+
+            let stop = SessionStop::new();
+            let (_pin_tx, mut pin_rx) = mpsc::unbounded_channel();
+            let outcome = connect_and_drive_handshake_with_handoff(
+                &dev,
+                AirPlay2Auth::PairedCredential(cred.clone()),
+                true,
+                TimingProtocolPreference::PtpWithNtpFallback,
+                SessionStreamMode::VideoAndAudio,
+                1920,
+                1080,
+                tokio::time::Instant::now(),
+                HandshakeTimeouts::DEFAULT,
+                Some(Duration::from_millis(40)),
+                &stop,
+                &mut pin_rx,
+                || {},
+                || {},
+                |_| {},
+                || {},
+            )
+            .await;
+
+            match outcome {
+                HandshakeOutcome::Ready(mut connected) => {
+                    assert_eq!(accepted.load(Ordering::Acquire), 2);
+                    assert!(connected.video_cipher.is_some());
+                    best_effort_teardown(&mut connected.client, Duration::from_millis(200)).await;
+                }
+                HandshakeOutcome::Cancelled => panic!("unexpected cancel"),
+                HandshakeOutcome::IdentityMismatch(m) => panic!("unexpected mismatch: {m}"),
+                HandshakeOutcome::Error(m) => panic!("expected retry after 453 to succeed: {m}"),
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(1), srv).await;
+        }
+
+        // 2. Simulated immediate post-teardown peer close / reset on attempt #1 -> retry succeeds!
+        {
+            let proxy = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind reset proxy");
+            let mut dev = demo.discovered_device();
+            dev.port = proxy.local_addr().expect("reset proxy addr").port();
+
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let accepted_bg = Arc::clone(&accepted);
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut inbound, _)) = proxy.accept().await else {
+                        break;
+                    };
+                    let idx = accepted_bg.fetch_add(1, Ordering::AcqRel) + 1;
+                    if idx == 1 {
+                        // Drop immediately without replying -> receiver closed control channel / EOF
+                        drop(inbound);
+                    } else {
+                        if let Ok(mut upstream) = TcpStream::connect(demo_addr).await {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await;
+                        }
+                        break;
+                    }
+                }
+            });
+
+            let stop = SessionStop::new();
+            let (_pin_tx, mut pin_rx) = mpsc::unbounded_channel();
+            let outcome = connect_and_drive_handshake_with_handoff(
+                &dev,
+                AirPlay2Auth::PairedCredential(cred.clone()),
+                true,
+                TimingProtocolPreference::PtpWithNtpFallback,
+                SessionStreamMode::AudioOnly,
+                0,
+                0,
+                tokio::time::Instant::now(),
+                HandshakeTimeouts::DEFAULT,
+                Some(Duration::from_millis(40)),
+                &stop,
+                &mut pin_rx,
+                || {},
+                || {},
+                |_| {},
+                || {},
+            )
+            .await;
+
+            match outcome {
+                HandshakeOutcome::Ready(mut connected) => {
+                    assert_eq!(accepted.load(Ordering::Acquire), 2);
+                    assert!(connected.client.protocol().is_audio_only());
+                    best_effort_teardown(&mut connected.client, Duration::from_millis(200)).await;
+                }
+                HandshakeOutcome::Cancelled => panic!("unexpected cancel"),
+                HandshakeOutcome::IdentityMismatch(m) => panic!("unexpected mismatch: {m}"),
+                HandshakeOutcome::Error(m) => {
+                    panic!("expected retry after peer close/reset to succeed: {m}")
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(1), srv).await;
+        }
+
+        // 3. Repeated resets retry AT MOST ONCE (2 total attempts); non-handoff tries only once!
+        {
+            let proxy = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind drop-all proxy");
+            let mut dev = demo.discovered_device();
+            dev.port = proxy.local_addr().expect("drop-all proxy addr").port();
+
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let accepted_bg = Arc::clone(&accepted);
+            let srv = tokio::spawn(async move {
+                while let Ok((inbound, _)) = proxy.accept().await {
+                    accepted_bg.fetch_add(1, Ordering::AcqRel);
+                    drop(inbound);
+                }
+            });
+
+            let stop = SessionStop::new();
+            let (_pin_tx, mut pin_rx) = mpsc::unbounded_channel();
+            let outcome_handoff = connect_and_drive_handshake_with_handoff(
+                &dev,
+                AirPlay2Auth::PairedCredential(cred.clone()),
+                true,
+                TimingProtocolPreference::PtpWithNtpFallback,
+                SessionStreamMode::VideoAndAudio,
+                1920,
+                1080,
+                tokio::time::Instant::now(),
+                HandshakeTimeouts::DEFAULT,
+                Some(Duration::from_millis(20)),
+                &stop,
+                &mut pin_rx,
+                || {},
+                || {},
+                |_| {},
+                || {},
+            )
+            .await;
+            assert!(matches!(outcome_handoff, HandshakeOutcome::Error(_)));
+            assert_eq!(
+                accepted.load(Ordering::Acquire),
+                2,
+                "handoff retry must happen at most once"
+            );
+
+            accepted.store(0, Ordering::Release);
+            let outcome_fresh = connect_and_drive_handshake_with_handoff(
+                &dev,
+                AirPlay2Auth::PairedCredential(cred.clone()),
+                true,
+                TimingProtocolPreference::PtpWithNtpFallback,
+                SessionStreamMode::VideoAndAudio,
+                1920,
+                1080,
+                tokio::time::Instant::now(),
+                HandshakeTimeouts::DEFAULT,
+                None,
+                &stop,
+                &mut pin_rx,
+                || {},
+                || {},
+                |_| {},
+                || {},
+            )
+            .await;
+            assert!(matches!(outcome_fresh, HandshakeOutcome::Error(_)));
+            assert_eq!(
+                accepted.load(Ordering::Acquire),
+                1,
+                "non-handoff connect must not perform handoff retry"
+            );
+
+            // Cancellation during the retry backoff aborts immediately!
+            let cancel_stop = SessionStop::new();
+            let stop_bg = Arc::clone(&cancel_stop);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(35)).await;
+                stop_bg.trigger();
+            });
+            let started = tokio::time::Instant::now();
+            let outcome_cancel = connect_and_drive_handshake_with_handoff(
+                &dev,
+                AirPlay2Auth::PairedCredential(cred.clone()),
+                true,
+                TimingProtocolPreference::PtpWithNtpFallback,
+                SessionStreamMode::VideoAndAudio,
+                1920,
+                1080,
+                tokio::time::Instant::now(),
+                HandshakeTimeouts::DEFAULT,
+                Some(Duration::from_secs(5)),
+                &cancel_stop,
+                &mut pin_rx,
+                || {},
+                || {},
+                |_| {},
+                || {},
+            )
+            .await;
+            assert!(matches!(outcome_cancel, HandshakeOutcome::Cancelled));
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "retry backoff must cancel promptly on stop.trigger()"
+            );
+
+            srv.abort();
+        }
+
+        // 4. IdentityMismatch MUST NEVER retry even when handoff_retry_backoff is Some!
+        {
+            let proxy = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mismatch proxy");
+            let mut dev = demo.discovered_device();
+            dev.port = proxy.local_addr().expect("mismatch proxy addr").port();
+
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let accepted_bg = Arc::clone(&accepted);
+            let srv = tokio::spawn(async move {
+                while let Ok((mut inbound, _)) = proxy.accept().await {
+                    accepted_bg.fetch_add(1, Ordering::AcqRel);
+                    if let Ok(mut upstream) = TcpStream::connect(demo_addr).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await;
+                    }
+                }
+            });
+
+            let mut wrong_cred = cred.clone();
+            wrong_cred.device_ltpk_hex = "22".repeat(32);
+            let stop = SessionStop::new();
+            let (_pin_tx, mut pin_rx) = mpsc::unbounded_channel();
+            let outcome = connect_and_drive_handshake_with_handoff(
+                &dev,
+                AirPlay2Auth::PairedCredential(wrong_cred),
+                false,
+                TimingProtocolPreference::PtpWithNtpFallback,
+                SessionStreamMode::VideoAndAudio,
+                1920,
+                1080,
+                tokio::time::Instant::now(),
+                HandshakeTimeouts::DEFAULT,
+                Some(Duration::from_millis(20)),
+                &stop,
+                &mut pin_rx,
+                || {},
+                || {},
+                |_| {},
+                || {},
+            )
+            .await;
+            assert!(matches!(outcome, HandshakeOutcome::IdentityMismatch(_)));
+            assert_eq!(
+                accepted.load(Ordering::Acquire),
+                1,
+                "IdentityMismatch must NEVER retry"
+            );
+            srv.abort();
+        }
+
+        // 5. WaitingPin rejection MUST NEVER retry even when handoff_retry_backoff is Some!
+        {
+            let proxy = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind pin reject listener");
+            let mut dev = demo.discovered_device();
+            dev.port = proxy.local_addr().expect("pin reject addr").port();
+
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let accepted_bg = Arc::clone(&accepted);
+            let srv = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = proxy.accept().await {
+                    accepted_bg.fetch_add(1, Ordering::AcqRel);
+                    let mut req_buf = [0u8; 1024];
+                    let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                    if String::from_utf8_lossy(&req_buf[..n]).contains("/pair-pin-start") {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        let mut m1_buf = [0u8; 1024];
+                        let _ = stream.read(&mut m1_buf).await;
+                        // Even if the receiver drops or returns 503 after PIN submission, never retry!
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                            )
+                            .await;
+                    }
+                    drop(stream);
+                }
+            });
+
+            let stop = SessionStop::new();
+            let (pin_tx, mut pin_rx) = mpsc::unbounded_channel();
+            let outcome = connect_and_drive_handshake_with_handoff(
+                &dev,
+                AirPlay2Auth::InteractiveOnScreenPin,
+                false,
+                TimingProtocolPreference::PtpWithNtpFallback,
+                SessionStreamMode::VideoAndAudio,
+                1920,
+                1080,
+                tokio::time::Instant::now(),
+                HandshakeTimeouts::DEFAULT,
+                Some(Duration::from_millis(20)),
+                &stop,
+                &mut pin_rx,
+                move || {
+                    let _ = pin_tx.send("1234".to_string());
+                },
+                || {},
+                |_| {},
+                || {},
+            )
+            .await;
+            assert!(matches!(outcome, HandshakeOutcome::Error(_)));
+            assert_eq!(
+                accepted.load(Ordering::Acquire),
+                1,
+                "WaitingPin rejection must NEVER retry"
+            );
+            srv.abort();
+        }
+
+        demo.shutdown().await;
     }
 }

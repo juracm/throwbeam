@@ -16,6 +16,7 @@ use std::fs;
 use std::io::{ErrorKind, Read};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{ChildStdout, Command, Stdio};
 use std::rc::Rc;
@@ -28,10 +29,17 @@ use pw::types::ObjectType;
 use serde::{Deserialize, Serialize};
 use throwbeam_core::{CaptureTargetMode, CredentialVault, TimingProtocolPreference};
 
+use crate::encoder::nvenc::{probe_nvenc_availability, NvencProbeInfo};
 use crate::encoder::openh264::{probe_openh264_diagnostics, OpenH264Diagnostics};
 use crate::encoder::vaapi::{probe_vaapi_diagnostics, VaApiDiagnostics};
 use crate::encoder::{probe_x264_diagnostics, X264Diagnostics};
+use crate::hardening::{
+    probe_process_hardening_status, resolve_trusted_system_binary, ProcessHardeningReport,
+};
+use crate::mpris::{probe_mpris_diagnostics, MprisDiagnostics};
 use crate::portal::PortalRestoreTokenStore;
+use crate::session_guard::{probe_inhibit_portal_diagnostics, InhibitPortalDiagnostics};
+use crate::settings::default_settings_path;
 use crate::WifiLinkMetrics;
 
 /// IEEE 1588 PTPv2 Event UDP port.
@@ -74,6 +82,41 @@ pub struct DoctorReport {
     /// Portal-independent PipeWire/PulseAudio monitor and wireless speaker discovery readiness.
     #[serde(default)]
     pub audio_only: AudioOnlyDiagnostics,
+    /// Runtime NVIDIA NVENC H.264 hardware encoder availability (experimental).
+    #[serde(default)]
+    pub nvenc: NvencProbeInfo,
+    /// `org.freedesktop.portal.Inhibit` availability for idle/sleep inhibition and lock-screen privacy.
+    #[serde(default)]
+    pub inhibit_portal: InhibitPortalDiagnostics,
+    /// Privacy-safe MPRIS2 "Now Playing" watcher readiness (counts only; zero track titles/paths).
+    #[serde(default)]
+    pub mpris: MprisDiagnostics,
+    /// Process runtime core-dump suppression (`RLIMIT_CORE=0`, `xdg-desktop-portal` compatible) and vault/settings permission posture.
+    #[serde(default)]
+    pub security_posture: SecurityPostureDiagnostics,
+}
+
+/// Host process runtime hardening and local secret-storage permissions posture.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityPostureDiagnostics {
+    /// Process runtime core-dump suppression (`RLIMIT_CORE = 0`, keeping `PR_SET_DUMPABLE` intact for `xdg-desktop-portal`) status.
+    pub process_hardening: ProcessHardeningReport,
+    /// Whether a credential vault file exists at the standard XDG config location.
+    pub credential_vault_present: bool,
+    /// Octal Unix mode of the credential vault file (e.g. `"0600"`), if present.
+    pub credential_vault_mode: Option<String>,
+    /// `true` when the credential vault is absent or a regular non-symlink `0600` file.
+    pub credential_vault_mode_0600: bool,
+    /// `true` when the credential vault path is a symlink (security warning).
+    pub credential_vault_is_symlink: bool,
+    /// Whether `settings.json` exists at the standard XDG config location.
+    pub settings_present: bool,
+    /// Octal Unix mode of `settings.json` (e.g. `"0600"`), if present.
+    pub settings_mode: Option<String>,
+    /// `true` when `settings.json` is absent or a regular non-symlink `0600` file.
+    pub settings_mode_0600: bool,
+    /// Concise, PII-free summary of process and local secret-storage security posture.
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -948,11 +991,117 @@ fn probe_pulseaudio_monitor_source_count() -> u32 {
     if !is_pulseaudio_socket_present() {
         return 0;
     }
-    let mut cmd = Command::new("pactl");
+    let mut cmd = Command::new(resolve_trusted_system_binary("pactl"));
     cmd.args(["list", "short", "sources"]).env("LC_ALL", "C");
     run_command_stdout_with_timeout(&mut cmd, PACTL_PROBE_TIMEOUT)
         .map(|stdout| parse_pactl_monitor_sources_count(&String::from_utf8_lossy(&stdout)))
         .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Default)]
+struct FileModeInspection {
+    present: bool,
+    mode_octal: Option<String>,
+    strict_0600: bool,
+    is_symlink: bool,
+}
+
+fn inspect_private_file_mode(path: Option<&Path>) -> FileModeInspection {
+    let Some(p) = path.filter(|p| p.is_absolute()) else {
+        return FileModeInspection {
+            present: false,
+            mode_octal: None,
+            strict_0600: true,
+            is_symlink: false,
+        };
+    };
+    let meta = match fs::symlink_metadata(p) {
+        Ok(meta) => meta,
+        Err(_) => {
+            return FileModeInspection {
+                present: false,
+                mode_octal: None,
+                strict_0600: true,
+                is_symlink: false,
+            };
+        }
+    };
+    let is_symlink = meta.file_type().is_symlink();
+    let mode_bits = meta.permissions().mode() & 0o777;
+    let strict_0600 = !is_symlink && meta.file_type().is_file() && mode_bits == 0o600;
+    FileModeInspection {
+        present: true,
+        mode_octal: Some(format!("{mode_bits:04o}")),
+        strict_0600,
+        is_symlink,
+    }
+}
+
+/// Inspects process runtime core-dump suppression (`RLIMIT_CORE=0`, `xdg-desktop-portal`
+/// compatible) and local vault / settings file permission posture at explicit paths without ever
+/// retaining file paths in output.
+pub fn probe_security_posture_at(
+    vault_path: Option<&Path>,
+    settings_path: Option<&Path>,
+) -> SecurityPostureDiagnostics {
+    let process_hardening = probe_process_hardening_status();
+    let vault = inspect_private_file_mode(vault_path);
+    let settings = inspect_private_file_mode(settings_path);
+
+    let proc_note = if process_hardening.is_hardened() {
+        if process_hardening.dumpable_disabled {
+            "RLIMIT_CORE=0, dumpable=0 (warning: PR_SET_DUMPABLE=0 breaks xdg-desktop-portal)"
+        } else {
+            "RLIMIT_CORE=0 (core dumps disabled, xdg-desktop-portal compatible)"
+        }
+    } else if process_hardening.skipped_by_env {
+        "coredump override env active (THROWBEAM_ALLOW_COREDUMP=1)"
+    } else {
+        "RLIMIT_CORE non-zero (core-dump suppression not active in this process)"
+    };
+
+    let vault_note = if !vault.present {
+        "vault absent".to_string()
+    } else if vault.is_symlink {
+        "vault warning: symlink detected".to_string()
+    } else if vault.strict_0600 {
+        "vault mode 0600".to_string()
+    } else {
+        format!(
+            "vault warning: loose mode {}",
+            vault.mode_octal.as_deref().unwrap_or("unknown")
+        )
+    };
+
+    let settings_note = if !settings.present {
+        "settings absent".to_string()
+    } else if settings.strict_0600 {
+        "settings mode 0600".to_string()
+    } else {
+        format!(
+            "settings mode {}",
+            settings.mode_octal.as_deref().unwrap_or("unknown")
+        )
+    };
+
+    SecurityPostureDiagnostics {
+        process_hardening,
+        credential_vault_present: vault.present,
+        credential_vault_mode: vault.mode_octal,
+        credential_vault_mode_0600: vault.strict_0600,
+        credential_vault_is_symlink: vault.is_symlink,
+        settings_present: settings.present,
+        settings_mode: settings.mode_octal,
+        settings_mode_0600: settings.strict_0600,
+        summary: format!("{proc_note}; {vault_note}; {settings_note}"),
+    }
+}
+
+/// Inspects process runtime hardening and default XDG credential vault / settings permission posture.
+pub fn probe_security_posture() -> SecurityPostureDiagnostics {
+    let vault_path = CredentialVault::default_path_checked().ok();
+    let settings_path = default_settings_path().ok();
+    probe_security_posture_at(vault_path.as_deref(), settings_path.as_deref())
 }
 
 /// Probes portal-independent PipeWire/PulseAudio audio monitor availability and primary display
@@ -1079,11 +1228,15 @@ pub async fn collect_doctor_report() -> DoctorReport {
     dri_render_nodes.sort();
 
     let vaapi = probe_vaapi_diagnostics();
+    let nvenc = probe_nvenc_availability();
     let openh264 = probe_openh264_diagnostics();
     let x264 = probe_x264_diagnostics();
     let timing = probe_timing_diagnostics();
     let adaptive_bitrate = evaluate_adaptive_bitrate_readiness(&vaapi, &openh264, &x264);
     let audio_only = probe_audio_only_diagnostics().await;
+    let inhibit_portal = probe_inhibit_portal_diagnostics().await;
+    let mpris = probe_mpris_diagnostics().await;
+    let security_posture = probe_security_posture();
 
     let wifi_raw = WifiLinkMetrics::read_from_proc();
     let wifi = WifiDiagnostics {
@@ -1093,7 +1246,7 @@ pub async fn collect_doctor_report() -> DoctorReport {
         recommended_resolution: wifi_raw.recommended_initial_resolution().to_string(),
     };
 
-    let cred_present = CredentialVault::default_path().exists();
+    let cred_present = CredentialVault::default_path_checked().is_ok_and(|p| p.exists());
     let monitor_tok =
         PortalRestoreTokenStore::for_mode(&CaptureTargetMode::PrimaryMonitor { connector: None })
             .is_some_and(|store| store.has_token());
@@ -1148,6 +1301,10 @@ pub async fn collect_doctor_report() -> DoctorReport {
         timing,
         adaptive_bitrate,
         audio_only,
+        nvenc,
+        inhibit_portal,
+        mpris,
+        security_posture,
     };
 
     report.scrubbed()
@@ -1276,6 +1433,45 @@ impl DoctorReport {
                     summary: scrub(&self.audio_only.speaker_discovery.summary),
                 },
                 summary: scrub(&self.audio_only.summary),
+            },
+            nvenc: NvencProbeInfo {
+                available: self.nvenc.available,
+                driver_api_version: scrub_opt(&self.nvenc.driver_api_version),
+                dynamic_bitrate_ready: self.nvenc.dynamic_bitrate_ready,
+                detail: scrub(&self.nvenc.detail),
+            },
+            inhibit_portal: InhibitPortalDiagnostics {
+                available: self.inhibit_portal.available,
+                portal_version: self.inhibit_portal.portal_version,
+                monitor_supported: self.inhibit_portal.monitor_supported,
+                detail: scrub(&self.inhibit_portal.detail),
+            },
+            mpris: MprisDiagnostics {
+                dbus_accessible: self.mpris.dbus_accessible,
+                active_player_count: self.mpris.active_player_count,
+                playing_player_count: self.mpris.playing_player_count,
+                artwork_policy: scrub(&self.mpris.artwork_policy),
+                detail: scrub(&self.mpris.detail),
+            },
+            security_posture: SecurityPostureDiagnostics {
+                process_hardening: ProcessHardeningReport {
+                    dumpable_disabled: self.security_posture.process_hardening.dumpable_disabled,
+                    core_dumps_disabled: self
+                        .security_posture
+                        .process_hardening
+                        .core_dumps_disabled,
+                    skipped_by_env: self.security_posture.process_hardening.skipped_by_env,
+                    prctl_error: scrub_opt(&self.security_posture.process_hardening.prctl_error),
+                    rlimit_error: scrub_opt(&self.security_posture.process_hardening.rlimit_error),
+                },
+                credential_vault_present: self.security_posture.credential_vault_present,
+                credential_vault_mode: scrub_opt(&self.security_posture.credential_vault_mode),
+                credential_vault_mode_0600: self.security_posture.credential_vault_mode_0600,
+                credential_vault_is_symlink: self.security_posture.credential_vault_is_symlink,
+                settings_present: self.security_posture.settings_present,
+                settings_mode: scrub_opt(&self.security_posture.settings_mode),
+                settings_mode_0600: self.security_posture.settings_mode_0600,
+                summary: scrub(&self.security_posture.summary),
             },
         }
     }
@@ -1410,6 +1606,22 @@ impl DoctorReport {
         ));
         if let Some(err) = &self.vaapi.error {
             out.push_str(&format!("  VA-API Note           : {err}\n"));
+        }
+        let nvenc_ver = self
+            .nvenc
+            .driver_api_version
+            .as_deref()
+            .map(|v| format!(" (API {v})"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "  NVENC (experimental)  : {}{} [ABR={}]\n",
+            self.nvenc.available, nvenc_ver, self.nvenc.dynamic_bitrate_ready
+        ));
+        if !self.nvenc.detail.is_empty() {
+            out.push_str(&format!(
+                "  NVENC Detail          : {}\n",
+                self.nvenc.detail
+            ));
         }
         out.push_str(&format!(
             "  OpenH264 Fallback     : {}{}\n",
@@ -1586,6 +1798,83 @@ impl DoctorReport {
             self.audio_only.summary
         ));
 
+        out.push_str("\n[Session Guard & Now Playing (Inhibit Portal / MPRIS)]\n");
+        out.push_str(&format!(
+            "  Inhibit Portal        : available={}, version={}, monitor_supported={}\n",
+            self.inhibit_portal.available,
+            self.inhibit_portal
+                .portal_version
+                .map(|v| format!("v{v}"))
+                .unwrap_or_else(|| "none".to_string()),
+            self.inhibit_portal.monitor_supported
+        ));
+        if !self.inhibit_portal.detail.is_empty() {
+            out.push_str(&format!(
+                "  Inhibit Portal Note   : {}\n",
+                self.inhibit_portal.detail
+            ));
+        }
+        out.push_str(&format!(
+            "  MPRIS2 Watcher        : dbus_accessible={}, players={}, playing={}\n",
+            self.mpris.dbus_accessible,
+            self.mpris.active_player_count,
+            self.mpris.playing_player_count
+        ));
+        if !self.mpris.artwork_policy.is_empty() {
+            out.push_str(&format!(
+                "  MPRIS Artwork Policy  : {}\n",
+                self.mpris.artwork_policy
+            ));
+        }
+        if !self.mpris.detail.is_empty() {
+            out.push_str(&format!(
+                "  MPRIS Note            : {}\n",
+                self.mpris.detail
+            ));
+        }
+
+        out.push_str("\n[Security Posture]\n");
+        let rlimit_status = if self.security_posture.process_hardening.core_dumps_disabled {
+            "RLIMIT_CORE=0"
+        } else {
+            "RLIMIT_CORE!=0"
+        };
+        let portal_compat = if self.security_posture.process_hardening.dumpable_disabled {
+            "PR_SET_DUMPABLE=0 (breaks xdg-desktop-portal)"
+        } else {
+            "xdg-desktop-portal compatible"
+        };
+        out.push_str(&format!(
+            "  Core Dumps Disabled   : {} ({}, env_override={}, {})\n",
+            self.security_posture.process_hardening.core_dumps_disabled,
+            rlimit_status,
+            self.security_posture.process_hardening.skipped_by_env,
+            portal_compat
+        ));
+        out.push_str(&format!(
+            "  Credential Vault Mode : {} (strict_0600={}, symlink={})\n",
+            self.security_posture
+                .credential_vault_mode
+                .as_deref()
+                .unwrap_or("absent"),
+            self.security_posture.credential_vault_mode_0600,
+            self.security_posture.credential_vault_is_symlink
+        ));
+        out.push_str(&format!(
+            "  Settings File Mode    : {} (strict_0600={})\n",
+            self.security_posture
+                .settings_mode
+                .as_deref()
+                .unwrap_or("absent"),
+            self.security_posture.settings_mode_0600
+        ));
+        if !self.security_posture.summary.is_empty() {
+            out.push_str(&format!(
+                "  Security Posture Note : {}\n",
+                self.security_posture.summary
+            ));
+        }
+
         scrub_sensitive_text_with_context(&out, home, user, hostname)
     }
 }
@@ -1705,6 +1994,15 @@ pub fn scrub_sensitive_text_with_context(
         ("ESSID", "<REDACTED_SSID>"),
         ("psi", "<REDACTED_RECEIVER_PSI>"),
         ("pi", "<REDACTED_RECEIVER_PI>"),
+        ("xesam:title", "<REDACTED_MEDIA_META>"),
+        ("xesam:artist", "<REDACTED_MEDIA_META>"),
+        ("xesam:album", "<REDACTED_MEDIA_META>"),
+        ("mpris:artUrl", "<REDACTED_ART_URL>"),
+        ("artUrl", "<REDACTED_ART_URL>"),
+        ("art_url", "<REDACTED_ART_URL>"),
+        ("now_playing_title", "<REDACTED_MEDIA_META>"),
+        ("now_playing_artist", "<REDACTED_MEDIA_META>"),
+        ("now_playing_album", "<REDACTED_MEDIA_META>"),
     ];
 
     for (key, placeholder) in sensitive_keys {
@@ -2036,7 +2334,9 @@ fn scrub_single_token(token: &str, user: Option<&str>, hostname: Option<&str>) -
         (core, "")
     };
 
-    let replaced = if is_mdns_local_hostname(stem) {
+    let replaced = if is_file_uri(stem) {
+        format!("<REDACTED_LOCAL_FILE_URI>{trailing_dot}")
+    } else if is_mdns_local_hostname(stem) {
         format!("<REDACTED_MDNS_HOST>{trailing_dot}")
     } else if is_mac_address(stem) {
         format!("<REDACTED_MAC>{trailing_dot}")
@@ -2216,6 +2516,10 @@ fn is_mdns_local_hostname(s: &str) -> bool {
     false
 }
 
+fn is_file_uri(s: &str) -> bool {
+    s.len() > 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"file://")
+}
+
 fn is_hex_secret_64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -2295,6 +2599,7 @@ Safe: 127.0.0.1:7000 and 1920x1080@60 VAEntrypointEncSliceLP";
         assert!(bundle.contains("ThrowBeam Version : v"));
         assert!(!bundle.to_ascii_lowercase().contains("airplay"));
         assert!(bundle.contains("VA-API Available"));
+        assert!(bundle.contains("NVENC (experimental)"));
         assert!(bundle.contains("OpenH264 Fallback"));
         assert!(bundle.contains("libx264 Fallback"));
         assert!(bundle.contains("PipeWire"));
@@ -2311,6 +2616,14 @@ Safe: 127.0.0.1:7000 and 1920x1080@60 VAEntrypointEncSliceLP";
         assert!(bundle.contains("Audio-Only Ready"));
         assert!(bundle.contains("Wayland ScreenCast portal required=false"));
         assert!(bundle.contains("_raop._tcp"));
+        assert!(bundle.contains("[Session Guard & Now Playing (Inhibit Portal / MPRIS)]"));
+        assert!(bundle.contains("Inhibit Portal"));
+        assert!(bundle.contains("MPRIS2 Watcher"));
+        assert!(bundle.contains("[Security Posture]"));
+        assert!(bundle.contains("Core Dumps Disabled"));
+        assert!(bundle.contains("xdg-desktop-portal compatible"));
+        assert!(!bundle.contains("Dumpable Disabled"));
+        assert!(bundle.contains("Credential Vault Mode"));
     }
 
     #[test]
@@ -3329,6 +3642,44 @@ Safe: 127.0.0.1:7000 rtsp://127.0.0.1:7000/info ::1 2001:db8::1 100.63.255.254 1
                 },
                 summary: "PipeWire monitor ready on studio-workstation (user alice, fe80::99:88%eth0, 192.168.1.50.) independent of portal; ::1 safe".to_string(),
             },
+            nvenc: NvencProbeInfo {
+                available: true,
+                driver_api_version: Some("12.2".to_string()),
+                dynamic_bitrate_ready: true,
+                detail: "NVENC API 12.2 ready on studio-workstation (/home/alice/nvenc)".to_string(),
+            },
+            inhibit_portal: InhibitPortalDiagnostics {
+                available: true,
+                portal_version: Some(3),
+                monitor_supported: true,
+                detail: "org.freedesktop.portal.Inhibit v3 ready on studio-workstation".to_string(),
+            },
+            mpris: MprisDiagnostics {
+                dbus_accessible: true,
+                active_player_count: 1,
+                playing_player_count: 1,
+                artwork_policy: "local_file_only_png_reencode_max_512px_zero_ssrf".to_string(),
+                detail: "MPRIS2 ready for alice (1 player)".to_string(),
+            },
+            security_posture: SecurityPostureDiagnostics {
+                process_hardening: ProcessHardeningReport {
+                    dumpable_disabled: false,
+                    core_dumps_disabled: true,
+                    skipped_by_env: false,
+                    prctl_error: None,
+                    rlimit_error: None,
+                },
+                credential_vault_present: true,
+                credential_vault_mode: Some("0600".to_string()),
+                credential_vault_mode_0600: true,
+                credential_vault_is_symlink: false,
+                settings_present: true,
+                settings_mode: Some("0600".to_string()),
+                settings_mode_0600: true,
+                summary:
+                    "RLIMIT_CORE=0 (core dumps disabled, xdg-desktop-portal compatible); vault mode 0600 on studio-workstation"
+                        .to_string(),
+            },
         };
 
         let forbidden = [
@@ -3376,6 +3727,8 @@ Safe: 127.0.0.1:7000 rtsp://127.0.0.1:7000/info ::1 2001:db8::1 100.63.255.254 1
             "[Audio-Only & Speaker Discovery]",
             "Audio-Only Ready      : true (Wayland ScreenCast portal required=false)",
             "Speaker Discovery     : primary-display=ready, _raop._tcp=ready",
+            "[Security Posture]",
+            "Core Dumps Disabled   : true (RLIMIT_CORE=0, env_override=false, xdg-desktop-portal compatible)",
             "127.0.0.1:7000",
             "::1",
             "<REDACTED_HOME>",
@@ -3607,5 +3960,106 @@ Safe: 127.0.0.1:7000 rtsp://127.0.0.1:7000/info ::1 2001:db8::1 100.63.255.254 1
         );
         assert_eq!(decoded.audio_only, AudioOnlyDiagnostics::default());
         assert!(!decoded.audio_only.requires_wayland_portal);
+        assert_eq!(decoded.nvenc, NvencProbeInfo::default());
+        assert_eq!(decoded.inhibit_portal, InhibitPortalDiagnostics::default());
+        assert_eq!(decoded.mpris, MprisDiagnostics::default());
+        assert_eq!(
+            decoded.security_posture,
+            SecurityPostureDiagnostics::default()
+        );
+    }
+
+    #[test]
+    fn test_doctor_v03_security_posture_and_zero_mpris_track_title_or_filename_leaks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = env::temp_dir().join(format!(
+            "throwbeam_doctor_sec_posture_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+
+        // 1. Strict 0600 vault & settings -> strict_0600 == true and path never appears in summary.
+        let vault_path = dir.join("secret_alice_credentials.json");
+        let settings_path = dir.join("secret_alice_settings.json");
+        fs::write(&vault_path, "{}").expect("write vault");
+        fs::write(&settings_path, "{}").expect("write settings");
+        fs::set_permissions(&vault_path, fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600 vault");
+        fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600 settings");
+
+        let strict = probe_security_posture_at(Some(&vault_path), Some(&settings_path));
+        assert!(strict.credential_vault_present);
+        assert_eq!(strict.credential_vault_mode.as_deref(), Some("0600"));
+        assert!(strict.credential_vault_mode_0600);
+        assert!(!strict.credential_vault_is_symlink);
+        assert!(strict.settings_present);
+        assert_eq!(strict.settings_mode.as_deref(), Some("0600"));
+        assert!(strict.settings_mode_0600);
+        assert!(!strict.summary.contains("secret_alice_credentials"));
+        assert!(!strict.summary.contains("secret_alice_settings"));
+
+        // 2. Loose 0644 vault triggers warning (strict_0600 == false).
+        fs::set_permissions(&vault_path, fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644 vault");
+        let loose = probe_security_posture_at(Some(&vault_path), Some(&settings_path));
+        assert!(loose.credential_vault_present);
+        assert_eq!(loose.credential_vault_mode.as_deref(), Some("0644"));
+        assert!(!loose.credential_vault_mode_0600);
+        assert!(loose.summary.contains("0644"));
+
+        // 3. Symlink vault detected and flagged non-strict.
+        let sym_vault = dir.join("symlink_vault.json");
+        symlink(&vault_path, &sym_vault).expect("create vault symlink");
+        let sym_posture = probe_security_posture_at(Some(&sym_vault), None);
+        assert!(sym_posture.credential_vault_present);
+        assert!(sym_posture.credential_vault_is_symlink);
+        assert!(!sym_posture.credential_vault_mode_0600);
+        assert!(sym_posture.summary.contains("symlink"));
+
+        // 4. Verify MPRIS track titles, artists, albums, cover-art filenames, file:// URIs,
+        //    and secrets are completely redacted by scrub_sensitive_text_with_context.
+        let raw_with_mpris_secrets = "\
+MPRIS event: xesam:title=\"Super Secret Unreleased Track\" xesam:artist=\"Private Artist\" xesam:album=\"Confidential Album\"
+Artwork: mpris:artUrl=\"file:///tmp/private-cover-art-2026.jpg\" artUrl=file:///var/cache/secret_album.png
+Inline URI: file:///media/music/2026-private-recording.flac
+NowPlaying: now_playing_title=\"Medical Podcast Ep 4\" now_playing_artist=\"Dr. Jane\" now_playing_album=\"Private Feed\"
+Token: restore_token=tok-very-secret-abc123
+Key: client_ltsk_hex=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"";
+
+        let scrubbed = scrub_sensitive_text_with_context(
+            raw_with_mpris_secrets,
+            Some("/home/alice"),
+            Some("alice"),
+            Some("studio-host"),
+        );
+
+        for leaked in [
+            "Super Secret Unreleased Track",
+            "Private Artist",
+            "Confidential Album",
+            "private-cover-art-2026.jpg",
+            "secret_album.png",
+            "2026-private-recording.flac",
+            "Medical Podcast Ep 4",
+            "Dr. Jane",
+            "Private Feed",
+            "tok-very-secret-abc123",
+            "0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "scrubbed doctor output leaked '{leaked}':\n{scrubbed}"
+            );
+        }
+        assert!(scrubbed.contains("<REDACTED_MEDIA_META>"));
+        assert!(scrubbed.contains("<REDACTED_ART_URL>"));
+        assert!(scrubbed.contains("<REDACTED_LOCAL_FILE_URI>"));
+        assert!(scrubbed.contains("<REDACTED_PORTAL_TOKEN>"));
+        assert!(scrubbed.contains("<REDACTED_ED25519_KEY>"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

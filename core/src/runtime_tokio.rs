@@ -12,12 +12,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{lookup_host, TcpStream, UdpSocket};
 use tokio::time::{timeout, timeout_at, Instant};
 
+use crate::airplay2::dmap::{NowPlayingMetadata, PlaybackProgress};
 use crate::airplay2::http::HttpByteDecoder;
 use crate::airplay2::ntp::ips_match;
 use crate::airplay2::AirPlay2Session;
 use crate::discovery::{
-    build_get_info_request, build_mdns_ptr_query, open_mdns_udp_socket,
-    parse_get_info_http_message, DiscoveredDevice, MdnsRecordCache, DEFAULT_AIRPLAY_PORT,
+    build_get_info_request, build_mdns_ptr_query, normalize_direct_ip_addr, open_mdns_udp_socket,
+    parse_get_info_http_message, validate_direct_ip_target, DiscoveredDevice, MdnsRecordCache,
     MDNS_MULTICAST_V4, MDNS_PORT, MDNS_RECV_BUF_BYTES, MDNS_RETRANSMIT_DELAY,
     MDNS_RETRANSMIT_MIN_TIMEOUT,
 };
@@ -1604,6 +1605,55 @@ impl<P: SansIoProtocol, R: RngSource> TokioAirPlay2Client<P, R> {
     }
 }
 
+impl<R: RngSource> TokioAirPlay2Client<AirPlay2Session, R> {
+    /// Queues and flushes a non-blocking encrypted RTSP `SET_PARAMETER` carrying DMAP/DAAP
+    /// Now-Playing track metadata (`application/x-dmap-tagged`).
+    pub async fn set_now_playing_metadata(
+        &mut self,
+        metadata: &NowPlayingMetadata,
+    ) -> Result<Vec<SessionEvent>, CoreError> {
+        let now = self.now_ns();
+        self.protocol.set_now_playing_metadata(now, metadata)?;
+        self.flush_outputs_realtime().await
+    }
+
+    /// Queues and flushes a non-blocking encrypted RTSP `SET_PARAMETER` carrying PNG or JPEG
+    /// album artwork (`image/png` or `image/jpeg`).
+    pub async fn set_artwork(
+        &mut self,
+        mime_type: &str,
+        image_bytes: &[u8],
+    ) -> Result<Vec<SessionEvent>, CoreError> {
+        let now = self.now_ns();
+        self.protocol.set_artwork(now, mime_type, image_bytes)?;
+        self.flush_outputs_realtime().await
+    }
+
+    /// Queues and flushes a non-blocking encrypted RTSP `SET_PARAMETER` carrying track playback
+    /// progress (`text/parameters`, `"progress: start/curr/end\r\n"`).
+    pub async fn set_playback_progress(
+        &mut self,
+        progress: PlaybackProgress,
+    ) -> Result<Vec<SessionEvent>, CoreError> {
+        let now = self.now_ns();
+        self.protocol.set_playback_progress(now, progress)?;
+        self.flush_outputs_realtime().await
+    }
+
+    /// Queues and flushes a non-blocking encrypted RTSP `SET_PARAMETER` carrying track playback
+    /// progress computed from microsecond position and length.
+    pub async fn set_playback_progress_us(
+        &mut self,
+        position_us: u64,
+        length_us: u64,
+    ) -> Result<Vec<SessionEvent>, CoreError> {
+        let now = self.now_ns();
+        self.protocol
+            .set_playback_progress_us(now, position_us, length_us)?;
+        self.flush_outputs_realtime().await
+    }
+}
+
 async fn readable_opt_tcp(stream: &Option<TcpStream>) -> std::io::Result<()> {
     match stream.as_ref() {
         Some(s) => s.readable().await,
@@ -1711,15 +1761,27 @@ async fn sleep_opt_instant(deadline: Option<Instant>) {
 /// Asynchronous Direct-IP Travel Mode probe: connects to an AirPlay 2 receiver via
 /// `tokio::net::TcpStream`, transmits `GET /info RTSP/1.0`, and decodes the response via
 /// [`HttpByteDecoder`] and [`parse_get_info_http_message`].
+///
+/// Enforces LAN/local scope policy by default (`allow_non_lan = false`), unconditionally
+/// rejecting cloud metadata endpoints (`169.254.169.254`). Use [`probe_direct_ip_async_with_policy`]
+/// to explicitly opt in to non-LAN/public targets.
 pub async fn probe_direct_ip_async(
     addr_str: &str,
     timeout_dur: Duration,
 ) -> Result<DiscoveredDevice, CoreError> {
-    let normalized_addr = if addr_str.contains(':') {
-        addr_str.to_string()
-    } else {
-        format!("{addr_str}:{DEFAULT_AIRPLAY_PORT}")
-    };
+    probe_direct_ip_async_with_policy(addr_str, timeout_dur, false).await
+}
+
+/// Asynchronous Direct-IP Travel Mode probe with explicit non-LAN scope policy:
+/// - Always rejects cloud metadata (`169.254.169.254`, `::ffff:169.254.169.254`, `fd00:ec2::254`),
+///   unspecified, and multicast targets, even when `allow_non_lan == true`.
+/// - Rejects [`crate::discovery::DirectIpScope::PublicNonLan`] targets unless `allow_non_lan == true`.
+pub async fn probe_direct_ip_async_with_policy(
+    addr_str: &str,
+    timeout_dur: Duration,
+    allow_non_lan: bool,
+) -> Result<DiscoveredDevice, CoreError> {
+    let normalized_addr = normalize_direct_ip_addr(addr_str);
 
     let mut addrs = timeout(timeout_dur, lookup_host(&normalized_addr))
         .await
@@ -1735,6 +1797,8 @@ pub async fn probe_direct_ip_async(
     let sock_addr = addrs
         .next()
         .ok_or_else(|| CoreError::InvalidArgument(format!("could not resolve '{addr_str}'")))?;
+
+    validate_direct_ip_target(sock_addr.ip(), allow_non_lan)?;
 
     let mut stream = timeout(timeout_dur, TcpStream::connect(sock_addr))
         .await
@@ -2962,5 +3026,31 @@ mod tests {
             .expect("recv");
         assert_eq!(&rx[..n], b"safe-reply");
         let _ = spoof_port;
+    }
+
+    #[tokio::test]
+    async fn test_probe_direct_ip_async_with_policy_blocks_cloud_metadata_and_non_lan_by_default() {
+        assert!(matches!(
+            probe_direct_ip_async_with_policy(
+                "169.254.169.254:7000",
+                Duration::from_millis(50),
+                true
+            )
+            .await,
+            Err(CoreError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            probe_direct_ip_async_with_policy(
+                "[::ffff:169.254.169.254]:7000",
+                Duration::from_millis(50),
+                true
+            )
+            .await,
+            Err(CoreError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            probe_direct_ip_async("93.184.216.34:7000", Duration::from_millis(50)).await,
+            Err(CoreError::InvalidArgument(_))
+        ));
     }
 }

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -22,6 +22,10 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use crate::airplay2::audio::{
     AIRPLAY_AUDIO_FORMAT_ALAC_44KHZ_16BIT_STEREO, AIRPLAY_AUDIO_FORMAT_ALAC_48KHZ_16BIT_STEREO,
     AIRPLAY_AUDIO_FORMAT_PCM_44KHZ_16BIT_STEREO, AIRPLAY_AUDIO_FORMAT_PCM_48KHZ_16BIT_STEREO,
+};
+use crate::airplay2::dmap::{
+    decode_dmap_listing, NowPlayingMetadata, PlaybackProgress, MIME_DMAP_TAGGED, MIME_IMAGE_JPEG,
+    MIME_IMAGE_PNG, MIME_TEXT_PARAMETERS,
 };
 use crate::airplay2::hap::{
     derive_hap_control_keys, derive_hap_event_keys, hkdf_sha512_32, HapCodec,
@@ -79,6 +83,10 @@ pub struct DemoLoopbackStats {
     pub teardowns_received: AtomicU64,
     pub negotiated_audio_sample_rate: AtomicU32,
     pub negotiated_audio_format: AtomicU64,
+    pub dmap_metadata_updates: AtomicU64,
+    pub artwork_updates: AtomicU64,
+    pub artwork_bytes_received: AtomicU64,
+    pub progress_updates: AtomicU64,
 }
 
 /// Serializable point-in-time snapshot of [`DemoLoopbackStats`].
@@ -100,6 +108,14 @@ pub struct DemoLoopbackStatsSnapshot {
     pub teardowns_received: u64,
     pub negotiated_audio_sample_rate: u32,
     pub negotiated_audio_format: u64,
+    #[serde(default)]
+    pub dmap_metadata_updates: u64,
+    #[serde(default)]
+    pub artwork_updates: u64,
+    #[serde(default)]
+    pub artwork_bytes_received: u64,
+    #[serde(default)]
+    pub progress_updates: u64,
 }
 
 impl DemoLoopbackStats {
@@ -120,8 +136,19 @@ impl DemoLoopbackStats {
             teardowns_received: self.teardowns_received.load(Ordering::Relaxed),
             negotiated_audio_sample_rate: self.negotiated_audio_sample_rate.load(Ordering::Relaxed),
             negotiated_audio_format: self.negotiated_audio_format.load(Ordering::Relaxed),
+            dmap_metadata_updates: self.dmap_metadata_updates.load(Ordering::Relaxed),
+            artwork_updates: self.artwork_updates.load(Ordering::Relaxed),
+            artwork_bytes_received: self.artwork_bytes_received.load(Ordering::Relaxed),
+            progress_updates: self.progress_updates.load(Ordering::Relaxed),
         }
     }
+}
+
+#[derive(Debug, Default)]
+struct DemoMetadataStore {
+    latest_metadata: Option<NowPlayingMetadata>,
+    latest_artwork: Option<(String, Vec<u8>)>,
+    latest_progress: Option<PlaybackProgress>,
 }
 
 struct DemoSharedState {
@@ -135,6 +162,7 @@ struct DemoSharedState {
     audio_control_port: u16,
     ntp_timing_port: u16,
     stats: Arc<DemoLoopbackStats>,
+    metadata_store: Arc<Mutex<DemoMetadataStore>>,
     /// Published once Pair-Verify completes so Event/Video listeners can derive session keys.
     session_crypto_tx: watch::Sender<Option<DemoSessionCrypto>>,
     session_crypto_rx: watch::Receiver<Option<DemoSessionCrypto>>,
@@ -153,17 +181,18 @@ struct DemoSessionCrypto {
 /// Hardware-free in-process localhost AirPlay 2 receiver (`--demo-sink`).
 ///
 /// Accepts real HomeKit HAP `Pair-Verify` (`V1`–`V4`), HAP-encrypted RTSP Phases 1–3,
-/// `POST /feedback` bplist heartbeats, `streamType = 110` `HapDataStreamChaCha` video frames,
-/// `streamType = 96` ALAC/RED audio datagrams, NTP `0xD2`/`0xD3`/`0xD4` and PTP `0xD7`
-/// `TimeAnnounce` packets, and Dual `TEARDOWN`, then discards media payloads cleanly so reviewers
-/// without an Apple TV 4K can run the complete PipeWire + VA-API + `throwbeam-core` pipeline
-/// end-to-end.
+/// `POST /feedback` bplist heartbeats, `SET_PARAMETER` DMAP metadata/artwork/progress updates,
+/// `streamType = 110` `HapDataStreamChaCha` video frames, `streamType = 96` ALAC/RED audio
+/// datagrams, NTP `0xD2`/`0xD3`/`0xD4` and PTP `0xD7` `TimeAnnounce` packets, and Dual
+/// `TEARDOWN`, then discards media payloads cleanly so reviewers without an Apple TV 4K can run
+/// the complete PipeWire + VA-API + `throwbeam-core` pipeline end-to-end.
 pub struct DemoLoopbackReceiver {
     control_addr: SocketAddr,
     ntp_timing_port: u16,
     device: DiscoveredDevice,
     credential: DeviceCredential,
     stats: Arc<DemoLoopbackStats>,
+    metadata_store: Arc<Mutex<DemoMetadataStore>>,
     shutdown: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
@@ -200,6 +229,7 @@ impl DemoLoopbackReceiver {
         let ntp_timing_port = ntp_probe_udp.local_addr()?.port();
 
         let stats = Arc::new(DemoLoopbackStats::default());
+        let metadata_store = Arc::new(Mutex::new(DemoMetadataStore::default()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (session_crypto_tx, session_crypto_rx) = watch::channel(None);
@@ -217,6 +247,7 @@ impl DemoLoopbackReceiver {
             audio_control_port,
             ntp_timing_port,
             stats: Arc::clone(&stats),
+            metadata_store: Arc::clone(&metadata_store),
             session_crypto_tx,
             session_crypto_rx,
             video_conn_tx,
@@ -293,10 +324,37 @@ impl DemoLoopbackReceiver {
             device,
             credential,
             stats,
+            metadata_store,
             shutdown,
             shutdown_tx,
             tasks,
         })
+    }
+
+    /// Returns the most recently received DMAP/DAAP Now-Playing metadata, if any.
+    pub fn latest_metadata(&self) -> Option<NowPlayingMetadata> {
+        self.metadata_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest_metadata
+            .clone()
+    }
+
+    /// Returns the most recently received album artwork `(mime_type, bytes)`, if any.
+    pub fn latest_artwork(&self) -> Option<(String, Vec<u8>)> {
+        self.metadata_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest_artwork
+            .clone()
+    }
+
+    /// Returns the most recently received playback progress update, if any.
+    pub fn latest_progress(&self) -> Option<PlaybackProgress> {
+        self.metadata_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest_progress
     }
 
     /// Returns the localhost TCP `SocketAddr` for RTSP/HTTP control connections.
@@ -618,7 +676,7 @@ async fn handle_encrypted_rtsp(
     let recv_ts = now_ms.to_string();
 
     match method {
-        "OPTIONS" | "RECORD" | "SET_PARAMETER" => Ok(build_rtsp_200(
+        "OPTIONS" | "RECORD" => Ok(build_rtsp_200(
             cseq,
             &[
                 ("X-Apple-RequestReceivedTimestamp", &recv_ts),
@@ -626,6 +684,58 @@ async fn handle_encrypted_rtsp(
             ],
             None,
         )),
+        "SET_PARAMETER" => {
+            let ct = msg
+                .header("content-type")
+                .map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if ct == MIME_DMAP_TAGGED {
+                if let Ok(meta) = decode_dmap_listing(&msg.body) {
+                    shared
+                        .stats
+                        .dmap_metadata_updates
+                        .fetch_add(1, Ordering::Relaxed);
+                    let mut store = shared
+                        .metadata_store
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    store.latest_metadata = Some(meta);
+                }
+            } else if ct == MIME_IMAGE_PNG || ct == MIME_IMAGE_JPEG {
+                shared.stats.artwork_updates.fetch_add(1, Ordering::Relaxed);
+                shared
+                    .stats
+                    .artwork_bytes_received
+                    .fetch_add(msg.body.len() as u64, Ordering::Relaxed);
+                let mut store = shared
+                    .metadata_store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                store.latest_artwork = Some((ct, msg.body.clone()));
+            } else if ct == MIME_TEXT_PARAMETERS {
+                if let Ok(text) = std::str::from_utf8(&msg.body) {
+                    if let Ok(progress) = PlaybackProgress::parse_parameter(text) {
+                        shared
+                            .stats
+                            .progress_updates
+                            .fetch_add(1, Ordering::Relaxed);
+                        let mut store = shared
+                            .metadata_store
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        store.latest_progress = Some(progress);
+                    }
+                }
+            }
+            Ok(build_rtsp_200(
+                cseq,
+                &[
+                    ("X-Apple-RequestReceivedTimestamp", &recv_ts),
+                    ("X-Apple-ProcessingTime", "0"),
+                ],
+                None,
+            ))
+        }
         "GET" if uri == "/info" => {
             shared.stats.info_requests.fetch_add(1, Ordering::Relaxed);
             Ok(build_demo_info_response(&shared.server_signing_key))
@@ -1603,6 +1713,86 @@ mod tests {
         assert!(ptp_snap.timing_packets_received > snap.timing_packets_received);
         let _ = ptp_client.request_teardown().await;
 
+        receiver.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_demo_loopback_receiver_dmap_metadata_artwork_and_progress_roundtrip() {
+        let receiver = DemoLoopbackReceiver::start()
+            .await
+            .expect("start DemoLoopbackReceiver");
+        let cfg = AirPlay2SessionConfig::new_audio_only(
+            receiver.discovered_device(),
+            AirPlay2Auth::PairedCredential(receiver.paired_credential()),
+        )
+        .with_require_paired(true);
+        let session = AirPlay2Session::new(cfg);
+        let mut client =
+            TokioAirPlay2Client::with_rng(receiver.control_addr().ip(), session, OsRng);
+        client
+            .connect_control(receiver.control_addr().port())
+            .await
+            .expect("connect control");
+        let ready = client
+            .drive_until_streaming_ready()
+            .await
+            .expect("drive to StreamingReady");
+        assert!(matches!(ready, SessionEvent::StreamingReady { .. }));
+        assert_eq!(
+            client.protocol().auth_mode(),
+            Some(crate::sans_io::SessionAuthMode::VerifiedEd25519)
+        );
+
+        let meta = NowPlayingMetadata::new("Midnight City")
+            .with_artist("M83")
+            .with_album("Hurry Up, We're Dreaming")
+            .with_persistent_id(0x1122_3344_5566_7788);
+        client
+            .set_now_playing_metadata(&meta)
+            .await
+            .expect("send DMAP metadata");
+
+        let png_bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xDE, 0xAD];
+        client
+            .set_artwork(MIME_IMAGE_PNG, &png_bytes)
+            .await
+            .expect("send PNG artwork");
+
+        client
+            .set_playback_progress_us(30_000_000, 240_000_000)
+            .await
+            .expect("send progress");
+
+        // Drive control socket responses so DemoLoopbackReceiver processes all 3 SET_PARAMETERs.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            let snap = receiver.stats().snapshot();
+            if snap.dmap_metadata_updates >= 1
+                && snap.artwork_updates >= 1
+                && snap.progress_updates >= 1
+            {
+                break;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(100), client.step()).await;
+        }
+
+        let snap = receiver.stats().snapshot();
+        assert_eq!(snap.dmap_metadata_updates, 1);
+        assert_eq!(snap.artwork_updates, 1);
+        assert_eq!(snap.artwork_bytes_received, png_bytes.len() as u64);
+        assert_eq!(snap.progress_updates, 1);
+        assert_eq!(receiver.latest_metadata(), Some(meta));
+        assert_eq!(
+            receiver.latest_artwork(),
+            Some((MIME_IMAGE_PNG.to_string(), png_bytes))
+        );
+        let prog = receiver.latest_progress().expect("recorded progress");
+        assert_eq!(
+            prog.end_rtp.wrapping_sub(prog.start_rtp),
+            240 * client.protocol().audio_sample_rate()
+        );
+
+        let _ = client.request_teardown().await;
         receiver.shutdown().await;
     }
 

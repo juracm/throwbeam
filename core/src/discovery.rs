@@ -50,6 +50,275 @@ const DIRECT_IP_BODY_INITIAL_CAP_BYTES: usize = 16 * 1024;
 pub(crate) const MDNS_RETRANSMIT_DELAY: Duration = Duration::from_millis(1100);
 /// Minimum browse timeout required to schedule a second `QM` query retransmission.
 pub(crate) const MDNS_RETRANSMIT_MIN_TIMEOUT: Duration = Duration::from_millis(1600);
+/// Maximum Unicode scalar value length enforced on sanitized receiver display/host names.
+pub const MAX_SANITIZED_DEVICE_NAME_CHARS: usize = 128;
+
+#[inline]
+fn is_unicode_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Sanitizes untrusted peer text (mDNS names, `GET /info` fields, DMAP strings) for safe terminal,
+/// log, and UI rendering:
+/// - Strips ANSI CSI (`ESC [` / `0x9B`), OSC (`ESC ] ... BEL/ST`), and DCS/SOS/PM/APC sequences,
+/// - Strips all C0/C1 control characters and DEL (`0x7F`),
+/// - Strips Unicode BiDi overrides, isolates, and directional marks (`U+061C`, `U+200E..=U+200F`,
+///   `U+202A..=U+202E`, `U+2066..=U+2069`),
+/// - Collapses runs of whitespace (`' '`, `\t`, `\r`, `\n`, Unicode whitespace) to a single `' '`
+///   and trims leading/trailing whitespace,
+/// - Caps output strictly to `<= max_chars` Unicode scalar values.
+pub fn sanitize_untrusted_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 || raw.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut chars = raw.chars().peekable();
+    let mut char_count = 0usize;
+    let mut pending_space = false;
+
+    while let Some(ch) = chars.next() {
+        // Strip ANSI/ECMA-48 escape sequences (`ESC [`, `ESC ]`, `ESC P/X/^/_`, bare `ESC`, 8-bit CSI `0x9B`).
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    while let Some(&c) = chars.peek() {
+                        if ('\x20'..='\x3F').contains(&c) {
+                            let _ = chars.next();
+                        } else {
+                            if ('\x40'..='\x7E').contains(&c) {
+                                let _ = chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('P' | 'X' | '^' | '_') => {
+                    let _ = chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch == '\u{009B}' {
+            while let Some(&c) = chars.peek() {
+                if ('\x20'..='\x3F').contains(&c) {
+                    let _ = chars.next();
+                } else {
+                    if ('\x40'..='\x7E').contains(&c) {
+                        let _ = chars.next();
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if is_unicode_bidi_control(ch) || ('\u{0080}'..='\u{009F}').contains(&ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+
+        if pending_space && !out.is_empty() {
+            if char_count.saturating_add(2) > max_chars {
+                break;
+            }
+            out.push(' ');
+            char_count += 1;
+            pending_space = false;
+        } else {
+            pending_space = false;
+        }
+
+        if char_count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        char_count += 1;
+    }
+
+    out
+}
+
+/// Sanitizes an untrusted receiver device or host name (capped to [`MAX_SANITIZED_DEVICE_NAME_CHARS`]
+/// = `128` Unicode scalar values).
+pub fn sanitize_device_name(raw: &str) -> String {
+    sanitize_untrusted_text(raw, MAX_SANITIZED_DEVICE_NAME_CHARS)
+}
+
+fn host_stem_fallback(sanitized_host: &str) -> Option<String> {
+    if is_placeholder_host_name(sanitized_host) {
+        return None;
+    }
+    let trimmed = sanitized_host.trim().trim_end_matches('.');
+    let stem = if trimmed.len() > ".local".len()
+        && trimmed[trimmed.len() - ".local".len()..].eq_ignore_ascii_case(".local")
+    {
+        trimmed[..trimmed.len() - ".local".len()].trim()
+    } else {
+        trimmed
+    };
+    let clean = sanitize_device_name(stem);
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+/// Network scope classification for Direct-IP Travel Mode probe targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DirectIpScope {
+    /// Private LAN unicast address (RFC 1918 `10/8`, `172.16/12`, `192.168/16`, RFC 6598 CGNAT
+    /// `100.64/10`, or IPv6 ULA `fc00::/7` excluding cloud metadata `fd00:ec2::254`).
+    LanPrivate,
+    /// Link-local address (`169.254.0.0/16` excluding cloud metadata `169.254.169.254`, or IPv6 `fe80::/10`).
+    LinkLocal,
+    /// Host loopback (`127.0.0.0/8` or `::1`).
+    Loopback,
+    /// Cloud instance metadata service endpoint (`169.254.169.254`, `::ffff:169.254.169.254`,
+    /// or `fd00:ec2::254`) — always rejected outright regardless of policy flags.
+    CloudMetadata,
+    /// Public Internet, unspecified, multicast, or other non-LAN routable address.
+    PublicNonLan,
+}
+
+impl DirectIpScope {
+    /// Returns `true` when the address is a safe local/LAN target (`LanPrivate`, `LinkLocal`, `Loopback`).
+    #[inline]
+    pub const fn is_lan_or_local(self) -> bool {
+        matches!(self, Self::LanPrivate | Self::LinkLocal | Self::Loopback)
+    }
+
+    /// Returns `true` when the address targets a cloud instance metadata endpoint (`169.254.169.254`).
+    #[inline]
+    pub const fn is_cloud_metadata(self) -> bool {
+        matches!(self, Self::CloudMetadata)
+    }
+
+    /// Returns `true` when the address requires explicit `allow_non_lan = true` opt-in.
+    #[inline]
+    pub const fn requires_explicit_non_lan_opt_in(self) -> bool {
+        matches!(self, Self::PublicNonLan)
+    }
+}
+
+#[inline]
+fn canonicalize_direct_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+/// Classifies an [`IpAddr`] into a [`DirectIpScope`], canonicalizing IPv4-mapped IPv6 addresses
+/// (`::ffff:a.b.c.d`) so mapped addresses cannot bypass cloud-metadata or non-LAN checks.
+pub fn classify_direct_ip(ip: IpAddr) -> DirectIpScope {
+    let canonical = canonicalize_direct_ip(ip);
+
+    match canonical {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            if octets == [169, 254, 169, 254] {
+                DirectIpScope::CloudMetadata
+            } else if v4.is_loopback() {
+                DirectIpScope::Loopback
+            } else if v4.is_link_local() {
+                DirectIpScope::LinkLocal
+            } else if v4.is_private() || (octets[0] == 100 && (octets[1] & 0xC0) == 64) {
+                DirectIpScope::LanPrivate
+            } else {
+                DirectIpScope::PublicNonLan
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
+                DirectIpScope::CloudMetadata
+            } else if v6.is_loopback() {
+                DirectIpScope::Loopback
+            } else if is_ipv6_unicast_link_local(v6) {
+                DirectIpScope::LinkLocal
+            } else if (v6.segments()[0] & 0xfe00) == 0xfc00 {
+                DirectIpScope::LanPrivate
+            } else {
+                DirectIpScope::PublicNonLan
+            }
+        }
+    }
+}
+
+/// Validates a Direct-IP target address against ThrowBeam's SSRF / non-LAN guardrails:
+/// - Canonicalizes IPv4-mapped IPv6 (`::ffff:a.b.c.d`) first so mapped syntax cannot bypass checks.
+/// - Unconditionally rejects unspecified (`0.0.0.0` / `::` / `::ffff:0.0.0.0`), multicast,
+///   IPv4 broadcast (`255.255.255.255` / `::ffff:255.255.255.255`), and cloud metadata
+///   (`169.254.169.254` / `::ffff:169.254.169.254` / `fd00:ec2::254`) endpoints, even when
+///   `allow_non_lan == true`.
+/// - Rejects [`DirectIpScope::PublicNonLan`] addresses unless `allow_non_lan == true`.
+pub fn validate_direct_ip_target(
+    ip: IpAddr,
+    allow_non_lan: bool,
+) -> Result<DirectIpScope, CoreError> {
+    let canonical = canonicalize_direct_ip(ip);
+    let is_broadcast = matches!(canonical, IpAddr::V4(v4) if v4.is_broadcast());
+    if canonical.is_unspecified() || canonical.is_multicast() || is_broadcast {
+        return Err(CoreError::InvalidArgument(format!(
+            "refusing Direct-IP probe to unspecified, multicast, or broadcast target '{ip}'"
+        )));
+    }
+    let scope = classify_direct_ip(canonical);
+    match scope {
+        DirectIpScope::CloudMetadata => Err(CoreError::InvalidArgument(format!(
+            "refusing Direct-IP probe to cloud metadata endpoint '{ip}'"
+        ))),
+        DirectIpScope::PublicNonLan if !allow_non_lan => Err(CoreError::InvalidArgument(format!(
+            "refusing Direct-IP probe to non-LAN/public target '{ip}' (explicit allow_non_lan opt-in required)"
+        ))),
+        _ => Ok(scope),
+    }
+}
+
+/// Normalizes a Direct-IP target string by appending `DEFAULT_AIRPLAY_PORT` (`7000`) when no port
+/// is specified, properly bracketing bare IPv6 literals.
+pub(crate) fn normalize_direct_ip_addr(addr_str: &str) -> String {
+    let trimmed = addr_str.trim();
+    if trimmed.parse::<Ipv6Addr>().is_ok() {
+        format!("[{trimmed}]:{DEFAULT_AIRPLAY_PORT}")
+    } else if trimmed.contains(':') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}:{DEFAULT_AIRPLAY_PORT}")
+    }
+}
 
 /// Parsed 64-bit AirPlay 2 receiver capability bitmask (`features` / `ft`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,15 +738,31 @@ impl DiscoveredDevice {
         }
 
         if device_id.is_empty() {
-            device_id = clean_name.clone();
+            device_id = sanitize_device_name(&clean_name);
+        } else if !is_mac_device_id(&device_id) {
+            device_id = sanitize_device_name(&device_id);
         }
+        let sanitized_host = host_name
+            .map(|h| sanitize_device_name(h.trim_end_matches('.')))
+            .filter(|h| !h.is_empty());
+
+        let sanitized_friendly = sanitize_device_name(&friendly_name);
+        let friendly_name = if sanitized_friendly.is_empty() {
+            sanitized_host
+                .as_deref()
+                .and_then(host_stem_fallback)
+                .unwrap_or_else(|| "Wireless Display".to_string())
+        } else {
+            sanitized_friendly
+        };
 
         let model = txt_map
             .get("model")
             .filter(|s| !is_unknown_model(s))
             .or_else(|| txt_map.get("am").filter(|s| !is_unknown_model(s)))
             .or_else(|| txt_map.get("manufacturer").filter(|s| !is_unknown_model(s)))
-            .cloned()
+            .map(|s| sanitize_device_name(s))
+            .filter(|s| !is_unknown_model(s))
             .or_else(|| {
                 txt_map
                     .get("osvers")
@@ -513,18 +798,16 @@ impl DiscoveredDevice {
         let pairing_id = txt_map
             .get("pi")
             .or_else(|| txt_map.get("psi"))
-            .filter(|s| !s.is_empty())
-            .cloned();
+            .map(|s| sanitize_device_name(s))
+            .filter(|s| !s.is_empty());
         let source_version = txt_map
             .get("srcvers")
             .or_else(|| txt_map.get("vs"))
-            .filter(|s| !s.is_empty())
-            .cloned();
+            .map(|s| sanitize_device_name(s))
+            .filter(|s| !s.is_empty());
 
-        let resolved_host = host_name
-            .map(|h| h.trim_end_matches('.').to_string())
-            .filter(|h| !h.is_empty())
-            .unwrap_or_else(|| format!("{}.local", friendly_name.replace(' ', "-")));
+        let resolved_host =
+            sanitized_host.unwrap_or_else(|| format!("{}.local", friendly_name.replace(' ', "-")));
 
         Self {
             id: device_id,
@@ -587,12 +870,15 @@ impl DiscoveredDevice {
             }
         }
 
-        if !is_placeholder_name(&other.name) && (is_placeholder_name(&self.name) || other_auth) {
-            self.name = other.name.clone();
+        let other_name_clean = sanitize_device_name(&other.name);
+        if !is_placeholder_name(&other_name_clean)
+            && (is_placeholder_name(&self.name) || other_auth)
+        {
+            self.name = other_name_clean;
         }
 
-        let other_host_clean = other.host_name.trim().trim_end_matches('.');
-        if !is_placeholder_host_name(other_host_clean) {
+        let other_host_clean = sanitize_device_name(other.host_name.trim().trim_end_matches('.'));
+        if !is_placeholder_host_name(&other_host_clean) {
             let preserve_mdns_host_over_direct_ip = self_auth
                 && self.discovery_source == DiscoverySource::MdnsMulticast
                 && other.discovery_source == DiscoverySource::DirectIpGetInfo
@@ -600,17 +886,18 @@ impl DiscoveredDevice {
             if is_placeholder_host_name(&self.host_name)
                 || (other_auth && !preserve_mdns_host_over_direct_ip)
             {
-                self.host_name = other_host_clean.to_string();
+                self.host_name = other_host_clean;
             }
         }
 
         self.features = AirPlayFeatures(self.features.bits() | other.features.bits());
         self.status_flags =
             AirPlayStatusFlags(self.status_flags.bits() | other.status_flags.bits());
-        if (is_unknown_model(&self.model) && !is_unknown_model(&other.model))
-            || (!is_macos_model(&self.model) && is_macos_model(&other.model))
+        let other_model_clean = sanitize_device_name(&other.model);
+        if (is_unknown_model(&self.model) && !is_unknown_model(&other_model_clean))
+            || (!is_macos_model(&self.model) && is_macos_model(&other_model_clean))
         {
-            self.model = other.model.clone();
+            self.model = other_model_clean;
         }
         if self.public_key_hex.is_none() && other.public_key_hex.is_some() {
             self.public_key_hex = other.public_key_hex.clone();
@@ -990,12 +1277,24 @@ pub fn parse_get_info_http_message(
 
 /// Direct-IP Travel Mode: Probes an AirPlay 2 receiver via unicast TCP `GET /info`
 /// when hotel, conference room, or enterprise Wi-Fi blocks multicast mDNS.
+///
+/// Enforces LAN/local scope policy by default (`allow_non_lan = false`), unconditionally
+/// rejecting cloud metadata endpoints (`169.254.169.254`). Use [`probe_direct_ip_with_policy`]
+/// to explicitly opt in to non-LAN/public targets.
 pub fn probe_direct_ip(addr_str: &str, timeout: Duration) -> Result<DiscoveredDevice, CoreError> {
-    let normalized_addr = if addr_str.contains(':') {
-        addr_str.to_string()
-    } else {
-        format!("{addr_str}:{DEFAULT_AIRPLAY_PORT}")
-    };
+    probe_direct_ip_with_policy(addr_str, timeout, false)
+}
+
+/// Direct-IP Travel Mode probe with explicit non-LAN scope policy:
+/// - Always rejects cloud metadata (`169.254.169.254`, `::ffff:169.254.169.254`, `fd00:ec2::254`),
+///   unspecified, and multicast endpoints, even when `allow_non_lan == true`.
+/// - Rejects [`DirectIpScope::PublicNonLan`] targets unless `allow_non_lan == true`.
+pub fn probe_direct_ip_with_policy(
+    addr_str: &str,
+    timeout: Duration,
+    allow_non_lan: bool,
+) -> Result<DiscoveredDevice, CoreError> {
+    let normalized_addr = normalize_direct_ip_addr(addr_str);
 
     let sock_addr: SocketAddr = normalized_addr
         .to_socket_addrs()
@@ -1004,6 +1303,8 @@ pub fn probe_direct_ip(addr_str: &str, timeout: Duration) -> Result<DiscoveredDe
         })?
         .next()
         .ok_or_else(|| CoreError::InvalidArgument(format!("could not resolve '{addr_str}'")))?;
+
+    validate_direct_ip_target(sock_addr.ip(), allow_non_lan)?;
 
     let deadline = Instant::now() + timeout;
     let mut stream = TcpStream::connect_timeout(&sock_addr, timeout)?;
@@ -1047,6 +1348,13 @@ pub fn parse_get_info_response(
         .or_else(|| dict.get("macaddress"))
         .and_then(BplistValue::as_str)
         .map(normalize_device_id_str)
+        .map(|s| {
+            if is_mac_device_id(&s) {
+                s
+            } else {
+                sanitize_device_name(&s)
+            }
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "00:00:00:00:00:00".to_string());
 
@@ -1055,33 +1363,34 @@ pub fn parse_get_info_response(
         .or_else(|| dict.get("deviceName"))
         .or_else(|| dict.get("friendlyName"))
         .and_then(BplistValue::as_str)
-        .map(str::trim)
+        .map(sanitize_device_name)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Wireless Display")
-        .to_string();
+        .unwrap_or_else(|| "Wireless Display".to_string());
 
     let model = dict
         .get("model")
         .and_then(BplistValue::as_str)
+        .map(sanitize_device_name)
         .filter(|s| !is_unknown_model(s))
         .or_else(|| {
             dict.get("modelName")
                 .and_then(BplistValue::as_str)
+                .map(sanitize_device_name)
                 .filter(|s| !is_unknown_model(s))
         })
         .or_else(|| {
             dict.get("am")
                 .and_then(BplistValue::as_str)
+                .map(sanitize_device_name)
                 .filter(|s| !is_unknown_model(s))
         })
         .or_else(|| {
             dict.get("manufacturer")
                 .and_then(BplistValue::as_str)
+                .map(sanitize_device_name)
                 .filter(|s| !is_unknown_model(s))
         })
-        .map(str::trim)
-        .unwrap_or("Unknown")
-        .to_string();
+        .unwrap_or_else(|| "Unknown".to_string());
 
     let features = match dict.get("features").or_else(|| dict.get("ft")) {
         Some(BplistValue::UInt(v)) => AirPlayFeatures(*v),
@@ -1111,16 +1420,16 @@ pub fn parse_get_info_response(
         .get("pi")
         .or_else(|| dict.get("psi"))
         .and_then(BplistValue::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(String::from);
+        .map(sanitize_device_name)
+        .filter(|s| !s.is_empty());
 
     let source_version = dict
         .get("sourceVersion")
         .or_else(|| dict.get("srcvers"))
         .or_else(|| dict.get("vs"))
         .and_then(BplistValue::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(String::from);
+        .map(sanitize_device_name)
+        .filter(|s| !s.is_empty());
 
     let max_display_mode = dict.get("displays").and_then(|v| match v {
         BplistValue::Array(arr) => arr
@@ -4484,5 +4793,166 @@ mod tests {
         ok_srv.join().expect("join large valid server");
         assert_eq!(dev.id, "02:AA:BB:CC:DD:99");
         assert_eq!(dev.name, "Conference TV");
+    }
+
+    #[test]
+    fn test_device_name_sanitization_strips_ansi_bidi_controls_and_caps_length() {
+        let hostile = format!(
+            "\x1b[31mEvil\x1b[0m \x1b]0;pwn\x07\u{202E}Living\u{2066}\t\r\n  Room\u{061C}\x00\x7f\u{0085} {}",
+            "X".repeat(200)
+        );
+        let clean = sanitize_device_name(&hostile);
+        assert_eq!(clean.chars().count(), MAX_SANITIZED_DEVICE_NAME_CHARS);
+        assert!(clean.starts_with("Evil Living Room X"));
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\u{202E}'));
+        assert!(!clean.contains('\u{2066}'));
+        assert!(!clean.contains('\u{061C}'));
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\0'));
+
+        // Applied consistently on both mDNS from_txt and GET /info paths.
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+        let mdns_dev = DiscoveredDevice::from_txt(
+            "02AABBCCDD01@\x1b[2J\u{202E}Kitchen\t\nTV",
+            Some("\x1b[31mKitchen\u{202E}-TV.local."),
+            ip,
+            7000,
+            &["model=\x1b[1mAppleTV14,1\x1b[0m".to_string()],
+        );
+        assert_eq!(mdns_dev.name, "Kitchen TV");
+        assert_eq!(mdns_dev.host_name, "Kitchen-TV.local");
+        assert_eq!(mdns_dev.model, "AppleTV14,1");
+
+        let mut info_dict = BTreeMap::new();
+        info_dict.insert(
+            "deviceID".to_string(),
+            BplistValue::String("02:AA:BB:CC:DD:01".to_string()),
+        );
+        info_dict.insert(
+            "name".to_string(),
+            BplistValue::String("\x1b]0;spoof\x07\u{202E}Office\r\nDisplay".to_string()),
+        );
+        info_dict.insert(
+            "model".to_string(),
+            BplistValue::String("LG\x1b[31m webOS\u{2067} TV".to_string()),
+        );
+        let info_dev =
+            parse_get_info_response(&encode_bplist(&BplistValue::Dict(info_dict)), ip, 7000)
+                .expect("sanitized /info");
+        assert_eq!(info_dev.name, "Office Display");
+        assert_eq!(info_dev.host_name, "Office-Display.local");
+        assert_eq!(info_dev.model, "LG webOS TV");
+
+        // Malformed RAOP instance with empty friendly part falls back to sanitized host stem
+        // (ignoring placeholder hosts like localhost.local).
+        let raop_host_fallback = DiscoveredDevice::from_txt(
+            "AABBCCDDEE97@",
+            Some("Bath-Speaker.LOCAL."),
+            ip,
+            5000,
+            &["am=Sonos Roam".to_string()],
+        );
+        assert_eq!(raop_host_fallback.id, "AA:BB:CC:DD:EE:97");
+        assert_eq!(raop_host_fallback.name, "Bath-Speaker");
+
+        let raop_placeholder_host =
+            DiscoveredDevice::from_txt("AABBCCDDEE98@", Some("localhost.local."), ip, 5000, &[]);
+        assert_eq!(raop_placeholder_host.name, "Wireless Display");
+    }
+
+    #[test]
+    fn test_direct_ip_scope_classification_and_ssrf_policy() {
+        assert_eq!(
+            classify_direct_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50))),
+            DirectIpScope::LanPrivate
+        );
+        assert_eq!(
+            classify_direct_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 12))),
+            DirectIpScope::LanPrivate
+        );
+        assert_eq!(
+            classify_direct_ip(IpAddr::V4(Ipv4Addr::new(172, 16, 4, 2))),
+            DirectIpScope::LanPrivate
+        );
+        assert_eq!(
+            classify_direct_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 1, 9))),
+            DirectIpScope::LanPrivate
+        );
+        assert_eq!(
+            classify_direct_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 10, 20))),
+            DirectIpScope::LinkLocal
+        );
+        assert_eq!(
+            classify_direct_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            DirectIpScope::Loopback
+        );
+        assert_eq!(
+            classify_direct_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))),
+            DirectIpScope::CloudMetadata
+        );
+        // IPv4-mapped IPv6 cloud metadata MUST NOT bypass classification!
+        assert_eq!(
+            classify_direct_ip(IpAddr::V6(Ipv6Addr::new(
+                0, 0, 0, 0, 0, 0xffff, 0xa9fe, 0xa9fe
+            ))),
+            DirectIpScope::CloudMetadata
+        );
+        assert_eq!(
+            classify_direct_ip(IpAddr::V6(Ipv6Addr::new(
+                0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254
+            ))),
+            DirectIpScope::CloudMetadata
+        );
+        assert_eq!(
+            classify_direct_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+            DirectIpScope::PublicNonLan
+        );
+
+        // Cloud metadata is rejected outright even when allow_non_lan == true.
+        assert!(matches!(
+            probe_direct_ip_with_policy("169.254.169.254:7000", Duration::from_millis(50), true),
+            Err(CoreError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            probe_direct_ip_with_policy(
+                "[::ffff:169.254.169.254]:7000",
+                Duration::from_millis(50),
+                true
+            ),
+            Err(CoreError::InvalidArgument(_))
+        ));
+
+        // Unspecified, multicast, and broadcast targets (including IPv4-mapped IPv6 forms)
+        // are unconditionally rejected even when allow_non_lan == true.
+        for blocked in [
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V6(Ipv4Addr::UNSPECIFIED.to_ipv6_mapped()),
+            IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
+            IpAddr::V6(Ipv4Addr::new(224, 0, 0, 1).to_ipv6_mapped()),
+            IpAddr::V6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::BROADCAST),
+            IpAddr::V6(Ipv4Addr::BROADCAST.to_ipv6_mapped()),
+        ] {
+            assert!(
+                matches!(
+                    validate_direct_ip_target(blocked, true),
+                    Err(CoreError::InvalidArgument(_))
+                ),
+                "expected unconditional rejection for {blocked}"
+            );
+        }
+
+        // Public non-LAN target is blocked by default policy without touching the network.
+        assert!(matches!(
+            probe_direct_ip("93.184.216.34:7000", Duration::from_millis(50)),
+            Err(CoreError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_direct_ip_target(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), true),
+            Ok(DirectIpScope::PublicNonLan)
+        ));
     }
 }

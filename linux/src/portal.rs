@@ -9,12 +9,13 @@
 //! validates compositor source/cursor capabilities, and monitors D-Bus session closure.
 
 use std::env;
-use std::fs;
-use std::io::Write;
+use std::ffi::OsStr;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ashpd::desktop::screencast::{
@@ -23,8 +24,14 @@ use ashpd::desktop::screencast::{
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode, ResponseError, Session};
 use ashpd::{Error as AshpdError, PortalError, WindowIdentifier};
-use throwbeam_core::{CaptureTargetMode, CoreError};
+use throwbeam_core::{encode_hex, CaptureTargetMode, CoreError};
 use tokio::task::JoinHandle;
+use zeroize::{Zeroize, Zeroizing};
+
+/// Maximum portal restore token file size accepted on read/write (16 KiB).
+pub const MAX_RESTORE_TOKEN_BYTES: usize = 16 * 1024;
+
+static PORTAL_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Persistent storage for Wayland `xdg-desktop-portal` ScreenCast `restore_token`s.
 ///
@@ -83,75 +90,152 @@ impl PortalRestoreTokenStore {
         self.load().ok().flatten().is_some()
     }
 
-    /// Loads a previously persisted `restore_token`, returning `None` if absent or empty.
-    pub fn load(&self) -> Result<Option<String>, CoreError> {
-        match fs::read_to_string(&self.path) {
-            Ok(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(trimmed.to_string()))
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Backwards-compatible fallback for PrimaryMonitor reading legacy `portal_restore_token`
-                // in the same state directory.
-                if self.path.file_name().and_then(|n| n.to_str())
-                    == Some("portal_restore_token_monitor")
+    /// Loads a previously persisted `restore_token` into a zeroizing buffer, returning `None` if
+    /// absent or empty.
+    ///
+    /// Rejects symlinks, non-regular files, and files exceeding `16 KiB`.
+    pub fn load_zeroizing(&self) -> Result<Option<Zeroizing<String>>, CoreError> {
+        match read_restore_token_file(&self.path) {
+            Ok(Some(token)) => Ok(Some(token)),
+            Ok(None) => {
+                // Backwards-compatible fallback for PrimaryMonitor reading legacy
+                // `portal_restore_token` in the same state directory (only when primary file
+                // is absent, using the same symlink/size/zeroize hardening).
+                if fs::symlink_metadata(&self.path).is_err()
+                    && self.path.file_name().and_then(|n| n.to_str())
+                        == Some("portal_restore_token_monitor")
                 {
                     let legacy = self.path.with_file_name("portal_restore_token");
-                    if let Ok(raw) = fs::read_to_string(&legacy) {
-                        let trimmed = raw.trim();
-                        if !trimmed.is_empty() {
-                            return Ok(Some(trimmed.to_string()));
-                        }
-                    }
+                    return read_restore_token_file(&legacy);
                 }
                 Ok(None)
             }
-            Err(e) => Err(CoreError::Capture(format!(
-                "failed to read portal restore token '{}': {e}",
-                self.path.display()
-            ))),
+            Err(e) => Err(e),
         }
     }
 
-    /// Atomically persists `token` with `0600` permissions (write temp + rename).
+    /// Loads a previously persisted `restore_token`, returning `None` if absent or empty.
+    ///
+    /// Rejects symlinks, non-regular files, and files exceeding `16 KiB`.
+    pub fn load(&self) -> Result<Option<String>, CoreError> {
+        self.load_zeroizing()
+            .map(|opt| opt.map(|tok| (*tok).clone()))
+    }
+
+    /// Atomically persists `token` with `0600` permissions using `O_CREAT | O_EXCL` with a
+    /// cryptographic random nonce, enforcing `0700` on the `throwbeam/` parent directory and
+    /// rejecting symlinks.
     pub fn save(&self, token: &str) -> Result<(), CoreError> {
         let trimmed = token.trim();
         if trimmed.is_empty() {
             return self.clear();
         }
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
+        if trimmed.len() > MAX_RESTORE_TOKEN_BYTES {
+            return Err(CoreError::Capture(format!(
+                "portal restore token exceeds maximum size of {MAX_RESTORE_TOKEN_BYTES} bytes"
+            )));
+        }
+
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(parent_meta) = fs::symlink_metadata(parent) {
+                if parent_meta.file_type().is_symlink() {
+                    return Err(CoreError::Capture(format!(
+                        "refusing to write portal restore token into symlink directory '{}'",
+                        parent.display()
+                    )));
+                }
+            }
+            let parent_existed = parent.exists();
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| {
+                    CoreError::Capture(format!(
+                        "failed to create portal restore token directory '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+            if !parent_existed || parent.file_name() == Some(OsStr::new("throwbeam")) {
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                    CoreError::Capture(format!(
+                        "failed to enforce 0700 permissions on portal restore token directory '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+
+        if let Ok(dest_meta) = fs::symlink_metadata(&self.path) {
+            if dest_meta.file_type().is_symlink() {
+                return Err(CoreError::Capture(format!(
+                    "refusing to overwrite portal restore token symlink '{}'",
+                    self.path.display()
+                )));
+            }
+            if !dest_meta.file_type().is_file() {
+                return Err(CoreError::Capture(format!(
+                    "refusing to overwrite non-regular portal restore token path '{}'",
+                    self.path.display()
+                )));
+            }
+        }
+
+        let base_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("portal_restore_token");
+        let pid = std::process::id();
+
+        let mut created: Option<(PathBuf, fs::File)> = None;
+        for _ in 0..16 {
+            let seq = PORTAL_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let mut nonce = [0u8; 8];
+            getrandom::getrandom(&mut nonce).map_err(|e| {
                 CoreError::Capture(format!(
-                    "failed to create portal restore token directory '{}': {e}",
-                    parent.display()
+                    "failed to generate random nonce for portal restore token temp file: {e}"
                 ))
             })?;
-        }
-        let tmp_name = match self.path.file_name().and_then(|n| n.to_str()) {
-            Some(name) => format!(".{name}.{}.tmp", std::process::id()),
-            None => format!(".portal_restore_token.{}.tmp", std::process::id()),
-        };
-        let tmp_path = self.path.with_file_name(tmp_name);
-        let write_res = (|| -> std::io::Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
+            let tmp_name = format!(".{base_name}.{pid}.{seq}.{}.tmp", encode_hex(&nonce));
+            let candidate = self.path.with_file_name(tmp_name);
+            match OpenOptions::new()
+                .create_new(true)
                 .write(true)
                 .mode(0o600)
-                .open(&tmp_path)?;
-            // Enforce 0600 even if a stale temp file already existed with looser mode bits.
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(CoreError::Capture(format!(
+                        "failed to create temporary portal restore token file '{}': {e}",
+                        candidate.display()
+                    )));
+                }
+            }
+        }
+
+        let (tmp_path, mut file) = created.ok_or_else(|| {
+            CoreError::Capture(
+                "failed to allocate unique temporary file for portal restore token".to_string(),
+            )
+        })?;
+
+        let payload = Zeroizing::new(format!("{trimmed}\n"));
+        let write_res = (|| -> std::io::Result<()> {
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            file.write_all(trimmed.as_bytes())?;
-            file.write_all(b"\n")?;
+            file.write_all(payload.as_bytes())?;
             file.sync_all()?;
             drop(file);
             fs::rename(&tmp_path, &self.path)?;
             Ok(())
         })();
+        drop(payload);
+
         if let Err(e) = write_res {
             let _ = fs::remove_file(&tmp_path);
             return Err(CoreError::Capture(format!(
@@ -179,12 +263,103 @@ impl PortalRestoreTokenStore {
     }
 }
 
+fn read_restore_token_file(path: &Path) -> Result<Option<Zeroizing<String>>, CoreError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(CoreError::Capture(format!(
+                "failed to stat portal restore token '{}': {e}",
+                path.display()
+            )));
+        }
+    };
+
+    if meta.file_type().is_symlink() {
+        return Err(CoreError::Capture(format!(
+            "refusing to read portal restore token symlink '{}'",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(CoreError::Capture(format!(
+            "refusing to read non-regular portal restore token '{}'",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_RESTORE_TOKEN_BYTES as u64 {
+        return Err(CoreError::Capture(format!(
+            "portal restore token '{}' exceeds maximum size of {MAX_RESTORE_TOKEN_BYTES} bytes",
+            path.display()
+        )));
+    }
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| {
+            CoreError::Capture(format!(
+                "failed to open portal restore token '{}': {e}",
+                path.display()
+            ))
+        })?;
+
+    let fd_meta = file.metadata().map_err(|e| {
+        CoreError::Capture(format!(
+            "failed to inspect portal restore token '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if !fd_meta.file_type().is_file() {
+        return Err(CoreError::Capture(format!(
+            "refusing to read non-regular portal restore token '{}'",
+            path.display()
+        )));
+    }
+
+    let mut raw_bytes = Zeroizing::new(Vec::new());
+    let limit = (MAX_RESTORE_TOKEN_BYTES as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut raw_bytes).map_err(|e| {
+        CoreError::Capture(format!(
+            "failed to read portal restore token '{}': {e}",
+            path.display()
+        ))
+    })?;
+
+    if raw_bytes.len() > MAX_RESTORE_TOKEN_BYTES {
+        return Err(CoreError::Capture(format!(
+            "portal restore token '{}' exceeds maximum size of {MAX_RESTORE_TOKEN_BYTES} bytes",
+            path.display()
+        )));
+    }
+
+    let raw_str = Zeroizing::new(String::from_utf8(std::mem::take(&mut *raw_bytes)).map_err(
+        |e| {
+            let err_msg = e.utf8_error().to_string();
+            let mut bad_bytes = e.into_bytes();
+            bad_bytes.zeroize();
+            CoreError::Capture(format!(
+                "portal restore token '{}' is not valid UTF-8: {err_msg}",
+                path.display()
+            ))
+        },
+    )?);
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(Zeroizing::new(trimmed.to_string())))
+    }
+}
+
 /// Resolves the user-private `restore_token` path:
 /// 1. `$XDG_STATE_HOME/throwbeam/portal_restore_token`
 /// 2. `$HOME/.local/state/throwbeam/portal_restore_token`
 /// 3. `$XDG_RUNTIME_DIR/throwbeam/portal_restore_token`
 ///
-/// Returns `None` if none of those environment variables are set (never falls back to `/tmp`).
+/// Requires an absolute directory path and returns `None` if none of those environment variables
+/// are set to an absolute path (never falls back to `/tmp` or CWD).
 pub fn default_restore_token_path() -> Option<PathBuf> {
     let xdg_state_home = env::var("XDG_STATE_HOME").ok();
     let home = env::var("HOME").ok();
@@ -202,27 +377,27 @@ fn resolve_restore_token_path(
     xdg_runtime_dir: Option<&str>,
 ) -> Option<PathBuf> {
     if let Some(state_home) = xdg_state_home.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(
-            PathBuf::from(state_home)
-                .join("throwbeam")
-                .join("portal_restore_token"),
-        );
+        let p = Path::new(state_home);
+        if p.is_absolute() {
+            return Some(p.join("throwbeam").join("portal_restore_token"));
+        }
     }
     if let Some(home_dir) = home.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(
-            PathBuf::from(home_dir)
-                .join(".local")
-                .join("state")
-                .join("throwbeam")
-                .join("portal_restore_token"),
-        );
+        let p = Path::new(home_dir);
+        if p.is_absolute() {
+            return Some(
+                p.join(".local")
+                    .join("state")
+                    .join("throwbeam")
+                    .join("portal_restore_token"),
+            );
+        }
     }
     if let Some(runtime_dir) = xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(
-            PathBuf::from(runtime_dir)
-                .join("throwbeam")
-                .join("portal_restore_token"),
-        );
+        let p = Path::new(runtime_dir);
+        if p.is_absolute() {
+            return Some(p.join("throwbeam").join("portal_restore_token"));
+        }
     }
     None
 }
@@ -333,6 +508,9 @@ impl PortalStreamHandle {
 impl Drop for PortalStreamHandle {
     fn drop(&mut self) {
         self.closing_intentionally.store(true, Ordering::Release);
+        if let Some(ref mut tok) = self.restore_token {
+            tok.zeroize();
+        }
         if let Some(task) = self.closed_watcher_task.take() {
             task.abort();
         }
@@ -618,7 +796,7 @@ pub async fn open_screencast_session(
     }
 
     let stored_token = match token_store {
-        Some(store) => store.load().unwrap_or(None),
+        Some(store) => store.load_zeroizing().unwrap_or(None),
         None => None,
     };
 
@@ -1191,33 +1369,84 @@ mod tests {
     }
 
     #[test]
-    fn test_portal_restore_token_store_tightens_stale_tmp_permissions_to_0600() {
+    fn test_portal_restore_token_store_uses_random_o_excl_tmp_0700_dir_rejects_symlinks_and_bounds_size(
+    ) {
+        use std::os::unix::fs::symlink;
+
         let dir = std::env::temp_dir().join(format!(
-            "throwbeam_portal_tmp_perm_test_{}",
+            "throwbeam_portal_hardening_test_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create test dir");
+        let tb_dir = dir.join("throwbeam");
+        fs::create_dir_all(&tb_dir).expect("create throwbeam dir");
+        // Seed overly permissive 0755 on throwbeam/ dir to confirm save() tightens it to 0700.
+        fs::set_permissions(&tb_dir, fs::Permissions::from_mode(0o755))
+            .expect("loosen throwbeam dir perms");
 
-        let token_path = dir.join("portal_restore_token_virtual");
-        let stale_tmp = dir.join(format!(
+        let token_path = tb_dir.join("portal_restore_token_virtual");
+        // Plant an attacker-predictable `.{name}.{pid}.tmp` file with 0644 perms: save() MUST
+        // use an unpredictable O_EXCL random-nonce temp file and never reuse/clobber this file.
+        let predictable_tmp = tb_dir.join(format!(
             ".portal_restore_token_virtual.{}.tmp",
             std::process::id()
         ));
-        fs::write(&stale_tmp, "stale").expect("seed stale tmp");
-        fs::set_permissions(&stale_tmp, fs::Permissions::from_mode(0o644))
-            .expect("loosen stale tmp perms");
+        fs::write(&predictable_tmp, "attacker-controlled").expect("seed predictable tmp");
+        fs::set_permissions(&predictable_tmp, fs::Permissions::from_mode(0o644))
+            .expect("loosen predictable tmp perms");
 
         let store = PortalRestoreTokenStore::with_path(&token_path);
         store.save("virt-720p60-tok").expect("save token");
 
-        let meta = fs::metadata(&token_path).expect("token metadata");
-        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        assert!(!stale_tmp.exists(), "temp file must be atomically renamed");
+        let file_meta = fs::symlink_metadata(&token_path).expect("token metadata");
+        assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
+        let dir_meta = fs::symlink_metadata(&tb_dir).expect("throwbeam dir metadata");
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+        assert!(
+            predictable_tmp.exists(),
+            "save() must use an unpredictable O_EXCL nonce tmp rather than reusing predictable .<pid>.tmp"
+        );
+        assert_eq!(
+            fs::read_to_string(&predictable_tmp).expect("read predictable tmp"),
+            "attacker-controlled"
+        );
         assert_eq!(
             store.load().expect("load"),
             Some("virt-720p60-tok".to_string())
         );
+
+        // Symlink token file MUST be rejected on both load() and save().
+        let sym_target = dir.join("secret_target");
+        fs::write(&sym_target, "do-not-read").expect("write target");
+        let sym_token = tb_dir.join("portal_restore_token_symlink");
+        symlink(&sym_target, &sym_token).expect("create symlink");
+        let sym_store = PortalRestoreTokenStore::with_path(&sym_token);
+        assert!(sym_store.load().is_err(), "load() must reject symlink");
+        assert!(
+            sym_store.save("new-token").is_err(),
+            "save() must reject symlink destination"
+        );
+
+        // Oversized (> 16 KiB) token file MUST be rejected on load() and save().
+        let big_token_path = tb_dir.join("portal_restore_token_oversized");
+        let big_payload = "x".repeat(MAX_RESTORE_TOKEN_BYTES + 64);
+        fs::write(&big_token_path, &big_payload).expect("write oversized token");
+        let big_store = PortalRestoreTokenStore::with_path(&big_token_path);
+        assert!(
+            big_store.load().is_err(),
+            "load() must reject token files exceeding 16 KiB"
+        );
+        assert!(
+            big_store.save(&big_payload).is_err(),
+            "save() must reject tokens exceeding 16 KiB"
+        );
+
+        // Relative XDG/HOME/runtime paths must be ignored (fail closed).
+        assert_eq!(
+            resolve_restore_token_path(Some("rel/state"), Some("./home"), Some("run/user")),
+            None
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

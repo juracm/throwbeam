@@ -270,19 +270,21 @@ impl VideoEncryptor {
                 kh.update(b"AirPlayStreamKey");
                 kh.update(conn_id_str.as_bytes());
                 kh.update(&key_material);
-                let k_digest = kh.finalize();
+                let mut k_digest = kh.finalize();
 
                 let mut ivh = Sha512::new();
                 ivh.update(b"AirPlayStreamIV");
                 ivh.update(conn_id_str.as_bytes());
                 ivh.update(&key_material);
-                let iv_digest = ivh.finalize();
+                let mut iv_digest = ivh.finalize();
                 key_material.zeroize();
 
                 let mut aes_key = [0u8; 16];
                 let mut aes_iv = [0u8; 16];
                 aes_key.copy_from_slice(&k_digest[..16]);
                 aes_iv.copy_from_slice(&iv_digest[..16]);
+                k_digest.zeroize();
+                iv_digest.zeroize();
 
                 let ctr = Box::new(Aes128Ctr::new(&aes_key.into(), &aes_iv.into()));
                 aes_key.zeroize();
@@ -779,6 +781,12 @@ pub struct VideoSender {
     tx_buf: Vec<u8>,
 }
 
+impl Drop for VideoSender {
+    fn drop(&mut self) {
+        self.tx_buf.zeroize();
+    }
+}
+
 impl VideoSender {
     /// Connects to the receiver's TCP `videoDataPort` with WMM Video QoS (`IP_TOS = 0x88`) and
     /// `TCP_NODELAY = 1`.
@@ -1128,6 +1136,10 @@ pub struct VideoChannelMachine {
 impl Drop for VideoChannelMachine {
     fn drop(&mut self) {
         self.shared_secret.zeroize();
+        if let Some(avcc) = self.last_avcc.as_mut() {
+            avcc.zeroize();
+        }
+        self.encryptor = None;
     }
 }
 

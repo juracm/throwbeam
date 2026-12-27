@@ -159,10 +159,16 @@ impl HttpByteDecoder {
                 })?;
                 (Some(code), None, None)
             } else {
+                let has_valid_req_proto = third_tok.is_some_and(|proto| {
+                    proto
+                        .strip_prefix("HTTP/")
+                        .or_else(|| proto.strip_prefix("RTSP/"))
+                        .is_some_and(|ver| !ver.is_empty())
+                });
                 if start_line.ends_with(' ')
                     || first_tok.is_empty()
                     || second_tok.unwrap_or("").is_empty()
-                    || third_tok.is_none()
+                    || !has_valid_req_proto
                     || !first_tok.bytes().all(is_tchar)
                     || parts.next().is_some()
                 {

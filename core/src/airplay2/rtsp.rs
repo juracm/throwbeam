@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::airplay2::audio::RealtimeAudioFormat;
+use crate::airplay2::dmap::{
+    encode_dmap_listing, validate_artwork_payload, NowPlayingMetadata, PlaybackProgress,
+    MIME_DMAP_TAGGED, MIME_TEXT_PARAMETERS,
+};
 use crate::airplay2::hap::{HapCodec, HapStream};
 use crate::airplay2::http::{HttpByteDecoder, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES};
 use crate::airplay2::ntp::{TimingFallbackReason, TimingProtocol, MAX_NTP_RESPONSES_PER_SEC};
@@ -1694,6 +1698,7 @@ enum PendingRtspKind {
     Feedback,
     InSessionOptionsProbe,
     VolumeControl,
+    Metadata,
 }
 
 /// Pure `sans-I/O` AirPlay 2 multi-phase RTSP signaling state machine over HAP-encrypted
@@ -1941,6 +1946,100 @@ impl RtspSignalingMachine {
             &[("Content-Type", "text/parameters")],
             body.as_bytes(),
             PendingRtspKind::VolumeControl,
+        )
+    }
+
+    /// Queues a non-blocking encrypted `SET_PARAMETER` carrying DMAP/DAAP Now-Playing track
+    /// metadata (`Content-Type: application/x-dmap-tagged`, `RTP-Info: rtptime=<u32>`).
+    ///
+    /// Non-200 replies on receivers that ignore Now-Playing metadata are tolerated without
+    /// terminating the active stream.
+    pub fn set_dmap_metadata(
+        &mut self,
+        metadata: &NowPlayingMetadata,
+        rtp_time: u32,
+    ) -> Result<(), CoreError> {
+        if !self.is_streaming() {
+            return Err(CoreError::Unsupported(
+                "cannot send DMAP metadata before AirPlay 2 session reaches Streaming state"
+                    .to_string(),
+            ));
+        }
+        let body = encode_dmap_listing(metadata);
+        let uri = format!("rtsp://{}/{}", self.target_host_port, self.rtsp_session_id);
+        let rtp_info = format!("rtptime={rtp_time}");
+        self.send_rtsp_request_with_kind(
+            "SET_PARAMETER",
+            &uri,
+            &[
+                ("Content-Type", MIME_DMAP_TAGGED),
+                ("RTP-Info", rtp_info.as_str()),
+            ],
+            &body,
+            PendingRtspKind::Metadata,
+        )
+    }
+
+    /// Queues a non-blocking encrypted `SET_PARAMETER` carrying PNG or JPEG album artwork
+    /// (`Content-Type: image/png` or `image/jpeg`, `RTP-Info: rtptime=<u32>`).
+    ///
+    /// Non-200 replies on receivers that ignore album artwork are tolerated without terminating
+    /// the active stream.
+    pub fn set_artwork(
+        &mut self,
+        mime_type: &str,
+        image_bytes: &[u8],
+        rtp_time: u32,
+    ) -> Result<(), CoreError> {
+        if !self.is_streaming() {
+            return Err(CoreError::Unsupported(
+                "cannot send album artwork before AirPlay 2 session reaches Streaming state"
+                    .to_string(),
+            ));
+        }
+        let canonical_mime = validate_artwork_payload(mime_type, image_bytes)?;
+        let uri = format!("rtsp://{}/{}", self.target_host_port, self.rtsp_session_id);
+        let rtp_info = format!("rtptime={rtp_time}");
+        self.send_rtsp_request_with_kind(
+            "SET_PARAMETER",
+            &uri,
+            &[
+                ("Content-Type", canonical_mime),
+                ("RTP-Info", rtp_info.as_str()),
+            ],
+            image_bytes,
+            PendingRtspKind::Metadata,
+        )
+    }
+
+    /// Queues a non-blocking encrypted `SET_PARAMETER` carrying track playback progress
+    /// (`Content-Type: text/parameters`, `RTP-Info: rtptime=<u32>`, body `"progress: start/curr/end\r\n"`).
+    ///
+    /// Non-200 replies on receivers that ignore progress updates are tolerated without terminating
+    /// the active stream.
+    pub fn set_progress(
+        &mut self,
+        progress: PlaybackProgress,
+        rtp_time: u32,
+    ) -> Result<(), CoreError> {
+        if !self.is_streaming() {
+            return Err(CoreError::Unsupported(
+                "cannot send playback progress before AirPlay 2 session reaches Streaming state"
+                    .to_string(),
+            ));
+        }
+        let body = progress.format_parameter();
+        let uri = format!("rtsp://{}/{}", self.target_host_port, self.rtsp_session_id);
+        let rtp_info = format!("rtptime={rtp_time}");
+        self.send_rtsp_request_with_kind(
+            "SET_PARAMETER",
+            &uri,
+            &[
+                ("Content-Type", MIME_TEXT_PARAMETERS),
+                ("RTP-Info", rtp_info.as_str()),
+            ],
+            body.as_bytes(),
+            PendingRtspKind::Metadata,
         )
     }
 
@@ -2434,7 +2533,7 @@ impl RtspSignalingMachine {
                     }
                     return Ok(());
                 }
-                PendingRtspKind::VolumeControl => {
+                PendingRtspKind::VolumeControl | PendingRtspKind::Metadata => {
                     if resp.status_code == 200 && self.negotiated_protocol_ptp {
                         self.clock
                             .observe_rtsp_headers_at(&resp.headers, req_tx_ns, now_ns);
@@ -2992,9 +3091,12 @@ impl RtspSignalingMachine {
                     }
                     return Ok(());
                 }
-                if req_kind == PendingRtspKind::VolumeControl {
-                    // Fixed-volume / line-out receivers may return 451/501 on SET_PARAMETER volume;
-                    // never drop an active stream on a non-200 volume adjustment reply.
+                if matches!(
+                    req_kind,
+                    PendingRtspKind::VolumeControl | PendingRtspKind::Metadata
+                ) {
+                    // Fixed-volume / line-out or non-DMAP receivers may return 400/415/451/501 on
+                    // SET_PARAMETER volume/metadata/artwork/progress; never drop an active stream.
                     if resp.status_code == 200 && self.negotiated_protocol_ptp {
                         self.clock
                             .observe_rtsp_headers_at(&resp.headers, req_tx_ns, now_ns);

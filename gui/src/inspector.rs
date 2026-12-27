@@ -11,12 +11,12 @@ use iced::widget::{
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Theme};
 use throwbeam_core::airplay2::{TimingFallbackReason, TimingProtocol};
 use throwbeam_core::{
-    CongestionLevel, DiscoveredDevice, DiscoverySource, RealtimeAudioFormat, StreamQualityPreset,
-    TimingMode,
+    CongestionLevel, DiscoveredDevice, DiscoverySource, RealtimeAudioFormat, SessionAuthMode,
+    StreamQualityPreset, TimingMode,
 };
 use throwbeam_linux::LinuxCodecBackend;
 
-use crate::engine::{InspectorSnapshot, SessionPhase};
+use crate::engine::{InspectorSnapshot, SessionPhase, StatusNotice};
 use crate::i18n::Locale;
 use crate::tray::{friendly_device_name, CaptureModeChoice, DiscoveryState};
 
@@ -200,6 +200,12 @@ const ALL_DISPLAYS_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg
   <circle cx="15.0" cy="14.1" r="1.1" fill="#2B3648"/>
 </svg>"##;
 
+const NOW_PLAYING_NOTE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" fill="none">
+  <path d="M7.5 13.2V4.6L14.5 3.2V11.8" stroke="#8CE8FF" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="5.5" cy="13.5" r="2.1" fill="#8CE8FF"/>
+  <circle cx="12.5" cy="12.1" r="2.1" fill="#8CE8FF"/>
+</svg>"##;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceIconKind {
     Display,
@@ -320,6 +326,12 @@ fn all_displays_icon_handle() -> svg::Handle {
         .clone()
 }
 
+fn now_playing_note_handle() -> svg::Handle {
+    static H: OnceLock<svg::Handle> = OnceLock::new();
+    H.get_or_init(|| svg::Handle::from_memory(NOW_PLAYING_NOTE_SVG))
+        .clone()
+}
+
 // ============================================================================
 // Theme & Partial-Damage-Safe ThrowBeam Studio Widget Styles
 // ============================================================================
@@ -395,6 +407,19 @@ pub fn elevated_tile_style(_theme: &Theme) -> container::Style {
             color: AP_PILL_BORDER,
             width: 1.0,
             radius: 14.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+pub fn warning_banner_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(mix_rgb(AP_SHEET_GLASS, AP_RED, 0.16))),
+        border: Border {
+            color: mix_rgb(AP_SHEET_GLASS, AP_RED, 0.58),
+            width: 1.0,
+            radius: 16.0.into(),
         },
         shadow: Shadow::default(),
         ..Default::default()
@@ -872,7 +897,6 @@ pub fn pill_button_secondary(_theme: &Theme, status: button::Status) -> button::
     }
 }
 
-#[cfg(test)]
 pub fn pill_button_danger(_theme: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
         button::Status::Hovered => Color::from_rgb(1.000, 0.369, 0.329),
@@ -901,12 +925,21 @@ pub fn pill_button_danger(_theme: &Theme, status: button::Status) -> button::Sty
 // Props, Formatting Helpers & ThrowBeam Control Sheet
 // ============================================================================
 
+/// Summary of a receiver stored in `CredentialVault` exposed for the "Forget Receiver" action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedReceiverEntry {
+    pub device_id: String,
+    pub endpoint_alias: String,
+    pub display_name: String,
+}
+
 /// Properties & callbacks driving the ThrowBeam Control Sheet.
 pub struct InspectorViewProps<'a, Message> {
     pub locale: Locale,
     pub snapshot: &'a InspectorSnapshot,
     pub tray_available: bool,
     pub discovered_devices: &'a [DiscoveredDevice],
+    pub paired_receivers: &'a [PairedReceiverEntry],
     pub preferred_mode: CaptureModeChoice,
     pub quality_preset: StreamQualityPreset,
     pub volume_level: f32,
@@ -916,6 +949,10 @@ pub struct InspectorViewProps<'a, Message> {
     pub autostart_enabled: bool,
     pub autostart_busy: bool,
     pub autostart_error: Option<&'a str>,
+    pub require_verified_pairing: bool,
+    pub stop_mirror_on_screen_lock: bool,
+    pub inhibit_sleep_while_casting: bool,
+    pub share_now_playing: bool,
     pub on_select_mode: fn(CaptureModeChoice) -> Message,
     pub on_select_quality: fn(StreamQualityPreset) -> Message,
     pub on_cast_mode: fn(DiscoveredDevice, CaptureModeChoice) -> Message,
@@ -924,6 +961,11 @@ pub struct InspectorViewProps<'a, Message> {
     pub on_max_volume: Message,
     pub on_toggle_diagnostics: Message,
     pub on_toggle_autostart: fn(bool) -> Message,
+    pub on_toggle_require_verified_pairing: fn(bool) -> Message,
+    pub on_toggle_stop_mirror_on_lock: fn(bool) -> Message,
+    pub on_toggle_inhibit_sleep: fn(bool) -> Message,
+    pub on_toggle_share_now_playing: fn(bool) -> Message,
+    pub on_forget_receiver: fn(String, String, String) -> Message,
     pub on_stop: Message,
     pub on_refresh_discovery: Message,
     pub on_open_direct_ip: Message,
@@ -1133,6 +1175,46 @@ fn abr_pill_spec(snap: &InspectorSnapshot, locale: Locale) -> (&'static str, Col
     (label, accent)
 }
 
+fn preference_toggle_row<'a, Message: Clone + 'a>(
+    title: &'a str,
+    hint: &'a str,
+    enabled: bool,
+    disabled: bool,
+    locale: Locale,
+    on_toggle: fn(bool) -> Message,
+) -> Element<'a, Message> {
+    let pill_label = if enabled {
+        locale.autostart_on()
+    } else {
+        locale.autostart_off()
+    };
+    row![
+        container(
+            column![
+                text(title)
+                    .size(12)
+                    .color(AP_TEXT_PRIMARY)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                text(hint)
+                    .size(11)
+                    .color(AP_TEXT_SECONDARY)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(1)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .clip(true),
+        button(text(pill_label).size(11).wrapping(text::Wrapping::None),)
+            .padding([4, 12])
+            .style(autostart_toggle_pill_style(enabled))
+            .on_press_maybe((!disabled).then(|| on_toggle(!enabled))),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .into()
+}
+
 fn metric_kv_row<'a, Message: 'a>(
     label: &'a str,
     value: impl Into<Cow<'a, str>>,
@@ -1275,14 +1357,31 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
     // 1. Top Sheet Header (Artwork Squircle + Title / Subtitle + Circular Refresh Button)
     let (sheet_title, sheet_subtitle, subtitle_color): (Cow<'a, str>, Cow<'a, str>, Color) =
         match &snap.phase {
-            SessionPhase::Idle => {
-                let (subtitle, color) = idle_discovery_header_subtitle(
-                    props.discovered_devices.len(),
-                    discovery_state,
-                    locale,
-                );
-                (Cow::Borrowed("ThrowBeam"), subtitle, color)
-            }
+            SessionPhase::Idle => match &snap.status_notice {
+                Some(StatusNotice::StoppedOnScreenLock) => (
+                    Cow::Borrowed("ThrowBeam"),
+                    Cow::Borrowed(locale.status_stopped_screen_lock()),
+                    AP_ORANGE,
+                ),
+                Some(StatusNotice::ReceiverForgotten { device_name }) => (
+                    Cow::Borrowed("ThrowBeam"),
+                    Cow::Owned(locale.status_receiver_forgotten(device_name)),
+                    AP_GREEN,
+                ),
+                Some(StatusNotice::ForgetReceiverFailed { device_name }) => (
+                    Cow::Borrowed("ThrowBeam"),
+                    Cow::Owned(locale.status_receiver_forget_failed(device_name)),
+                    AP_RED,
+                ),
+                _ => {
+                    let (subtitle, color) = idle_discovery_header_subtitle(
+                        props.discovered_devices.len(),
+                        discovery_state,
+                        locale,
+                    );
+                    (Cow::Borrowed("ThrowBeam"), subtitle, color)
+                }
+            },
             SessionPhase::WaitingPortal => (
                 Cow::Borrowed("ThrowBeam"),
                 Cow::Borrowed(locale.header_choose_display()),
@@ -1335,11 +1434,23 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
                 Cow::Borrowed(locale.header_moving_back()),
                 AP_TEXT_SECONDARY,
             ),
-            SessionPhase::Error(err) => (
-                Cow::Borrowed(locale.header_interrupted()),
-                ellipsize_chars(err.as_str(), 96),
-                AP_RED,
-            ),
+            SessionPhase::Error(err) => match &snap.status_notice {
+                Some(StatusNotice::IdentityMismatch { device_name, .. }) => (
+                    Cow::Borrowed(locale.identity_mismatch_title()),
+                    ellipsize_chars(device_name.as_str(), 48),
+                    AP_RED,
+                ),
+                Some(StatusNotice::ForgetReceiverFailed { device_name }) => (
+                    Cow::Borrowed("ThrowBeam"),
+                    Cow::Owned(locale.status_receiver_forget_failed(device_name)),
+                    AP_RED,
+                ),
+                _ => (
+                    Cow::Borrowed(locale.header_interrupted()),
+                    ellipsize_chars(err.as_str(), 96),
+                    AP_RED,
+                ),
+            },
         };
 
     let header_row = row![
@@ -1670,6 +1781,73 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
         .width(Length::Fill);
     if let Some(q_row) = quality_row {
         main_col = main_col.push(q_row);
+    } else if is_streaming {
+        if let Some(now_playing) = snap
+            .now_playing_line
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let np_banner = container(
+                row![
+                    svg(now_playing_note_handle()).width(14).height(14),
+                    text(locale.now_playing_label())
+                        .size(11)
+                        .color(AP_TEXT_SECONDARY)
+                        .wrapping(text::Wrapping::None),
+                    container(
+                        text(ellipsize_chars(now_playing, 36))
+                            .size(12)
+                            .color(AP_TEXT_PRIMARY)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .width(Length::Fill)
+                    .clip(true),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 12])
+            .width(Length::Fill)
+            .style(elevated_tile_style);
+            main_col = main_col.push(np_banner);
+        }
+    }
+    if let Some(StatusNotice::IdentityMismatch {
+        device_id,
+        endpoint_alias,
+        device_name,
+    }) = &snap.status_notice
+    {
+        let mismatch_card = container(
+            column![
+                text(locale.identity_mismatch_warning(device_name))
+                    .size(12)
+                    .color(AP_TEXT_PRIMARY)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                row![
+                    Space::new().width(Length::Fill),
+                    button(
+                        text(locale.forget_receiver())
+                            .size(12)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .padding([5, 12])
+                    .style(pill_button_danger)
+                    .on_press((props.on_forget_receiver)(
+                        device_id.clone(),
+                        endpoint_alias.clone(),
+                        device_name.clone(),
+                    )),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8),
+        )
+        .padding([10, 12])
+        .width(Length::Fill)
+        .style(warning_banner_style);
+        main_col = main_col.push(mismatch_card);
     }
     main_col = main_col.push(pills_col);
 
@@ -1727,45 +1905,53 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
         "••••"
     };
 
-    let floating_card = button(
-        row![
-            svg(floating_wave_handle(is_streaming)).width(36).height(36),
-            container(
-                column![
-                    text(floating_primary)
-                        .size(13)
-                        .color(AP_TEXT_PRIMARY)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                    text(floating_secondary)
-                        .size(12)
-                        .color(if is_streaming {
-                            AP_TEXT_TEAL_SUB
-                        } else {
-                            AP_TEXT_SECONDARY
-                        })
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                ]
-                .spacing(1)
-                .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .clip(true),
-            text(dots_glyph)
-                .size(12)
-                .color(if is_streaming {
-                    AP_TEXT_TEAL_SUB
-                } else {
-                    AP_TEXT_SECONDARY
-                })
-                .wrapping(text::Wrapping::None),
-        ]
-        .spacing(11)
-        .align_y(Alignment::Center),
-    )
-    .padding([11, 14])
-    .width(Length::Fill)
-    .style(floating_status_card_button_style(is_streaming))
-    .on_press(props.on_toggle_diagnostics);
+    let mut floating_row = row![
+        svg(floating_wave_handle(is_streaming)).width(36).height(36),
+        container(
+            column![
+                text(floating_primary)
+                    .size(13)
+                    .color(AP_TEXT_PRIMARY)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                text(floating_secondary)
+                    .size(12)
+                    .color(if is_streaming {
+                        AP_TEXT_TEAL_SUB
+                    } else {
+                        AP_TEXT_SECONDARY
+                    })
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(1)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .clip(true),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    if is_streaming && snap.auth_mode == Some(SessionAuthMode::TransientPin3939) {
+        floating_row =
+            floating_row.push(status_badge_pill(locale.auth_badge_unverified(), AP_ORANGE));
+    }
+
+    floating_row = floating_row.push(
+        text(dots_glyph)
+            .size(12)
+            .color(if is_streaming {
+                AP_TEXT_TEAL_SUB
+            } else {
+                AP_TEXT_SECONDARY
+            })
+            .wrapping(text::Wrapping::None),
+    );
+
+    let floating_card = button(floating_row)
+        .padding([11, 14])
+        .width(Length::Fill)
+        .style(floating_status_card_button_style(is_streaming))
+        .on_press(props.on_toggle_diagnostics);
 
     // 6. Optional Expandable Stream Diagnostics Drawer (Glass-Box Engine Telemetry + Doctor Bundle)
     let mut sheet_stack = column![main_sheet, floating_card]
@@ -1855,6 +2041,23 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
             };
         diag_col = diag_col.push(clock_sync_row);
 
+        let security_row = match snap.auth_mode {
+            Some(SessionAuthMode::VerifiedEd25519) => metric_kv_with_pill_row(
+                locale.diag_security(),
+                locale.diag_auth_verified_detail(),
+                locale.auth_badge_verified(),
+                AP_GREEN,
+            ),
+            Some(SessionAuthMode::TransientPin3939) => metric_kv_with_pill_row(
+                locale.diag_security(),
+                locale.diag_auth_transient_detail(),
+                locale.auth_badge_unverified(),
+                AP_ORANGE,
+            ),
+            None => metric_kv_row(locale.diag_security(), locale.diag_not_negotiated()),
+        };
+        diag_col = diag_col.push(security_row);
+
         diag_col = diag_col.push(metric_kv_row(
             locale.diag_cipher_wifi(),
             if snap.audio_only {
@@ -1902,46 +2105,48 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
             diag_col = diag_col.push(text(copy_msg).size(12).color(AP_GREEN));
         }
 
-        let autostart_pill_label = if props.autostart_enabled {
-            locale.autostart_on()
-        } else {
-            locale.autostart_off()
-        };
-        let autostart_row = row![
-            container(
-                column![
-                    text(locale.start_at_login())
-                        .size(13)
-                        .color(AP_TEXT_PRIMARY)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                    text(locale.start_at_login_hint())
-                        .size(11)
-                        .color(AP_TEXT_SECONDARY)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                ]
-                .spacing(1)
-                .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .clip(true),
-            button(
-                text(autostart_pill_label)
-                    .size(12)
-                    .wrapping(text::Wrapping::None),
-            )
-            .padding([4, 13])
-            .style(autostart_toggle_pill_style(props.autostart_enabled))
-            .on_press_maybe(
-                (!props.autostart_busy)
-                    .then(|| (props.on_toggle_autostart)(!props.autostart_enabled)),
-            ),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
-
         diag_col = diag_col
             .push(rule::horizontal(1).style(subtle_rule_style))
-            .push(autostart_row);
+            .push(preference_toggle_row(
+                locale.pref_require_verified_pairing(),
+                locale.pref_require_verified_pairing_hint(),
+                props.require_verified_pairing,
+                false,
+                locale,
+                props.on_toggle_require_verified_pairing,
+            ))
+            .push(preference_toggle_row(
+                locale.pref_stop_mirror_on_lock(),
+                locale.pref_stop_mirror_on_lock_hint(),
+                props.stop_mirror_on_screen_lock,
+                false,
+                locale,
+                props.on_toggle_stop_mirror_on_lock,
+            ))
+            .push(preference_toggle_row(
+                locale.pref_keep_awake(),
+                locale.pref_keep_awake_hint(),
+                props.inhibit_sleep_while_casting,
+                false,
+                locale,
+                props.on_toggle_inhibit_sleep,
+            ))
+            .push(preference_toggle_row(
+                locale.pref_share_now_playing(),
+                locale.pref_share_now_playing_hint(),
+                props.share_now_playing,
+                false,
+                locale,
+                props.on_toggle_share_now_playing,
+            ))
+            .push(preference_toggle_row(
+                locale.start_at_login(),
+                locale.start_at_login_hint(),
+                props.autostart_enabled,
+                props.autostart_busy,
+                locale,
+                props.on_toggle_autostart,
+            ));
 
         if let Some(err_msg) = props.autostart_error {
             let muted_red = mix_rgb(AP_FLOATING_IDLE, AP_RED, 0.78);
@@ -1951,6 +2156,44 @@ pub fn view_inspector_with_discovery<'a, Message: Clone + 'a>(
                     .color(muted_red)
                     .wrapping(text::Wrapping::WordOrGlyph),
             );
+        }
+
+        if !props.paired_receivers.is_empty() {
+            diag_col = diag_col
+                .push(rule::horizontal(1).style(subtle_rule_style))
+                .push(
+                    text(locale.paired_receivers_section())
+                        .size(11)
+                        .color(AP_TEXT_SECONDARY)
+                        .wrapping(text::Wrapping::None),
+                );
+            for paired in props.paired_receivers {
+                let paired_row = row![
+                    container(
+                        text(ellipsize_chars(&paired.display_name, 34))
+                            .size(12)
+                            .color(AP_TEXT_PRIMARY)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .width(Length::Fill)
+                    .clip(true),
+                    button(
+                        text(locale.forget_receiver_short())
+                            .size(11)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .padding([3, 10])
+                    .style(pill_button_danger)
+                    .on_press((props.on_forget_receiver)(
+                        paired.device_id.clone(),
+                        paired.endpoint_alias.clone(),
+                        paired.display_name.clone(),
+                    )),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                diag_col = diag_col.push(paired_row);
+            }
         }
 
         sheet_stack = sheet_stack.push(
@@ -2107,6 +2350,7 @@ mod tests {
         assert_tiny_skia_safe_container(mode_trough_style(&theme));
         assert_tiny_skia_safe_container(glass_card_style(&theme));
         assert_tiny_skia_safe_container(elevated_tile_style(&theme));
+        assert_tiny_skia_safe_container(warning_banner_style(&theme));
         assert_tiny_skia_safe_container(hero_card_style(false)(&theme));
         assert_tiny_skia_safe_container(hero_card_style(true)(&theme));
         for accent in [AP_BLUE, AP_GREEN, AP_ORANGE, AP_RED] {
@@ -2410,6 +2654,7 @@ mod tests {
             FLOATING_WAVE_LIVE_SVG,
             FLOATING_WAVE_IDLE_SVG,
             ALL_DISPLAYS_ICON_SVG,
+            NOW_PLAYING_NOTE_SVG,
         ] {
             let s = std::str::from_utf8(raw_svg).expect("embedded SVG must be valid UTF-8");
             assert!(s.starts_with("<svg ") && s.ends_with("</svg>"));
@@ -2472,6 +2717,7 @@ mod tests {
                         snapshot: &snap,
                         tray_available: true,
                         discovered_devices: &[],
+                        paired_receivers: &[],
                         preferred_mode: CaptureModeChoice::PrimaryMonitor,
                         quality_preset: StreamQualityPreset::Auto,
                         volume_level: vol,
@@ -2481,6 +2727,10 @@ mod tests {
                         autostart_enabled: false,
                         autostart_busy: false,
                         autostart_error: None,
+                        require_verified_pairing: false,
+                        stop_mirror_on_screen_lock: true,
+                        inhibit_sleep_while_casting: true,
+                        share_now_playing: true,
                         on_select_mode: |_| (),
                         on_select_quality: |_| (),
                         on_cast_mode: |_, _| (),
@@ -2489,17 +2739,28 @@ mod tests {
                         on_max_volume: (),
                         on_toggle_diagnostics: (),
                         on_toggle_autostart: |_| (),
+                        on_toggle_require_verified_pairing: |_| (),
+                        on_toggle_stop_mirror_on_lock: |_| (),
+                        on_toggle_inhibit_sleep: |_| (),
+                        on_toggle_share_now_playing: |_| (),
+                        on_forget_receiver: |_, _, _| (),
                         on_stop: (),
                         on_refresh_discovery: (),
                         on_open_direct_ip: (),
                         on_copy_doctor: (),
                         on_quit: (),
                     });
+                    let paired_entries = [PairedReceiverEntry {
+                        device_id: dev_atv.id.clone(),
+                        endpoint_alias: format!("{}:{}", dev_atv.ip, dev_atv.port),
+                        display_name: "Living Room".to_string(),
+                    }];
                     let _elem_populated: Element<'_, ()> = view_inspector(InspectorViewProps {
                         locale: Locale::En,
                         snapshot: &snap,
                         tray_available: false,
                         discovered_devices: &devices,
+                        paired_receivers: &paired_entries,
                         preferred_mode: CaptureModeChoice::Virtual1080p60,
                         quality_preset: StreamQualityPreset::Hd60,
                         volume_level: vol,
@@ -2509,6 +2770,10 @@ mod tests {
                         autostart_enabled: true,
                         autostart_busy: false,
                         autostart_error: Some("Background portal permission denied."),
+                        require_verified_pairing: true,
+                        stop_mirror_on_screen_lock: true,
+                        inhibit_sleep_while_casting: false,
+                        share_now_playing: true,
                         on_select_mode: |_| (),
                         on_select_quality: |_| (),
                         on_cast_mode: |_, _| (),
@@ -2517,6 +2782,11 @@ mod tests {
                         on_max_volume: (),
                         on_toggle_diagnostics: (),
                         on_toggle_autostart: |_| (),
+                        on_toggle_require_verified_pairing: |_| (),
+                        on_toggle_stop_mirror_on_lock: |_| (),
+                        on_toggle_inhibit_sleep: |_| (),
+                        on_toggle_share_now_playing: |_| (),
+                        on_forget_receiver: |_, _, _| (),
                         on_stop: (),
                         on_refresh_discovery: (),
                         on_open_direct_ip: (),
@@ -2549,6 +2819,7 @@ mod tests {
                         snapshot: &snap_idle,
                         tray_available: true,
                         discovered_devices: &[],
+                        paired_receivers: &[],
                         preferred_mode: CaptureModeChoice::PrimaryMonitor,
                         quality_preset: StreamQualityPreset::Auto,
                         volume_level: 0.5,
@@ -2558,6 +2829,10 @@ mod tests {
                         autostart_enabled: true,
                         autostart_busy: true,
                         autostart_error: None,
+                        require_verified_pairing: false,
+                        stop_mirror_on_screen_lock: true,
+                        inhibit_sleep_while_casting: true,
+                        share_now_playing: true,
                         on_select_mode: |_| (),
                         on_select_quality: |_| (),
                         on_cast_mode: |_, _| (),
@@ -2566,6 +2841,11 @@ mod tests {
                         on_max_volume: (),
                         on_toggle_diagnostics: (),
                         on_toggle_autostart: |_| (),
+                        on_toggle_require_verified_pairing: |_| (),
+                        on_toggle_stop_mirror_on_lock: |_| (),
+                        on_toggle_inhibit_sleep: |_| (),
+                        on_toggle_share_now_playing: |_| (),
+                        on_forget_receiver: |_, _, _| (),
                         on_stop: (),
                         on_refresh_discovery: (),
                         on_open_direct_ip: (),

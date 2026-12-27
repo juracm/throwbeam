@@ -71,14 +71,37 @@ if [ -z "${ARCH}" ]; then
     exit 1
 fi
 
-echo "==> Building ${PKG_NAME} ${VERSION} (${ARCH})"
+# Default SOURCE_DATE_EPOCH deterministically from HEAD commit timestamp when unset
+if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
+    if command -v git >/dev/null 2>&1 && git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        SOURCE_DATE_EPOCH="$(git -C "${REPO_ROOT}" log -1 --format=%ct)"
+    else
+        SOURCE_DATE_EPOCH="$(date -u +%s)"
+    fi
+fi
+export SOURCE_DATE_EPOCH
+
+echo "==> Building ${PKG_NAME} ${VERSION} (${ARCH}, SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH})"
 
 if [ "${SKIP_BUILD}" -eq 0 ]; then
     # shellcheck source=scripts/dev-env.sh
     source "${REPO_ROOT}/scripts/dev-env.sh"
+    # rustc applies --remap-path-prefix in last-match-wins order: emit least-specific
+    # prefixes first so CARGO_HOME (/cargo) and REPO_ROOT (/src) always win over HOME.
+    REMAP_FLAGS=""
+    if [ -n "${HOME:-}" ]; then
+        REMAP_FLAGS="${REMAP_FLAGS:+${REMAP_FLAGS} }--remap-path-prefix=${HOME}=/home/builder"
+    fi
+    EFFECTIVE_CARGO_HOME="${CARGO_HOME:-${HOME:+${HOME}/.cargo}}"
+    if [ -n "${EFFECTIVE_CARGO_HOME}" ]; then
+        REMAP_FLAGS="${REMAP_FLAGS:+${REMAP_FLAGS} }--remap-path-prefix=${EFFECTIVE_CARGO_HOME}=/cargo"
+    fi
+    REMAP_FLAGS="${REMAP_FLAGS:+${REMAP_FLAGS} }--remap-path-prefix=${REPO_ROOT}=/src"
     (
         cd "${REPO_ROOT}"
-        cargo build --release --locked -p throwbeam-gui -p throwbeam-cli
+        # Append path-remapping without overriding Linux default PIE/Full RELRO/NX flags.
+        RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${REMAP_FLAGS}" \
+            cargo build --release --locked -p throwbeam-gui -p throwbeam-cli
     )
 else
     echo "==> Skipping cargo build (--skip-build); reusing target/release binaries"
@@ -250,6 +273,9 @@ chmod 0644 "${STAGING}/DEBIAN/control"
         | xargs -r -d '\n' md5sum > "${STAGING}/DEBIAN/md5sums"
 )
 chmod 0644 "${STAGING}/DEBIAN/md5sums"
+
+# Clamp staged file timestamps to SOURCE_DATE_EPOCH for reproducible .deb archives
+find "${STAGING}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 
 # Build the .deb package
 rm -f "${DEB_PATH}"

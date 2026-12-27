@@ -6,6 +6,50 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
+### Security
+- **Constant-Time, Zeroizing SRP-6a & Key Scrubbing (`throwbeam-core`):**
+  - Replaced `num-bigint` with `crypto-bigint 0.7.12` (`U3072` Montgomery arithmetic + constant-time `pow_bounded_exp` + built-in `Zeroize`, resolving `RUSTSEC-2026-0387` and eliminating variable-time modular exponentiation and non-zeroized heap digits).
+  - Replaced the manual proof-comparison loop in `SrpClient::verify_server_proof` with `subtle::ConstantTimeEq`, scrubbed ephemeral stack copies (`a_rem`, `m2_digest`, `session_k`, `m2`), and added `Drop` zeroization to `AudioFramer` (`red_history` + `RetransmitRingBuffer`) alongside key-array scrubbing in `VideoChannelMachine` / `VideoSender`.
+- **Active LAN MITM Protection & Verified-Pairing Mode (`throwbeam-core`, `throwbeam-cli`, `throwbeam-gui`):**
+  - Added explicit `SessionAuthMode` tracking (`VerifiedEd25519` vs. `TransientPin3939`) surfaced in Stream Diagnostics (with subtle `Unverified` indicator) and CLI session status output.
+  - Added **Require Verified Pairing** (persisted in `settings.json`, plus `--require-paired` in `throwbeam-cli cast` and `test-pattern`) to block silent fallback to unauthenticated transient PIN `3939` on untrusted Wi-Fi.
+  - Hard-blocked silent downgrade to transient `3939` whenever a stored `CredentialVault` identity fails `Pair-Verify`, surfacing an explicit `IdentityVerificationMismatch` warning and **Forget Receiver** / `throwbeam-cli unpair <target|device-id>` revocation flow.
+- **Process, Local Storage, IPC & Subprocess Hardening (`throwbeam-core`, `throwbeam-linux`, `throwbeam-cli`, `throwbeam-gui`):**
+  - Added `harden_process_runtime()` (`setrlimit(RLIMIT_CORE, 0)` while keeping `/proc/<pid>/root` readable for `xdg-desktop-portal` `ScreenCast`/`Inhibit`/`Background` portals, opt-out via `THROWBEAM_ALLOW_COREDUMP=1`) at startup of `throwbeam-gui` and `throwbeam-cli` so pairing keys and desktop video buffers never land in core dumps.
+  - Hardened `CredentialVault` (removed unsafe CWD `.throwbeam-credentials.json` fallback via `default_path_checked()`, capped reads at `<= 256 KiB`, wrapped raw JSON in `Zeroizing<String>`, rejected symlinks/`O_NOFOLLOW`, warned & tightened loose Unix modes to `0600`, added `remove_device()`).
+  - Upgraded `PortalRestoreTokenStore` to `O_EXCL` (`create_new(true)`) + `getrandom` 8-byte hex nonce atomic writes, `0700` parent directory enforcement, symlink/`O_NOFOLLOW` rejection, `<= 16 KiB` read cap, and `Zeroizing` buffers.
+  - Hardened single-instance `gui.sock` (rejected non-absolute `XDG_RUNTIME_DIR`, enforced non-symlink `0700` parent directory before `bind`, and required `symlink_metadata()?.file_type().is_socket()` before unlinking stale entries) and resolved `wpctl`/`pactl` via trusted `/usr/bin` and `/bin` paths (`resolve_trusted_system_binary`).
+- **Hostile-LAN & Privacy Defenses (`throwbeam-core`, `throwbeam-linux`, `throwbeam-cli`, `throwbeam-gui`):**
+  - Centralized untrusted device-name sanitization (`sanitize_device_name` / `sanitize_untrusted_text`) on both mDNS and `GET /info` paths, stripping ANSI/C0/C1 control codes and Unicode BiDi overrides/isolates and capping length to `<= 128` characters.
+  - Added Direct-IP SSRF & non-LAN classification (`DirectIpScope`): unconditionally rejects cloud metadata (`169.254.169.254`, `::ffff:169.254.169.254`, `fd00:ec2::254`), unspecified, multicast, and broadcast addresses, and requires explicit user confirmation (**Allow non-LAN IP** toggle in GUI / `--allow-non-lan` in CLI) before probing or streaming to public routable IPs.
+  - Added **Lock-Screen Privacy Guard** (`org.freedesktop.portal.Inhibit` `ScreenLockMonitor`, enabled by default, opt-out via GUI toggle or `--allow-cast-while-locked`) that immediately stops video casting on screen lock or session end while leaving Audio-Only playback uninterrupted.
+  - Hardened MPRIS artwork handling with a strict zero-SSRF sanitizer blocking `http://`, `https://`, `data:`, non-local paths, traversal, symlinks, `/proc`/`/sys`/`/dev`, `> 2 MiB` files, and `> 1024×1024` decompression bombs before re-encoding to `<= 512×512` metadata-stripped PNG.
+- **Supply-Chain Assurance, Miri, Fuzzing, CodeQL & OpenSSF Scorecard (`.github/`, `fuzz/`, `scripts/`, `SECURITY.md`):**
+  - Pinned all 13 GitHub Actions across all 6 workflows to verified 40-char commit SHAs with top-level `permissions: {}`, least-privilege per-job permissions, and `persist-credentials: false`.
+  - Added a `miri` CI job (`cargo +nightly miri test -p throwbeam-core ringbuf --locked`), a standalone workspace-isolated `fuzz/` `cargo-fuzz` suite (`bplist`, `tlv8`, `http`, `mdns`, `ntp`, `ptp`, `dmap`), deterministic `core/tests/hostile_lan_corpus.rs` regression tests, Rust CodeQL (`.github/workflows/codeql.yml`), and OpenSSF Scorecard SARIF analysis (`.github/workflows/scorecard.yml`).
+  - Added deterministic `SOURCE_DATE_EPOCH` and last-match-wins `--remap-path-prefix` path scrubbing in `scripts/build-deb.sh` and `scripts/build-rpm.sh` (preserving PIE, Full RELRO, and NX `GNU_STACK`).
+  - Added deterministic CycloneDX 1.6 SBOM generation (`throwbeam_<version>_sbom.cdx.json`) from `Cargo.lock` plus signed Sigstore OIDC **SLSA Build Provenance** (`actions/attest-build-provenance`) and SBOM (`actions/attest`) attestations on every tagged release, documented in [SECURITY.md](SECURITY.md) and release notes.
+
+### Added
+- **MPRIS "Now Playing" Metadata, Progress & Cover Art (`throwbeam-core`, `throwbeam-linux`, `throwbeam-cli`, `throwbeam-gui`):**
+  - Added pure-Rust `#![forbid(unsafe_code)]` DMAP/DAAP encoder/decoder (`core/src/airplay2/dmap.rs`), non-blocking encrypted RTSP `SET_PARAMETER` helpers (`application/x-dmap-tagged`, `image/png`, `image/jpeg`, `text/parameters` progress), and `DemoLoopbackReceiver` metadata/artwork/progress verification.
+  - Added async `zbus` MPRIS2 watcher (`linux/src/mpris.rs`, 250 ms skip debounce, `Playing` priority over `Paused`), compact Audio-Only **Now Playing** display (`Artist — Title`) and **Share Now Playing** toggle in GUI (all 8 languages), `--no-metadata` in `throwbeam-cli cast`, and `--talk-name=org.mpris.MediaPlayer2.*` in the Flatpak manifest (0-error `flatpak-builder-lint`).
+- **Idle-Sleep Inhibit, Persistent User Settings & Expanded `doctor` (`throwbeam-linux`, `throwbeam-cli`, `throwbeam-gui`):**
+  - Added `SessionInhibitGuard` (`org.freedesktop.portal.Inhibit`, `IDLE | SUSPEND`, zero extra Flatpak permissions) to keep the desktop awake while video casting and release immediately on stop.
+  - Added atomic `0600` `$XDG_CONFIG_HOME/throwbeam/settings.json` persistence (`linux/src/settings.rs`, `#![forbid(unsafe_code)]`) storing default quality preset, UI language, **Require Verified Pairing**, **Stop Mirror on Screen Lock**, **Keep Awake While Casting**, and **Share Now Playing** (compact drawer toggles across all 8 languages).
+  - Extended `throwbeam-cli doctor` (`--json` / `--bundle`) with NVENC availability/API version, `Inhibit` portal availability, MPRIS watcher readiness, and process/vault security posture (`RLIMIT_CORE=0`, `xdg-desktop-portal` compatibility, `0600` permissions) with regression tests ensuring zero MPRIS track titles, `file://` URIs, or secrets leak.
+- **Experimental NVIDIA NVENC Hardware H.264 Encoder (`throwbeam-linux`, `throwbeam-cli`):**
+  - Replaced `NvencStubEncoder` with runtime `dlopen("libcuda.so.1")` + `dlopen("libnvidia-encode.so.1")` (`RTLD_NOW | RTLD_LOCAL`) targeting the NVENC API 12.0 LP64 baseline for binary backward compatibility across NVIDIA Linux drivers 550–580+, supporting pitch-validated BGRA/NV12 upload, Annex-B → AVCC extraction, `repeat_last_frame()`, live ABR `nvEncReconfigureEncoder`, RAII cleanup, automatic cascade (`VA-API -> NVENC -> OpenH264 -> libx264`), `--encoder nvenc`, and mock-vtable + SDK 12.0 ABI unit tests.
+- **Native `.rpm` Packaging & Arch AUR Automation (`packaging/rpm/`, `scripts/`, `.github/workflows/release.yml`):**
+  - Added `packaging/rpm/throwbeam.spec`, `scripts/build-rpm.sh`, and dual-architecture `build-fedora-rpm` (`x86_64` & `aarch64` in `fedora:44` container with `rpmlint` gate + live `dnf install` / `--version` / `doctor --json` / `--demo-sink` smoke tests) with Fedora/RHEL/openSUSE boolean runtime dependencies.
+  - Added deterministic Arch AUR `throwbeam-bin` generator (`scripts/gen-aur-pkgbuild.sh`) emitting `PKGBUILD` + `.SRCINFO` from release `SHA256SUMS.txt`.
+
+### Changed
+- **Refreshed `v0.3.0` Release Assets, Website & Documentation (`assets/`, `site/`, `packaging/`, `README.md`):**
+  - Refreshed Control Sheet screenshots, `social-preview.png` (`v0.3.0`), `throwbeam.com` (adding native `.rpm` install cards, SLSA provenance verification instructions, and `?v=0.3.0` cache-busters), manpages (`throwbeam-cli(1)`, `throwbeam-gui(1)`), and AppStream metadata (`v0.3.0` tag-pinned screenshots).
+
 ## [0.2.3] - 2026-12-21
 
 ### Changed
@@ -141,7 +185,8 @@ Initial open-source release (`GPL-3.0-or-later`, `Copyright (c) 2026 juracm`, MS
 - **Website, Branding & Community Metadata:**
   - Self-hosted zero-dependency `throwbeam.com` landing page (`site/` + `.github/workflows/pages.yml`), 1280×640 Open Graph / social preview banner (`assets/social-preview.png`), refreshed Control Sheet screenshots (`assets/screenshots/`), and GitHub Sponsors configuration (`.github/FUNDING.yml`).
 
-[Unreleased]: https://github.com/juracm/throwbeam/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/juracm/throwbeam/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/juracm/throwbeam/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/juracm/throwbeam/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/juracm/throwbeam/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/juracm/throwbeam/compare/v0.2.0...v0.2.1

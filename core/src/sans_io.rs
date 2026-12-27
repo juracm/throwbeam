@@ -3,6 +3,8 @@
 
 //! Pure `sans-I/O` protocol trait ([`SansIoProtocol`]), I/O event enums, and injectable RNG sources.
 
+use serde::{Deserialize, Serialize};
+
 use crate::airplay2::srp::DeviceCredential;
 use crate::airplay2::video::MirrorCipherMode;
 use crate::error::CoreError;
@@ -200,11 +202,50 @@ pub enum ProtocolOutput {
     Event(SessionEvent),
 }
 
+/// Authentication mode established for an AirPlay 2 session.
+///
+/// Exposed via [`SessionEvent::AuthModeEstablished`] and [`crate::AirPlay2Session::auth_mode`] so
+/// UI/CLI layers can render explicit Verified vs Unverified trust indicators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SessionAuthMode {
+    /// Authenticated via HAP `Pair-Verify` (`V1`–`V4`) with a pinned long-term Ed25519 receiver key.
+    VerifiedEd25519,
+    /// Unauthenticated HomeKit transient `Pair-Setup` (`PIN = "3939"`, `M1`–`M4`) with no receiver
+    /// identity verification (vulnerable to active LAN MitM on untrusted networks).
+    TransientPin3939,
+}
+
+impl SessionAuthMode {
+    /// Returns `true` when the receiver identity was cryptographically verified via Ed25519 `Pair-Verify`.
+    #[inline]
+    pub const fn is_verified(self) -> bool {
+        matches!(self, Self::VerifiedEd25519)
+    }
+
+    /// Returns `true` when the session used unauthenticated transient PIN `"3939"`.
+    #[inline]
+    pub const fn is_unauthenticated_transient(self) -> bool {
+        matches!(self, Self::TransientPin3939)
+    }
+
+    /// Human-readable trust badge label suitable for CLI/GUI display.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VerifiedEd25519 => "Verified (Ed25519)",
+            Self::TransientPin3939 => "Unverified (Transient PIN 3939)",
+        }
+    }
+}
+
 /// High-level session lifecycle notifications emitted via [`ProtocolOutput::Event`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEvent {
     PinRequired,
     Paired(DeviceCredential),
+    /// Emitted as soon as HAP authentication completes and enters encrypted RTSP signaling,
+    /// distinguishing verified Ed25519 `Pair-Verify` from unverified transient PIN `3939`.
+    AuthModeEstablished(SessionAuthMode),
     TimingNegotiated {
         mode: TimingMode,
         clock_id: u64,

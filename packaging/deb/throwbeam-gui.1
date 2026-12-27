@@ -1,4 +1,4 @@
-.TH THROWBEAM-GUI 1 "2026-12-21" "ThrowBeam 0.2.3" "User Commands"
+.TH THROWBEAM-GUI 1 "2026-12-25" "ThrowBeam 0.3.0" "User Commands"
 .SH NAME
 throwbeam-gui \- Wayland top-bar tray and Control Sheet for ThrowBeam wireless display and audio casting
 .SH SYNOPSIS
@@ -18,21 +18,30 @@ By default,
 starts as a lightweight windowless StatusNotifierItem top-bar tray icon with
 zero idle GPU memory overhead. Opening the Control Sheet provides live receiver
 discovery for display receivers and audio-only AirPlay 2 speakers (via Avahi
-D-Bus and multicast DNS, with speaker capability badges), Direct-IP connection,
-on-screen 4-digit PIN pairing, live capture-mode hot-swap (Mirror Display,
-Share Window, Virtual Display, and portal-free Audio-Only mode routing desktop
-audio through an isolated
+D-Bus and multicast DNS, with speaker capability badges), Direct-IP connection
+with non-LAN confirmation and cloud-metadata blocking, on-screen 4-digit PIN
+pairing with Verified vs.\& Unverified session posture badges, key-mismatch
+warnings, and Forget Receiver revocation, live capture-mode hot-swap (Mirror
+Display, Share Window, Virtual Display, and portal-free Audio-Only mode routing
+desktop audio through an isolated
 .I ThrowBeam
-PipeWire virtual sink that mutes local speakers and restores the previous
-default output on stop), a Quality
+PipeWire virtual sink while displaying and forwarding sanitized MPRIS2 Now
+Playing metadata and cover art), a Quality
 preset selector
 .RB ( Auto ", " 1080p60 ", " 1080p30 ", " 720p60 )
 driving closed-loop Adaptive Bitrate (ABR), integrated PipeWire/PulseAudio and
-audio-only receiver volume control, and an expandable Stream Diagnostics drawer
-displaying live ABR bitrate/adaptation telemetry, active clock-sync status
-(NTP, PTP, or NTP fallback), privacy-redacted Copy Report export, and a
-Start at Login background-autostart toggle (also available in the top-bar tray
-menu).
+audio-only receiver volume control, Lock-Screen Privacy Guard and idle-sleep
+inhibition via
+.IR org.freedesktop.portal.Inhibit ,
+persistent atomic
+.I 0600
+user settings
+.RI ( $XDG_CONFIG_HOME/throwbeam/settings.json ),
+and an expandable Stream Diagnostics & Preferences drawer displaying live ABR
+bitrate/adaptation telemetry, session security posture, active clock-sync status
+(NTP, PTP, or NTP fallback), privacy-redacted Copy Report export, and
+preferences toggles (Require Verified Pairing, Stop Mirror on Lock, Keep Awake
+While Casting, Share Now Playing, and Start at Login).
 .PP
 When no
 .I org.kde.StatusNotifierWatcher
@@ -134,6 +143,15 @@ Accepted values are
 .BR ntp\-only ,
 and
 .BR ptp\-only .
+.TP
+.B THROWBEAM_ALLOW_COREDUMP
+Set to
+.B 1
+to opt out of startup core-dump suppression
+.RI ( RLIMIT_CORE=0 ,
+compatible with
+.IR xdg-desktop-portal )
+during local debugging.
 .SH COPYRIGHT
 Copyright \(co 2026 juracm.
 Licensed under the GNU General Public License, version 3 or later

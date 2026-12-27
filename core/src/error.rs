@@ -35,6 +35,9 @@ pub enum CoreError {
     #[error("pairing failed: {0}")]
     PairingFailed(String),
 
+    #[error("receiver identity verification mismatch: {0}")]
+    IdentityVerificationMismatch(String),
+
     #[error("cryptographic error: {0}")]
     Crypto(String),
 

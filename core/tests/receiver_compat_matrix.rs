@@ -488,8 +488,9 @@ mod loopback_matrix {
 
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+    use crypto_bigint::modular::FixedMontyForm;
+    use crypto_bigint::U3072;
     use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-    use num_bigint::BigUint;
     use sha2::{Digest, Sha512};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{
@@ -516,8 +517,9 @@ mod loopback_matrix {
     };
     use throwbeam_core::airplay2::rtsp::SLOW_TV_RTSP_HANDSHAKE_STEP_TIMEOUT_NS;
     use throwbeam_core::airplay2::srp::{
-        biguint_to_pad384, srp_generator_g, srp_modulus_n, srp_multiplier_k, DeviceCredential,
-        SRP_USERNAME, TRANSIENT_PAIRING_PIN,
+        srp_generator_g, srp_monty_params, srp_multiplier_k, u3072_from_be_bytes, u3072_to_pad384,
+        DeviceCredential, RFC5054_3072_PRIME_BYTES, SRP_GENERATOR, SRP_USERNAME,
+        TRANSIENT_PAIRING_PIN,
     };
     use throwbeam_core::airplay2::tlv8::{
         decode_tlv8, encode_tlv8, TlvItem, TLV_ENCRYPTED_DATA, TLV_ERROR, TLV_ERR_BACKOFF,
@@ -1078,8 +1080,8 @@ mod loopback_matrix {
     }
 
     struct SimSrpState {
-        v: BigUint,
-        b: BigUint,
+        v: FixedMontyForm<{ U3072::LIMBS }>,
+        b: U3072,
         pad_b: [u8; 384],
         salt: [u8; 16],
         sent_backoff: bool,
@@ -1088,19 +1090,19 @@ mod loopback_matrix {
     impl SimSrpState {
         fn new_transient() -> Self {
             let salt = [0x2Au8; 16];
-            let n = srp_modulus_n();
-            let g = srp_generator_g();
-            let k = srp_multiplier_k();
+            let params = srp_monty_params();
+            let g = FixedMontyForm::new(&srp_generator_g(), params);
+            let k = FixedMontyForm::new(&srp_multiplier_k(), params);
             let ip_hash =
                 Sha512::digest(format!("{SRP_USERNAME}:{TRANSIENT_PAIRING_PIN}").as_bytes());
             let mut hx = Sha512::new();
             hx.update(salt);
             hx.update(ip_hash);
-            let x = BigUint::from_bytes_be(&hx.finalize());
-            let v = g.modpow(&x, &n);
-            let b = BigUint::from_bytes_be(&[0x5Bu8; 32]);
-            let server_b = ((&k * &v) + g.modpow(&b, &n)) % &n;
-            let pad_b = biguint_to_pad384(&server_b);
+            let x = u3072_from_be_bytes(&hx.finalize()).expect("x");
+            let v = g.pow_bounded_exp(&x, 512);
+            let b = u3072_from_be_bytes(&[0x5Bu8; 32]).expect("b");
+            let server_b = ((k * v) + g.pow_bounded_exp(&b, 256)).retrieve();
+            let pad_b = u3072_to_pad384(&server_b);
             Self {
                 v,
                 b,
@@ -1113,22 +1115,23 @@ mod loopback_matrix {
         fn verify_m3(&self, tlv: &BTreeMap<u8, Vec<u8>>) -> ([u8; 64], [u8; 64]) {
             let pad_a = tlv.get(&TLV_PUBLIC_KEY).expect("M3 A");
             let client_m1 = tlv.get(&TLV_PROOF).expect("M3 M1");
-            let n = srp_modulus_n();
-            let g = srp_generator_g();
+            let params = srp_monty_params();
 
             let mut hu = Sha512::new();
             hu.update(pad_a);
             hu.update(self.pad_b);
-            let u = BigUint::from_bytes_be(&hu.finalize());
+            let u = u3072_from_be_bytes(&hu.finalize()).expect("u");
 
-            let a_big = BigUint::from_bytes_be(pad_a);
-            let s = ((a_big * self.v.modpow(&u, &n)) % &n).modpow(&self.b, &n);
-            let k_digest = Sha512::digest(biguint_to_pad384(&s));
+            let a_monty = FixedMontyForm::new(&u3072_from_be_bytes(pad_a).expect("pad_a"), params);
+            let s = (a_monty * self.v.pow_bounded_exp(&u, 512))
+                .pow_bounded_exp(&self.b, 256)
+                .retrieve();
+            let k_digest = Sha512::digest(u3072_to_pad384(&s));
             let mut session_k = [0u8; 64];
             session_k.copy_from_slice(&k_digest);
 
-            let h_n = Sha512::digest(biguint_to_pad384(&n));
-            let h_g = Sha512::digest(g.to_bytes_be());
+            let h_n = Sha512::digest(RFC5054_3072_PRIME_BYTES);
+            let h_g = Sha512::digest([SRP_GENERATOR as u8]);
             let mut h_xor = [0u8; 64];
             for i in 0..64 {
                 h_xor[i] = h_n[i] ^ h_g[i];

@@ -8,6 +8,7 @@
 //! ([`video`]), and realtime ALAC/LPCM/RED audio transport ([`audio`]).
 
 pub mod audio;
+pub mod dmap;
 pub mod hap;
 pub mod http;
 pub mod ntp;
@@ -18,6 +19,11 @@ pub mod tlv8;
 pub mod verify;
 pub mod video;
 
+pub use dmap::{
+    decode_dmap_listing, encode_dmap_listing, sanitize_dmap_string, validate_artwork_payload,
+    NowPlayingMetadata, PlaybackProgress, MAX_ARTWORK_BYTES, MAX_DMAP_STRING_CHARS,
+    MIME_DMAP_TAGGED, MIME_IMAGE_JPEG, MIME_IMAGE_PNG, MIME_TEXT_PARAMETERS,
+};
 pub use ntp::{
     can_fallback_to_ntp, compute_ntp_sample, NtpClockSample, NtpTimingMachine, NtpTimingPacket,
     NtpTimingUdpLoop, TimingFallbackReason, TimingProtocol, NTP_TIMING_PROBE_INTERVAL_NS,
@@ -26,7 +32,10 @@ pub use rtsp::{
     clamp_airplay_volume_db, linear_volume_to_airplay_db, SessionStreamMode, AIRPLAY_VOLUME_MAX_DB,
     AIRPLAY_VOLUME_MIN_DB, AIRPLAY_VOLUME_MUTED_DB, SLOW_TV_RTSP_HANDSHAKE_STEP_TIMEOUT_NS,
 };
-pub use srp::{is_credential_rejected_error, is_transient_pairing_rejected_error};
+pub use srp::{
+    is_credential_rejected_error, is_identity_verification_mismatch_error,
+    is_transient_pairing_rejected_error,
+};
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -65,8 +74,8 @@ use crate::airplay2::video::{
 use crate::discovery::DiscoveredDevice;
 use crate::error::CoreError;
 use crate::sans_io::{
-    ChannelId, ProtocolInput, ProtocolOutput, RngSource, SansIoProtocol, SessionEvent, TimestampNs,
-    TimingMode, TimingProtocolPreference,
+    ChannelId, ProtocolInput, ProtocolOutput, RngSource, SansIoProtocol, SessionAuthMode,
+    SessionEvent, TimestampNs, TimingMode, TimingProtocolPreference,
 };
 use crate::traits::{
     AudioFrame, CastSink, PixelFormat, SinkProtocol, SinkTransportStats, VideoFrame,
@@ -127,9 +136,23 @@ pub fn recommended_auth_strategy(
     device: &DiscoveredDevice,
     stored_cred: Option<DeviceCredential>,
 ) -> AirPlay2Auth {
+    recommended_auth_strategy_with_policy(device, stored_cred, false)
+}
+
+/// Selects the recommended initial [`AirPlay2Auth`] strategy while enforcing an optional
+/// `require_paired` policy:
+/// - When `stored_cred` is `Some(cred)` -> `AirPlay2Auth::PairedCredential(cred)`.
+/// - When `require_paired == true` or `device.requires_pairing()` -> `AirPlay2Auth::InteractiveOnScreenPin`
+///   (never selecting unauthenticated transient PIN `"3939"`).
+/// - Otherwise -> `AirPlay2Auth::TransientPin3939`.
+pub fn recommended_auth_strategy_with_policy(
+    device: &DiscoveredDevice,
+    stored_cred: Option<DeviceCredential>,
+    require_paired: bool,
+) -> AirPlay2Auth {
     if let Some(cred) = stored_cred {
         AirPlay2Auth::PairedCredential(cred)
-    } else if device.requires_pairing() {
+    } else if require_paired || device.requires_pairing() {
         AirPlay2Auth::InteractiveOnScreenPin
     } else {
         AirPlay2Auth::TransientPin3939
@@ -1067,7 +1090,10 @@ impl Default for HandshakeTimeouts {
 pub fn is_handshake_timeout_error(err: &CoreError) -> bool {
     if matches!(
         err,
-        CoreError::PairingFailed(_) | CoreError::Crypto(_) | CoreError::InvalidArgument(_)
+        CoreError::PairingFailed(_)
+            | CoreError::IdentityVerificationMismatch(_)
+            | CoreError::Crypto(_)
+            | CoreError::InvalidArgument(_)
     ) {
         return false;
     }
@@ -1134,6 +1160,10 @@ pub struct AirPlay2SessionConfig {
     /// Stop cleanly after Pair-Setup completes instead of reconnecting for Pair-Verify or starting
     /// RTSP signaling (`false` by default). Useful for standalone pairing flows.
     pub pair_only: bool,
+    /// Require verified Ed25519 `Pair-Verify` authentication (`false` by default). When `true`,
+    /// [`AirPlay2Session`] hard-blocks unauthenticated [`AirPlay2Auth::TransientPin3939`] before
+    /// sending any pairing packets and refuses any downgrade away from verified Ed25519 pairing.
+    pub require_paired: bool,
 }
 
 impl AirPlay2SessionConfig {
@@ -1153,6 +1183,7 @@ impl AirPlay2SessionConfig {
             paired_at_unix: 0,
             apply_tv_loudness_gain: false,
             pair_only: false,
+            require_paired: false,
         }
     }
 
@@ -1199,6 +1230,13 @@ impl AirPlay2SessionConfig {
         self
     }
 
+    /// Configures whether verified Ed25519 `Pair-Verify` authentication is mandatory (hard-blocking
+    /// unauthenticated transient PIN `"3939"`).
+    pub fn with_require_paired(mut self, require_paired: bool) -> Self {
+        self.require_paired = require_paired;
+        self
+    }
+
     /// Returns the `Host:` header / RTSP authority (`IP:PORT`) for the target receiver.
     pub fn host_header(&self) -> String {
         SocketAddr::new(self.device.ip, self.device.port).to_string()
@@ -1241,6 +1279,7 @@ pub struct AirPlay2Session {
     audio_ctrl_ntp_window_start_ns: Option<TimestampNs>,
     audio_ctrl_ntp_in_window: u32,
     pair_verify_deadline_ns: Option<TimestampNs>,
+    auth_mode: Option<SessionAuthMode>,
     streaming_ready: bool,
     tearing_down: bool,
     out_queue: VecDeque<ProtocolOutput>,
@@ -1326,6 +1365,7 @@ impl AirPlay2Session {
             audio_ctrl_ntp_window_start_ns: None,
             audio_ctrl_ntp_in_window: 0,
             pair_verify_deadline_ns: None,
+            auth_mode: None,
             streaming_ready: false,
             tearing_down: false,
             out_queue,
@@ -1334,6 +1374,12 @@ impl AirPlay2Session {
 
     pub fn config(&self) -> &AirPlay2SessionConfig {
         &self.cfg
+    }
+
+    /// Returns the established [`SessionAuthMode`] (`VerifiedEd25519` or `TransientPin3939`) once
+    /// HAP authentication completes (`None` while pairing/verifying or if auth failed).
+    pub fn auth_mode(&self) -> Option<SessionAuthMode> {
+        self.auth_mode
     }
 
     /// Returns `true` once [`SessionEvent::StreamingReady`] has been emitted.
@@ -1418,6 +1464,89 @@ impl AirPlay2Session {
     /// Queues a live volume adjustment using a normalized `[0.0, 1.0]` linear slider level.
     pub fn set_volume_linear(&mut self, now_ns: TimestampNs, linear: f32) -> Result<(), CoreError> {
         self.set_volume_db(now_ns, linear_volume_to_airplay_db(linear))
+    }
+
+    /// Queues a non-blocking encrypted `SET_PARAMETER` (`application/x-dmap-tagged`) carrying
+    /// Now-Playing track metadata stamped with the current audio `RTP-Info: rtptime=<u32>`.
+    pub fn set_now_playing_metadata(
+        &mut self,
+        now_ns: TimestampNs,
+        metadata: &NowPlayingMetadata,
+    ) -> Result<(), CoreError> {
+        let rtp_time = self.current_rtp(now_ns);
+        let rtsp = self.rtsp.as_mut().ok_or_else(|| {
+            CoreError::Unsupported(
+                "cannot send Now-Playing metadata before AirPlay 2 signaling is active".to_string(),
+            )
+        })?;
+        rtsp.advance_now_ns(now_ns);
+        rtsp.set_dmap_metadata(metadata, rtp_time)?;
+        while let Some(out) = rtsp.poll_output() {
+            self.out_queue.push_back(out);
+        }
+        Ok(())
+    }
+
+    /// Queues a non-blocking encrypted `SET_PARAMETER` (`image/png` or `image/jpeg`) carrying
+    /// album artwork bytes stamped with the current audio `RTP-Info: rtptime=<u32>`.
+    pub fn set_artwork(
+        &mut self,
+        now_ns: TimestampNs,
+        mime_type: &str,
+        image_bytes: &[u8],
+    ) -> Result<(), CoreError> {
+        let rtp_time = self.current_rtp(now_ns);
+        let rtsp = self.rtsp.as_mut().ok_or_else(|| {
+            CoreError::Unsupported(
+                "cannot send album artwork before AirPlay 2 signaling is active".to_string(),
+            )
+        })?;
+        rtsp.advance_now_ns(now_ns);
+        rtsp.set_artwork(mime_type, image_bytes, rtp_time)?;
+        while let Some(out) = rtsp.poll_output() {
+            self.out_queue.push_back(out);
+        }
+        Ok(())
+    }
+
+    /// Queues a non-blocking encrypted `SET_PARAMETER` (`text/parameters`) carrying track
+    /// playback progress (`"progress: start/curr/end\r\n"`) stamped with `RTP-Info: rtptime=<u32>`.
+    pub fn set_playback_progress(
+        &mut self,
+        now_ns: TimestampNs,
+        progress: PlaybackProgress,
+    ) -> Result<(), CoreError> {
+        let rtp_time = self.current_rtp(now_ns);
+        let rtsp = self.rtsp.as_mut().ok_or_else(|| {
+            CoreError::Unsupported(
+                "cannot send playback progress before AirPlay 2 signaling is active".to_string(),
+            )
+        })?;
+        rtsp.advance_now_ns(now_ns);
+        rtsp.set_progress(progress, rtp_time)?;
+        while let Some(out) = rtsp.poll_output() {
+            self.out_queue.push_back(out);
+        }
+        Ok(())
+    }
+
+    /// Convenience wrapper computing [`PlaybackProgress`] from MPRIS-style microsecond track
+    /// position and duration using the active negotiated audio sample rate and RTP playhead.
+    pub fn set_playback_progress_us(
+        &mut self,
+        now_ns: TimestampNs,
+        position_us: u64,
+        length_us: u64,
+    ) -> Result<(), CoreError> {
+        let rtp_time = self.current_rtp(now_ns);
+        let sample_rate = self.audio_sample_rate();
+        let progress = PlaybackProgress::from_position_and_length_us(
+            rtp_time,
+            position_us,
+            length_us,
+            sample_rate,
+        );
+        self.set_playback_progress(now_ns, progress)
     }
 
     /// Forces automatic fallback from PTP to AirPlay 2 NTP timing (`20`-byte `0xD4` `TimeAnnounce` +
@@ -1663,6 +1792,16 @@ impl AirPlay2Session {
         now_ns: TimestampNs,
         rng: &mut dyn RngSource,
     ) -> Result<(), CoreError> {
+        if self.cfg.require_paired && self.cfg.auth.is_unauthenticated_transient() {
+            self.phase = SessionPhase::Closed;
+            self.out_queue.push_back(ProtocolOutput::CloseChannel {
+                channel: ChannelId::ControlTcp,
+            });
+            return Err(CoreError::PairingFailed(
+                "verified Ed25519 pairing is required (require_paired=true); refusing unauthenticated transient PIN 3939"
+                    .to_string(),
+            ));
+        }
         match &self.cfg.auth {
             AirPlay2Auth::PairedCredential(cred) => {
                 let cred = cred.clone();
@@ -1782,6 +1921,19 @@ impl AirPlay2Session {
                 mut read_key,
                 trailing_rx_bytes,
             }) => {
+                if self.cfg.require_paired {
+                    shared_secret.zeroize();
+                    write_key.zeroize();
+                    read_key.zeroize();
+                    self.phase = SessionPhase::Closed;
+                    self.out_queue.push_back(ProtocolOutput::CloseChannel {
+                        channel: ChannelId::ControlTcp,
+                    });
+                    return Err(CoreError::PairingFailed(
+                        "verified Ed25519 pairing is required (require_paired=true); refusing transient session upgrade"
+                            .to_string(),
+                    ));
+                }
                 if self.cfg.pair_only {
                     shared_secret.zeroize();
                     write_key.zeroize();
@@ -1796,6 +1948,7 @@ impl AirPlay2Session {
                 } else {
                     let res = self.begin_signaling(
                         now_ns,
+                        SessionAuthMode::TransientPin3939,
                         shared_secret,
                         &write_key,
                         &read_key,
@@ -1811,15 +1964,22 @@ impl AirPlay2Session {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn begin_signaling(
         &mut self,
         now_ns: TimestampNs,
+        auth_mode: SessionAuthMode,
         shared_secret: Vec<u8>,
         write_key: &[u8; 32],
         read_key: &[u8; 32],
         trailing_rx_bytes: &[u8],
         rng: &mut dyn RngSource,
     ) -> Result<(), CoreError> {
+        self.auth_mode = Some(auth_mode);
+        self.out_queue
+            .push_back(ProtocolOutput::Event(SessionEvent::AuthModeEstablished(
+                auth_mode,
+            )));
         let hap_control = HapCodec::new(write_key, read_key);
         let mut rtsp = RtspSignalingMachine::new(
             hap_control,
@@ -1896,7 +2056,19 @@ impl AirPlay2Session {
                 self.drain_pair_setup(now_ns, rng)?;
             }
             SessionPhase::PairVerify(machine) => {
-                let outcome = machine.handle_rx(data)?;
+                let outcome = match machine.handle_rx(data) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        // Hard-block any silent downgrade to transient PIN 3939 when a paired
+                        // credential is supplied and rejected or fails Ed25519 verification.
+                        self.pair_verify_deadline_ns = None;
+                        self.phase = SessionPhase::Closed;
+                        self.out_queue.push_back(ProtocolOutput::CloseChannel {
+                            channel: ChannelId::ControlTcp,
+                        });
+                        return Err(err);
+                    }
+                };
                 let mut sent_tx = false;
                 while let Some(tx) = machine.poll_tx() {
                     sent_tx = true;
@@ -1934,6 +2106,7 @@ impl AirPlay2Session {
         if let Some(outcome) = verify_outcome {
             self.begin_signaling(
                 now_ns,
+                SessionAuthMode::VerifiedEd25519,
                 outcome.verify.shared_secret.to_vec(),
                 &outcome.verify.write_key,
                 &outcome.verify.read_key,
@@ -2632,8 +2805,9 @@ mod tests {
 
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+    use crypto_bigint::modular::FixedMontyForm;
+    use crypto_bigint::U3072;
     use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-    use num_bigint::BigUint;
     use sha2::{Digest, Sha512};
     use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -2651,8 +2825,8 @@ mod tests {
     };
     use crate::airplay2::rtsp::{RtspSignalingState, FEEDBACK_INTERVAL_NS};
     use crate::airplay2::srp::{
-        biguint_to_pad384, srp_generator_g, srp_modulus_n, srp_multiplier_k, CredentialVault,
-        SrpClient, SRP_USERNAME,
+        srp_generator_g, srp_monty_params, srp_multiplier_k, u3072_from_be_bytes, u3072_to_pad384,
+        CredentialVault, SrpClient, RFC5054_3072_PRIME_BYTES, SRP_GENERATOR, SRP_USERNAME,
     };
     use crate::airplay2::tlv8::{
         decode_tlv8, encode_tlv8, screen_capture_acl_opack, TlvItem, TLV_ACL, TLV_ENCRYPTED_DATA,
@@ -2693,27 +2867,52 @@ mod tests {
         assert_eq!(decoded.get(&TLV_ACL).expect("acl"), &acl);
     }
 
-    #[test]
-    fn test_rfc5054_3072_srp6a_roundtrip_and_wrong_pin_rejection() {
-        let pin = "4829";
-        let salt = [0x11u8; 16];
-        let n = srp_modulus_n();
-        let g = srp_generator_g();
-        let k = srp_multiplier_k();
-
-        // Mock Apple TV SRP verifier v = g^x mod N
+    fn test_srp_server_b(
+        pin: &str,
+        salt: &[u8],
+        b_bytes: &[u8],
+    ) -> (FixedMontyForm<{ U3072::LIMBS }>, U3072, [u8; 384]) {
+        let params = srp_monty_params();
+        let g = FixedMontyForm::new(&srp_generator_g(), params);
+        let k = FixedMontyForm::new(&srp_multiplier_k(), params);
         let ip_hash = Sha512::digest(format!("{SRP_USERNAME}:{pin}").as_bytes());
         let mut hx = Sha512::new();
         hx.update(salt);
         hx.update(ip_hash);
-        let x = BigUint::from_bytes_be(&hx.finalize());
-        let v = g.modpow(&x, &n);
+        let x = u3072_from_be_bytes(&hx.finalize()).expect("x");
+        let v = g.pow_bounded_exp(&x, 512);
+        let b = u3072_from_be_bytes(b_bytes).expect("b");
+        let gb = g.pow_bounded_exp(&b, (b_bytes.len() as u32) * 8);
+        let server_b = ((k * v) + gb).retrieve();
+        (v, b, u3072_to_pad384(&server_b))
+    }
 
-        // Server ephemeral b and B = (k*v + g^b) mod N
-        let b = BigUint::from_bytes_be(&[0x55u8; 32]);
-        let gb = g.modpow(&b, &n);
-        let server_b = ((&k * &v) + &gb) % &n;
-        let pad_b = biguint_to_pad384(&server_b);
+    fn test_srp_server_k(
+        v: FixedMontyForm<{ U3072::LIMBS }>,
+        b: &U3072,
+        pad_a: &[u8],
+        pad_b: &[u8; 384],
+    ) -> [u8; 64] {
+        let params = srp_monty_params();
+        let mut hu = Sha512::new();
+        hu.update(pad_a);
+        hu.update(pad_b);
+        let u = u3072_from_be_bytes(&hu.finalize()).expect("u");
+        let a_monty = FixedMontyForm::new(&u3072_from_be_bytes(pad_a).expect("pad_a"), params);
+        let s_srv = (a_monty * v.pow_bounded_exp(&u, 512))
+            .pow_bounded_exp(b, 256)
+            .retrieve();
+        let digest = Sha512::digest(u3072_to_pad384(&s_srv));
+        let mut out = [0u8; 64];
+        out.copy_from_slice(&digest);
+        out
+    }
+
+    #[test]
+    fn test_rfc5054_3072_srp6a_roundtrip_and_wrong_pin_rejection() {
+        let pin = "4829";
+        let salt = [0x11u8; 16];
+        let (v, b, pad_b) = test_srp_server_b(pin, &salt, &[0x55u8; 32]);
 
         // Client step
         let mut client = SrpClient::with_private_key(pin, &[0x22u8; 32]).expect("srp client");
@@ -2721,16 +2920,7 @@ mod tests {
         let client_m1 = client.step(&salt, &pad_b).expect("SRP client step");
 
         // Server computes S = (A * v^u)^b mod N
-        let mut hu = Sha512::new();
-        hu.update(pad_a);
-        hu.update(pad_b);
-        let u = BigUint::from_bytes_be(&hu.finalize());
-
-        let client_a = BigUint::from_bytes_be(&pad_a);
-        let vu = v.modpow(&u, &n);
-        let s_server = ((client_a * vu) % &n).modpow(&b, &n);
-        let pad_s = biguint_to_pad384(&s_server);
-        let server_k = Sha512::digest(pad_s);
+        let server_k = test_srp_server_k(v, &b, &pad_a, &pad_b);
 
         assert_eq!(
             client.session_key().expect("session key"),
@@ -2738,8 +2928,8 @@ mod tests {
         );
 
         // Verify Apple HomeKit unpadded-g M1
-        let h_n = Sha512::digest(biguint_to_pad384(&n));
-        let h_g = Sha512::digest(g.to_bytes_be());
+        let h_n = Sha512::digest(RFC5054_3072_PRIME_BYTES);
+        let h_g = Sha512::digest([SRP_GENERATOR as u8]);
         let mut h_xor = [0u8; 64];
         for i in 0..64 {
             h_xor[i] = h_n[i] ^ h_g[i];
@@ -2820,19 +3010,7 @@ mod tests {
         let server_thread = thread::spawn(move || {
             // --- Connection 1: Pair-Setup M1..M6 ---
             let (mut conn, _) = listener.accept().expect("accept conn 1");
-            let n = srp_modulus_n();
-            let g = srp_generator_g();
-            let k = srp_multiplier_k();
-
-            let ip_hash = Sha512::digest(format!("{SRP_USERNAME}:{pin}").as_bytes());
-            let mut hx = Sha512::new();
-            hx.update(salt);
-            hx.update(ip_hash);
-            let x = BigUint::from_bytes_be(&hx.finalize());
-            let v = g.modpow(&x, &n);
-            let b = BigUint::from_bytes_be(&[0x44u8; 32]);
-            let server_b = ((&k * &v) + g.modpow(&b, &n)) % &n;
-            let pad_b = biguint_to_pad384(&server_b);
+            let (v, b, pad_b) = test_srp_server_b(pin, &salt, &[0x44u8; 32]);
 
             // M1
             let (_uri1, m1_body) = read_http_request(&mut conn);
@@ -2852,13 +3030,7 @@ mod tests {
             let pad_a = m3_tlv.get(&TLV_PUBLIC_KEY).expect("m3 pad_a");
             let client_m1 = m3_tlv.get(&TLV_PROOF).expect("m3 proof");
 
-            let mut hu = Sha512::new();
-            hu.update(pad_a);
-            hu.update(pad_b);
-            let u = BigUint::from_bytes_be(&hu.finalize());
-            let a_big = BigUint::from_bytes_be(pad_a);
-            let s_srv = ((a_big * v.modpow(&u, &n)) % &n).modpow(&b, &n);
-            let srv_k = Sha512::digest(biguint_to_pad384(&s_srv));
+            let srv_k = test_srp_server_k(v, &b, pad_a, &pad_b);
 
             let mut hm2 = Sha512::new();
             hm2.update(pad_a);
@@ -4292,17 +4464,7 @@ mod tests {
             .expect("supply pin");
 
         // Build mock SRP server
-        let n = srp_modulus_n();
-        let g = srp_generator_g();
-        let k = srp_multiplier_k();
-        let ip_hash = Sha512::digest(format!("{SRP_USERNAME}:{pin}").as_bytes());
-        let mut hx = Sha512::new();
-        hx.update(salt);
-        hx.update(ip_hash);
-        let x = BigUint::from_bytes_be(&hx.finalize());
-        let v = g.modpow(&x, &n);
-        let b = BigUint::from_bytes_be(&[0x47u8; 32]);
-        let pad_b = biguint_to_pad384(&(((&k * &v) + g.modpow(&b, &n)) % &n));
+        let (v, b, pad_b) = test_srp_server_b(pin, &salt, &[0x47u8; 32]);
 
         // M1 -> M2
         let m1_tx = take_tcp_bytes(&drain_all_outputs(&mut session), ChannelId::ControlTcp);
@@ -4330,12 +4492,7 @@ mod tests {
         let m3_tlv = decode_tlv8(&decode_single_http(&m3_tx).body).expect("m3 tlv");
         let pad_a = m3_tlv.get(&TLV_PUBLIC_KEY).expect("pad_a");
         let client_m1 = m3_tlv.get(&TLV_PROOF).expect("client_m1");
-        let mut hu = Sha512::new();
-        hu.update(pad_a);
-        hu.update(pad_b);
-        let u = BigUint::from_bytes_be(&hu.finalize());
-        let s_srv = ((BigUint::from_bytes_be(pad_a) * v.modpow(&u, &n)) % &n).modpow(&b, &n);
-        let srv_k = Sha512::digest(biguint_to_pad384(&s_srv));
+        let srv_k = test_srp_server_k(v, &b, pad_a, &pad_b);
         let mut hm2 = Sha512::new();
         hm2.update(pad_a);
         hm2.update(client_m1);
@@ -10032,17 +10189,7 @@ mod tests {
             .handle_input(now_ns, ProtocolInput::UserPin(pin.to_string()), &mut rng)
             .expect("supply pin");
 
-        let n = srp_modulus_n();
-        let g = srp_generator_g();
-        let k = srp_multiplier_k();
-        let ip_hash = Sha512::digest(format!("{SRP_USERNAME}:{pin}").as_bytes());
-        let mut hx = Sha512::new();
-        hx.update(salt);
-        hx.update(ip_hash);
-        let x = BigUint::from_bytes_be(&hx.finalize());
-        let v = g.modpow(&x, &n);
-        let b = BigUint::from_bytes_be(&[0x49u8; 32]);
-        let pad_b = biguint_to_pad384(&(((&k * &v) + g.modpow(&b, &n)) % &n));
+        let (v, b, pad_b) = test_srp_server_b(pin, &salt, &[0x49u8; 32]);
 
         // M1 -> M2
         let m1_tx = take_tcp_bytes(&drain_all_outputs(&mut session), ChannelId::ControlTcp);
@@ -10070,12 +10217,7 @@ mod tests {
         let m3_tlv = decode_tlv8(&decode_single_http(&m3_tx).body).expect("m3 tlv");
         let pad_a = m3_tlv.get(&TLV_PUBLIC_KEY).expect("pad_a");
         let client_m1 = m3_tlv.get(&TLV_PROOF).expect("client_m1");
-        let mut hu = Sha512::new();
-        hu.update(pad_a);
-        hu.update(pad_b);
-        let u = BigUint::from_bytes_be(&hu.finalize());
-        let s_srv = ((BigUint::from_bytes_be(pad_a) * v.modpow(&u, &n)) % &n).modpow(&b, &n);
-        let srv_k = Sha512::digest(biguint_to_pad384(&s_srv));
+        let srv_k = test_srp_server_k(v, &b, pad_a, &pad_b);
         let mut hm2 = Sha512::new();
         hm2.update(pad_a);
         hm2.update(client_m1);
@@ -10232,17 +10374,7 @@ mod tests {
             )
             .expect("control connected");
 
-        let n = srp_modulus_n();
-        let g = srp_generator_g();
-        let k = srp_multiplier_k();
-        let ip_hash = Sha512::digest(format!("{SRP_USERNAME}:{TRANSIENT_PAIRING_PIN}").as_bytes());
-        let mut hx = Sha512::new();
-        hx.update(salt);
-        hx.update(ip_hash);
-        let x = BigUint::from_bytes_be(&hx.finalize());
-        let v = g.modpow(&x, &n);
-        let b = BigUint::from_bytes_be(&[0x5Bu8; 32]);
-        let pad_b = biguint_to_pad384(&(((&k * &v) + g.modpow(&b, &n)) % &n));
+        let (v, b, pad_b) = test_srp_server_b(TRANSIENT_PAIRING_PIN, &salt, &[0x5Bu8; 32]);
 
         // M1 -> M2
         let m1_tx = take_tcp_bytes(&drain_all_outputs(&mut session), ChannelId::ControlTcp);
@@ -10272,12 +10404,7 @@ mod tests {
         let m3_tlv = decode_tlv8(&decode_single_http(&m3_tx).body).expect("m3 tlv");
         let pad_a = m3_tlv.get(&TLV_PUBLIC_KEY).expect("pad_a");
         let client_m1 = m3_tlv.get(&TLV_PROOF).expect("client_m1");
-        let mut hu = Sha512::new();
-        hu.update(pad_a);
-        hu.update(pad_b);
-        let u = BigUint::from_bytes_be(&hu.finalize());
-        let s_srv = ((BigUint::from_bytes_be(pad_a) * v.modpow(&u, &n)) % &n).modpow(&b, &n);
-        let srv_k = Sha512::digest(biguint_to_pad384(&s_srv));
+        let srv_k = test_srp_server_k(v, &b, pad_a, &pad_b);
         let mut hm2 = Sha512::new();
         hm2.update(pad_a);
         hm2.update(client_m1);
@@ -11209,5 +11336,278 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_require_paired_blocks_transient_and_pair_verify_key_mismatch_never_downgrades() {
+        let device = DiscoveredDevice {
+            id: "02:AA:BB:CC:DD:77".to_string(),
+            name: "Living Room TV".to_string(),
+            host_name: "Living-Room.local".to_string(),
+            ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 77)),
+            port: 7000,
+            model: "AppleTV14,1".to_string(),
+            features: AirPlayFeatures(0x3C17_7FDE_4A7F_DFD5),
+            status_flags: AirPlayStatusFlags(0),
+            public_key_hex: None,
+            pairing_id: None,
+            source_version: Some("1005.13.2".to_string()),
+            max_display_mode: Some((1920, 1080, 60)),
+            keep_alive_send_stats_as_body: false,
+            realtime_audio_formats: 0,
+            discovery_source: DiscoverySource::MdnsMulticast,
+        };
+
+        // 1. recommended_auth_strategy_with_policy(..., require_paired = true) refuses TransientPin3939.
+        assert!(matches!(
+            recommended_auth_strategy_with_policy(&device, None, true),
+            AirPlay2Auth::InteractiveOnScreenPin
+        ));
+        assert!(matches!(
+            recommended_auth_strategy_with_policy(&device, None, false),
+            AirPlay2Auth::TransientPin3939
+        ));
+
+        // 2. AirPlay2Session with require_paired = true hard-blocks TransientPin3939 before sending M1.
+        let mut rng = DeterministicRng::new(0x1234_ABCD);
+        let cfg = AirPlay2SessionConfig::new(device.clone(), AirPlay2Auth::TransientPin3939)
+            .with_require_paired(true);
+        let mut session = AirPlay2Session::new(cfg);
+        let _ = drain_all_outputs(&mut session);
+        let err = session
+            .handle_input(
+                1_000_000,
+                ProtocolInput::TcpConnected {
+                    channel: ChannelId::ControlTcp,
+                    local_ip: Some([192, 168, 1, 10]),
+                },
+                &mut rng,
+            )
+            .expect_err("require_paired must reject TransientPin3939");
+        assert!(matches!(err, CoreError::PairingFailed(_)));
+        assert!(session.is_closed());
+        assert_eq!(session.auth_mode(), None);
+        let outs = drain_all_outputs(&mut session);
+        assert!(
+            !outs
+                .iter()
+                .any(|o| matches!(o, ProtocolOutput::SendTcp { .. })),
+            "must never transmit /pair-setup M1 when require_paired rejects TransientPin3939"
+        );
+        assert!(outs.contains(&ProtocolOutput::CloseChannel {
+            channel: ChannelId::ControlTcp,
+        }));
+
+        // 3. Pair-Verify with an attacker's Ed25519 key returns IdentityVerificationMismatch,
+        //    closes the session cleanly, and never downgrades to TransientPin3939.
+        let real_atv = SigningKey::from_bytes(&[0x11u8; 32]);
+        let mitm_atv = SigningKey::from_bytes(&[0x99u8; 32]);
+        let client_ed = SigningKey::from_bytes(&[0x22u8; 32]);
+        let cred = DeviceCredential {
+            device_id: device.id.clone(),
+            device_name: device.name.clone(),
+            client_uuid: "11111111-2222-4333-8444-555555555555".to_string(),
+            client_ltsk_hex: encode_hex(&client_ed.to_bytes()),
+            client_ltpk_hex: encode_hex(client_ed.verifying_key().as_bytes()),
+            device_ltpk_hex: encode_hex(real_atv.verifying_key().as_bytes()),
+            paired_at_unix: 1_760_000_000,
+        };
+        let mut pv_session = AirPlay2Session::new(AirPlay2SessionConfig::new(
+            device,
+            AirPlay2Auth::PairedCredential(cred),
+        ));
+        let _ = drain_all_outputs(&mut pv_session);
+        pv_session
+            .handle_input(
+                2_000_000,
+                ProtocolInput::TcpConnected {
+                    channel: ChannelId::ControlTcp,
+                    local_ip: Some([192, 168, 1, 10]),
+                },
+                &mut rng,
+            )
+            .expect("start Pair-Verify V1");
+        let v1_tx = take_tcp_bytes(&drain_all_outputs(&mut pv_session), ChannelId::ControlTcp);
+        let v1_tlv = decode_tlv8(&decode_single_http(&v1_tx).body).expect("v1 tlv");
+        let mut cli_xpub = [0u8; 32];
+        cli_xpub.copy_from_slice(v1_tlv.get(&TLV_PUBLIC_KEY).expect("v1 xpub"));
+
+        let srv_xsec = StaticSecret::from([0x55u8; 32]);
+        let srv_xpub = PublicKey::from(&srv_xsec).to_bytes();
+        let shared = srv_xsec
+            .diffie_hellman(&PublicKey::from(cli_xpub))
+            .to_bytes();
+        let vkey = hkdf_sha512_32(
+            &shared,
+            b"Pair-Verify-Encrypt-Salt",
+            b"Pair-Verify-Encrypt-Info",
+        )
+        .expect("vkey");
+        let vaead = ChaCha20Poly1305::new(Key::from_slice(&vkey));
+        let mut v2_msg = Vec::new();
+        v2_msg.extend_from_slice(&srv_xpub);
+        v2_msg.extend_from_slice(b"02:AA:BB:CC:DD:77");
+        v2_msg.extend_from_slice(&cli_xpub);
+        let mitm_sig = mitm_atv.sign(&v2_msg);
+        let v2_sub = encode_tlv8(&[
+            TlvItem::new(TLV_IDENTIFIER, b"02:AA:BB:CC:DD:77".to_vec()),
+            TlvItem::new(TLV_SIGNATURE, mitm_sig.to_bytes().to_vec()),
+        ]);
+        let v2_enc = vaead
+            .encrypt(
+                Nonce::from_slice(b"\x00\x00\x00\x00PV-Msg02"),
+                Payload {
+                    msg: &v2_sub,
+                    aad: &[],
+                },
+            )
+            .expect("v2 enc");
+        let v2_http = build_http_tlv_ok_bytes(&encode_tlv8(&[
+            TlvItem::byte(TLV_STATE, 2),
+            TlvItem::new(TLV_PUBLIC_KEY, srv_xpub.to_vec()),
+            TlvItem::new(TLV_ENCRYPTED_DATA, v2_enc),
+        ]));
+        let mitm_err = pv_session
+            .handle_input(
+                3_000_000,
+                ProtocolInput::TcpBytes {
+                    channel: ChannelId::ControlTcp,
+                    data: &v2_http,
+                },
+                &mut rng,
+            )
+            .expect_err("MITM Ed25519 signature must fail verification");
+        assert!(is_identity_verification_mismatch_error(&mitm_err));
+        assert!(!is_credential_rejected_error(&mitm_err));
+        assert!(!is_handshake_timeout_error(&mitm_err));
+        assert!(pv_session.is_closed());
+        assert_eq!(pv_session.auth_mode(), None);
+    }
+
+    #[test]
+    fn test_rtsp_metadata_artwork_progress_tolerates_non_200_receiver_replies() {
+        let mut rng = DeterministicRng::new(0xFACE_B00C);
+        let shared = vec![0x44u8; 32];
+        let (c2s, s2c) = derive_hap_control_keys(&shared).expect("hap keys");
+        let mut srv_hap = HapCodec::new(&s2c, &c2s);
+        let clock = Arc::new(TimingClock::new(0, 0));
+        let mut rtsp = RtspSignalingMachine::new(
+            HapCodec::new(&c2s, &s2c),
+            shared,
+            "02:AA:BB:CC:DD:88",
+            "192.168.1.88:7000",
+            false,
+            Some([192, 168, 1, 10]),
+            clock,
+            &mut rng,
+        )
+        .expect("rtsp");
+        rtsp.set_stream_mode(SessionStreamMode::AudioOnly);
+        rtsp.start_at(1_000_000).expect("start");
+
+        // Helper to decrypt client request and inject a scripted RTSP reply.
+        let mut feed_reply = |rtsp: &mut RtspSignalingMachine,
+                              rng: &mut DeterministicRng,
+                              status: u16,
+                              body: &[u8],
+                              now: u64| {
+            let mut req_ct = Vec::new();
+            while let Some(out) = rtsp.poll_output() {
+                if let ProtocolOutput::SendTcp {
+                    channel: ChannelId::ControlTcp,
+                    bytes,
+                } = out
+                {
+                    req_ct.extend_from_slice(&bytes);
+                }
+            }
+            srv_hap.feed_ciphertext(&req_ct);
+            let mut req_plain = Vec::new();
+            while let Some(pt) = srv_hap.poll_plaintext().expect("decrypt") {
+                req_plain.extend_from_slice(&pt);
+            }
+            let msg = decode_single_http(&req_plain);
+            let cseq = msg.header("cseq").unwrap_or("1");
+            let mut resp = format!(
+                "RTSP/1.0 {status} Status\r\nCSeq: {cseq}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            resp.extend_from_slice(body);
+            let resp_ct = srv_hap.encrypt_bytes(&resp).expect("enc resp");
+            rtsp.handle_input(
+                now,
+                ProtocolInput::TcpBytes {
+                    channel: ChannelId::ControlTcp,
+                    data: &resp_ct,
+                },
+                rng,
+            )
+            .expect("handle reply");
+            msg
+        };
+
+        // Drive Options -> TimingUdp bind -> Phase1 -> AudioCtrl bind -> Phase2 -> RECORD -> Vol1 -> Vol2 -> Streaming
+        feed_reply(&mut rtsp, &mut rng, 200, &[], 2_000_000);
+        rtsp.handle_input(
+            3_000_000,
+            ProtocolInput::UdpBound {
+                channel: ChannelId::TimingUdp,
+                local_port: 51000,
+            },
+            &mut rng,
+        )
+        .expect("timing bound");
+        let p1_body = encode_bplist(&BplistValue::Dict(BTreeMap::from([(
+            "skipRecord".to_string(),
+            BplistValue::Bool(true),
+        )])));
+        feed_reply(&mut rtsp, &mut rng, 200, &p1_body, 4_000_000);
+        rtsp.handle_input(
+            5_000_000,
+            ProtocolInput::UdpBound {
+                channel: ChannelId::AudioControlUdp,
+                local_port: 51001,
+            },
+            &mut rng,
+        )
+        .expect("audio ctrl bound");
+        let p2_body = encode_bplist(&BplistValue::Dict(BTreeMap::from([(
+            "streams".to_string(),
+            BplistValue::Array(vec![BplistValue::Dict(BTreeMap::from([
+                ("type".to_string(), BplistValue::UInt(96)),
+                ("dataPort".to_string(), BplistValue::UInt(6000)),
+                ("controlPort".to_string(), BplistValue::UInt(6001)),
+            ]))]),
+        )])));
+        feed_reply(&mut rtsp, &mut rng, 200, &p2_body, 6_000_000);
+        feed_reply(&mut rtsp, &mut rng, 200, &[], 7_000_000); // Vol1
+        feed_reply(&mut rtsp, &mut rng, 200, &[], 8_000_000); // Vol2
+        assert!(rtsp.is_streaming());
+
+        // Send DMAP, artwork, and progress SET_PARAMETERs and reply with 415/501/451: stream stays alive!
+        let meta = NowPlayingMetadata::new("Test Song").with_artist("Tester");
+        rtsp.set_dmap_metadata(&meta, 123_456).expect("send dmap");
+        let dmap_req = feed_reply(&mut rtsp, &mut rng, 415, &[], 9_000_000);
+        assert_eq!(dmap_req.method.as_deref(), Some("SET_PARAMETER"));
+        assert_eq!(dmap_req.header("content-type"), Some(MIME_DMAP_TAGGED));
+        assert_eq!(dmap_req.header("rtp-info"), Some("rtptime=123456"));
+        assert_eq!(decode_dmap_listing(&dmap_req.body).expect("dmap"), meta);
+        assert!(rtsp.is_streaming());
+
+        rtsp.set_artwork("image/jpeg", &[0xFF, 0xD8, 0xFF, 0xE0], 123_808)
+            .expect("send artwork");
+        let art_req = feed_reply(&mut rtsp, &mut rng, 501, &[], 10_000_000);
+        assert_eq!(art_req.header("content-type"), Some(MIME_IMAGE_JPEG));
+        assert_eq!(art_req.header("rtp-info"), Some("rtptime=123808"));
+        assert!(rtsp.is_streaming());
+
+        rtsp.set_progress(PlaybackProgress::new(100, 200, 300), 200)
+            .expect("send progress");
+        let prog_req = feed_reply(&mut rtsp, &mut rng, 451, &[], 11_000_000);
+        assert_eq!(prog_req.header("content-type"), Some(MIME_TEXT_PARAMETERS));
+        assert_eq!(prog_req.header("rtp-info"), Some("rtptime=200"));
+        assert_eq!(prog_req.body, b"progress: 100/200/300\r\n");
+        assert!(rtsp.is_streaming());
     }
 }

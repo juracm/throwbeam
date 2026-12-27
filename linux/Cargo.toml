@@ -20,9 +20,16 @@ default = ["x264-dlopen"]
 x264-dlopen = []
 
 [dependencies]
-ashpd = { version = "0.14", default-features = false, features = ["tokio", "wayland", "screencast", "background"] }
-throwbeam-core = { path = "../core", features = ["runtime-tokio"] }
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "wayland", "screencast", "background", "inhibit"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+getrandom.workspace = true
 libc.workspace = true
 pipewire = "0.10"
+png = "0.17"
 serde.workspace = true
+serde_json.workspace = true
+throwbeam-core = { path = "../core", features = ["runtime-tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+zbus = { version = "6", default-features = false, features = ["tokio"] }
+zeroize.workspace = true
+zune-jpeg = "0.4"

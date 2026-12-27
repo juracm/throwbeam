@@ -4,22 +4,22 @@ This directory contains the Flatpak manifest (`com.throwbeam.ThrowBeam.yml`) and
 
 ## Installing a `.flatpak` Bundle
 
-Prebuilt `x86_64` and `aarch64` `.flatpak` bundles (including Fedora Asahi Remix (experimental) `codecs-extra` support) are published on the [v0.2.3 release page](https://github.com/juracm/throwbeam/releases/tag/v0.2.3) alongside [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.2.3/SHA256SUMS.txt) (see also the [Install section in README.md](../../README.md#-install)):
+Prebuilt `x86_64` and `aarch64` `.flatpak` bundles (including Fedora Asahi Remix (experimental) `codecs-extra` support) are published on the [v0.3.0 release page](https://github.com/juracm/throwbeam/releases/tag/v0.3.0) alongside [SHA256SUMS.txt](https://github.com/juracm/throwbeam/releases/download/v0.3.0/SHA256SUMS.txt) (see also the [Install section in README.md](../../README.md#-install)):
 
 **Intel / AMD (`x86_64`):**
 
 ```bash
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.3/throwbeam_0.2.3_x86_64.flatpak
-flatpak install --user --bundle ./throwbeam_0.2.3_x86_64.flatpak
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.3.0/throwbeam_0.3.0_x86_64.flatpak
+flatpak install --user --bundle ./throwbeam_0.3.0_x86_64.flatpak
 ```
 
 **ARM64 (`aarch64` — e.g., Fedora Asahi Remix, experimental / Snapdragon X):**
 
 ```bash
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.2.3/throwbeam_0.2.3_aarch64.flatpak
-flatpak install --user --bundle ./throwbeam_0.2.3_aarch64.flatpak
+curl -fsSLO https://github.com/juracm/throwbeam/releases/download/v0.3.0/throwbeam_0.3.0_aarch64.flatpak
+flatpak install --user --bundle ./throwbeam_0.3.0_aarch64.flatpak
 ```
 
 Quick launch commands inside the sandbox:
@@ -52,7 +52,7 @@ flatpak-builder \
 
 flatpak build-bundle \
   --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
-  repo throwbeam_0.2.3_x86_64.flatpak com.throwbeam.ThrowBeam
+  repo throwbeam_0.3.0_x86_64.flatpak com.throwbeam.ThrowBeam
 ```
 
 ## Regenerating `cargo-sources.json`
@@ -74,6 +74,7 @@ python3 scripts/gen-flatpak-cargo-sources.py --check
 | `--filesystem=xdg-run/pipewire-0` | Isolated `ThrowBeam` PipeWire virtual sink (`throwbeam_virtual_sink`) for screen mirroring, per-application audio isolation, and standalone audio-only capture |
 | `--socket=pulseaudio` | Control Sheet volume slider (`pactl`) for screen-mirroring / virtual-sink audio and `doctor` PulseAudio monitor fallback |
 | `--talk-name=org.kde.StatusNotifierWatcher` | Windowless system-tray icon (`StatusNotifierItem` + `DBusMenu`) |
+| `--talk-name=org.mpris.MediaPlayer2.*` | Read-only MPRIS2 "Now Playing" track metadata and playback progress during Audio-Only casting (optional; degrades gracefully if revoked) |
 | `--system-talk-name=org.freedesktop.Avahi` | Concurrent Avahi D-Bus IPv4 fast-path receiver discovery (`_airplay._tcp` and `_raop._tcp`) alongside UFW-safe mDNS |
 
 ## Flathub Submission Checklist
@@ -87,7 +88,7 @@ Follow these steps when publishing `com.throwbeam.ThrowBeam` to `flathub/flathub
    sources:
      - type: git
        url: https://github.com/juracm/throwbeam.git
-       tag: v0.2.3
-       commit: <v0.2.3-tag-commit-sha>
+       tag: v0.3.0
+       commit: <v0.3.0-tag-commit-sha>
      - cargo-sources.json
    ```

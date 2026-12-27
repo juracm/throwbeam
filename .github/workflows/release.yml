@@ -6,8 +6,7 @@ on:
       - "v*"
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
@@ -16,6 +15,8 @@ jobs:
   build-ubuntu-deb:
     name: Build & Verify Ubuntu .deb (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -26,7 +27,9 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Verify release tag matches Cargo.toml version
         if: startsWith(github.ref, 'refs/tags/v')
@@ -75,10 +78,12 @@ jobs:
             lintian
 
       - name: Install Rust toolchain (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-${{ matrix.arch }}
 
@@ -110,15 +115,133 @@ jobs:
           sudo apt-get remove -y throwbeam
 
       - name: Upload Ubuntu .deb artifact (${{ matrix.arch }})
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: throwbeam-ubuntu-${{ matrix.arch }}-deb
           path: target/debian/throwbeam_*_${{ matrix.arch }}.deb
           if-no-files-found: error
 
+  build-fedora-rpm:
+    name: Build & Verify Fedora .rpm (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    container:
+      image: fedora:44
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify release tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          VERSION="$(awk '
+            /^\[workspace\.package\]/ { in_section = 1; next }
+            /^\[/ { in_section = 0 }
+            in_section && /^[[:space:]]*version[[:space:]]*=/ {
+              sub(/^[^"]*"/, "")
+              sub(/".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)"
+          if [ -z "${VERSION}" ]; then
+            echo "Error: failed to parse [workspace.package] version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "v${VERSION}" != "${GITHUB_REF_NAME}" ]; then
+            echo "Error: tag '${GITHUB_REF_NAME}' does not match Cargo.toml [workspace.package] version 'v${VERSION}'" >&2
+            exit 1
+          fi
+          echo "Verified tag ${GITHUB_REF_NAME} matches Cargo.toml version ${VERSION}"
+
+      - name: Install Rust, native build headers, and RPM packaging tools
+        run: |
+          set -euo pipefail
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc \
+            gcc-c++ \
+            clang \
+            clang-devel \
+            clang-libs \
+            pkgconf-pkg-config \
+            pipewire-devel \
+            pipewire \
+            wayland-devel \
+            libxkbcommon-devel \
+            libva-devel \
+            libdrm-devel \
+            dejavu-sans-fonts \
+            rust \
+            cargo \
+            rpm-build \
+            rpmlint \
+            desktop-file-utils \
+            appstream \
+            findutils \
+            gawk \
+            git-core
+          rustc --version
+          cargo --version
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-rpm-${{ matrix.arch }}
+
+      - name: Build Fedora .rpm package
+        env:
+          COMMIT_TIMESTAMP: ${{ github.event.head_commit.timestamp }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SOURCE_DATE_EPOCH:-}" ] && [ -n "${COMMIT_TIMESTAMP:-}" ]; then
+            SOURCE_DATE_EPOCH="$(date -u -d "${COMMIT_TIMESTAMP}" +%s)"
+            export SOURCE_DATE_EPOCH
+          fi
+          ./scripts/build-rpm.sh
+
+      - name: Run rpmlint error gate
+        run: rpmlint target/rpm/throwbeam-*-1.${{ matrix.arch }}.rpm
+
+      - name: Verify SHA256 checksums
+        run: |
+          cd target/rpm
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Smoke-test live .rpm installation and removal
+        run: |
+          set -euo pipefail
+          dnf install -y ./target/rpm/throwbeam-*-1.${{ matrix.arch }}.rpm
+          throwbeam-cli --version
+          throwbeam-gui --version
+          throwbeam-cli doctor --json
+          throwbeam-cli test-pattern --demo-sink --duration-secs 1
+          dnf remove -y throwbeam
+
+      - name: Upload Fedora .rpm artifact (${{ matrix.arch }})
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: throwbeam-fedora-${{ matrix.arch }}-rpm
+          path: target/rpm/throwbeam-*-1.${{ matrix.arch }}.rpm
+          if-no-files-found: error
+
   build-flatpak:
     name: Build & Verify Flatpak Bundle (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -132,7 +255,9 @@ jobs:
       options: --privileged
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Verify release tag matches Cargo.toml version
         if: startsWith(github.ref, 'refs/tags/v')
@@ -327,7 +452,7 @@ jobs:
           flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam test-pattern --demo-sink --duration-secs 1
 
       - name: Upload Flatpak bundle and checksum artifacts (${{ matrix.arch }})
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: throwbeam-flatpak-${{ matrix.arch }}
           path: |
@@ -339,44 +464,202 @@ jobs:
     name: Publish GitHub Release
     needs:
       - build-ubuntu-deb
+      - build-fedora-rpm
       - build-flatpak
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Download Debian package artifacts (amd64 + arm64)
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: throwbeam-ubuntu-*-deb
           path: dist
           merge-multiple: true
 
+      - name: Download Fedora RPM artifacts (x86_64 + aarch64)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: throwbeam-fedora-*-rpm
+          path: dist
+          merge-multiple: true
+
       - name: Download Flatpak bundle artifacts (x86_64 + aarch64)
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: throwbeam-flatpak-*
           path: dist
           merge-multiple: true
 
-      - name: Generate combined SHA256SUMS.txt and release notes
+      - name: Generate deterministic CycloneDX SBOM from Cargo.lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import subprocess
+          import tomllib
+          import uuid
+          from pathlib import Path
+
+          cargo_toml = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          ws_pkg = cargo_toml["workspace"]["package"]
+          version = ws_pkg["version"]
+          project_license = ws_pkg.get("license", "GPL-3.0-or-later")
+
+          lock = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
+          packages = lock.get("package", [])
+          if not isinstance(packages, list) or not packages:
+              raise SystemExit("Cargo.lock missing [[package]] entries")
+
+          epoch_str = subprocess.check_output(
+              ["git", "log", "-1", "--format=%ct"], text=True
+          ).strip()
+          timestamp = datetime.datetime.fromtimestamp(
+              int(epoch_str), tz=datetime.timezone.utc
+          ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          by_name: dict[str, list[str]] = {}
+          for pkg in packages:
+              by_name.setdefault(pkg["name"], []).append(pkg["version"])
+
+          root_ref = f"pkg:github/juracm/throwbeam@{version}"
+          components = []
+          dependencies = []
+          workspace_refs = []
+
+          for pkg in sorted(packages, key=lambda p: (p["name"], p["version"])):
+              name = pkg["name"]
+              ver = pkg["version"]
+              source = pkg.get("source")
+              bom_ref = f"pkg:cargo/{name}@{ver}"
+              comp_type = (
+                  "application"
+                  if source is None and name in ("throwbeam-gui", "throwbeam-cli")
+                  else "library"
+              )
+              comp = {
+                  "type": comp_type,
+                  "bom-ref": bom_ref,
+                  "name": name,
+                  "version": ver,
+                  "purl": bom_ref,
+              }
+              if source is None:
+                  comp["licenses"] = [{"license": {"id": project_license}}]
+                  workspace_refs.append(bom_ref)
+              else:
+                  checksum = pkg.get("checksum")
+                  if isinstance(checksum, str) and len(checksum) == 64:
+                      comp["hashes"] = [
+                          {"alg": "SHA-256", "content": checksum.lower()}
+                      ]
+              components.append(comp)
+
+              depends_on = []
+              for dep_spec in pkg.get("dependencies", []):
+                  parts = dep_spec.split()
+                  dep_name = parts[0]
+                  if len(parts) >= 2 and not parts[1].startswith("("):
+                      dep_ver = parts[1]
+                  else:
+                      versions = by_name.get(dep_name, [])
+                      if len(versions) != 1:
+                          raise SystemExit(
+                              f"Ambiguous Cargo.lock dependency {dep_spec!r} for {name}@{ver}"
+                          )
+                      dep_ver = versions[0]
+                  depends_on.append(f"pkg:cargo/{dep_name}@{dep_ver}")
+              dependencies.append(
+                  {"ref": bom_ref, "dependsOn": sorted(set(depends_on))}
+              )
+
+          dependencies.insert(
+              0, {"ref": root_ref, "dependsOn": sorted(set(workspace_refs))}
+          )
+
+          sbom = {
+              "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.6",
+              "serialNumber": f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_URL, f'https://github.com/juracm/throwbeam/releases/tag/v{version}')}",
+              "version": 1,
+              "metadata": {
+                  "timestamp": timestamp,
+                  "component": {
+                      "type": "application",
+                      "bom-ref": root_ref,
+                      "name": "throwbeam",
+                      "version": version,
+                      "licenses": [{"license": {"id": project_license}}],
+                      "purl": root_ref,
+                  },
+              },
+              "components": components,
+              "dependencies": dependencies,
+          }
+
+          out_path = Path("dist") / f"throwbeam_{version}_sbom.cdx.json"
+          out_path.parent.mkdir(parents=True, exist_ok=True)
+          out_path.write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
+
+          gh_env = os.environ.get("GITHUB_ENV")
+          if gh_env:
+              with open(gh_env, "a", encoding="utf-8") as fh:
+                  fh.write(f"VERSION={version}\n")
+          print(f"Generated {out_path} with {len(components)} components")
+          PY
+
+      - name: Generate combined SHA256SUMS.txt, AUR check, and release notes
         run: |
           set -euo pipefail
           cd dist
           sha256sum -c SHA256SUMS-flatpak-x86_64.txt SHA256SUMS-flatpak-aarch64.txt
           rm -f SHA256SUMS-flatpak-*.txt
 
-          ls -lh throwbeam_*_amd64.deb throwbeam_*_arm64.deb throwbeam_*_x86_64.flatpak throwbeam_*_aarch64.flatpak
-          LC_ALL=C ls -1 throwbeam_*.deb throwbeam_*.flatpak | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
+          ls -lh \
+            throwbeam_*_amd64.deb \
+            throwbeam_*_arm64.deb \
+            throwbeam-*-1.x86_64.rpm \
+            throwbeam-*-1.aarch64.rpm \
+            throwbeam_*_x86_64.flatpak \
+            throwbeam_*_aarch64.flatpak \
+            throwbeam_*_sbom.cdx.json
+
+          LC_ALL=C ls -1 \
+            throwbeam_*.deb \
+            throwbeam-*.rpm \
+            throwbeam_*.flatpak \
+            throwbeam_*_sbom.cdx.json \
+            | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+          # Verify deterministic AUR PKGBUILD + .SRCINFO generation from release checksums
+          ../scripts/gen-aur-pkgbuild.sh \
+            --version "${VERSION}" \
+            --sums SHA256SUMS.txt \
+            --output-dir ../target/aur
+          bash -n ../target/aur/PKGBUILD
 
           TAG="${GITHUB_REF_NAME}"
           BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
           DEB_AMD64="$(ls -1 throwbeam_*_amd64.deb | head -n 1)"
           DEB_ARM64="$(ls -1 throwbeam_*_arm64.deb | head -n 1)"
+          RPM_X86_64="$(ls -1 throwbeam-*-1.x86_64.rpm | head -n 1)"
+          RPM_AARCH64="$(ls -1 throwbeam-*-1.aarch64.rpm | head -n 1)"
           FLATPAK_X86_64="$(ls -1 throwbeam_*_x86_64.flatpak | head -n 1)"
           FLATPAK_AARCH64="$(ls -1 throwbeam_*_aarch64.flatpak | head -n 1)"
+          SBOM_JSON="$(ls -1 throwbeam_*_sbom.cdx.json | head -n 1)"
 
           CHECKSUM_LIST="$(awk '{ printf "- `%s`: `%s`\n", $2, $1 }' SHA256SUMS.txt)"
 
@@ -403,6 +686,24 @@ jobs:
 
           > [!TIP]
           > Requires a Wayland session with \`xdg-desktop-portal\` and PipeWire. On ARM64 devices without hardware VA-API encoding, install \`libopenh264-8\` (\`sudo apt install libopenh264-8\`) — or system \`libx264\` — for automatic software fallback. On GNOME, the AppIndicator extension shows the top-bar icon; without it, launching ThrowBeam opens the Control Sheet directly.
+
+          ## 🎩 Install on Fedora / openSUSE / RHEL (\`x86_64\` & \`aarch64\`)
+
+          Native \`.rpm\` packages for **Fedora Workstation / KDE**, **openSUSE**, and **ARM64 Fedora (e.g., Fedora Asahi Remix — experimental)** — includes both \`throwbeam-gui\` and \`throwbeam-cli\`:
+
+          **Intel / AMD (\`x86_64\`):**
+
+          \`\`\`bash
+          curl -fsSLO ${BASE_URL}/${RPM_X86_64}
+          sudo dnf install ./${RPM_X86_64}
+          \`\`\`
+
+          **ARM64 (\`aarch64\` — e.g., Fedora Asahi Remix, experimental):**
+
+          \`\`\`bash
+          curl -fsSLO ${BASE_URL}/${RPM_AARCH64}
+          sudo dnf install ./${RPM_AARCH64}
+          \`\`\`
 
           ## 📦 Install on Any Linux Distro (Flatpak — x86_64 & aarch64)
 
@@ -434,7 +735,20 @@ jobs:
           flatpak run --command=throwbeam-cli com.throwbeam.ThrowBeam doctor
           \`\`\`
 
-          ## 🔐 Verification (SHA-256)
+          ## 🔐 Verification (SLSA Build Provenance, CycloneDX SBOM & SHA-256)
+
+          Every release artifact (\`.deb\`, \`.rpm\`, \`.flatpak\`, \`SHA256SUMS.txt\`, and CycloneDX SBOM \`${SBOM_JSON}\`) is signed with **SLSA Build Provenance** attestations via GitHub Artifact Attestations (Sigstore OIDC).
+
+          Verify provenance with the [GitHub CLI](https://cli.github.com/):
+
+          \`\`\`bash
+          gh attestation verify ${DEB_AMD64} --repo ${GITHUB_REPOSITORY}
+          gh attestation verify ${RPM_X86_64} --repo ${GITHUB_REPOSITORY}
+          gh attestation verify ${FLATPAK_X86_64} --repo ${GITHUB_REPOSITORY}
+          gh attestation verify SHA256SUMS.txt --repo ${GITHUB_REPOSITORY}
+          \`\`\`
+
+          Verify SHA-256 checksums:
 
           \`\`\`bash
           curl -fsSLO ${BASE_URL}/SHA256SUMS.txt && sha256sum -c --ignore-missing SHA256SUMS.txt
@@ -448,12 +762,33 @@ jobs:
           EOF
           cat release-body.md
 
+      - name: Attest SLSA build provenance for release artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/throwbeam_*.deb
+            dist/throwbeam-*.rpm
+            dist/throwbeam_*.flatpak
+            dist/throwbeam_*_sbom.cdx.json
+            dist/SHA256SUMS.txt
+
+      - name: Attest CycloneDX SBOM for release packages
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/throwbeam_*.deb
+            dist/throwbeam-*.rpm
+            dist/throwbeam_*.flatpak
+          sbom-path: dist/throwbeam_${{ env.VERSION }}_sbom.cdx.json
+
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           body_path: dist/release-body.md
           generate_release_notes: true
           files: |
             dist/throwbeam_*.deb
+            dist/throwbeam-*.rpm
             dist/throwbeam_*.flatpak
+            dist/throwbeam_*_sbom.cdx.json
             dist/SHA256SUMS.txt

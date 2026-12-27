@@ -1,15 +1,122 @@
 // Copyright (c) 2026 juracm
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::OnceLock;
+
+use iced::widget::{button, column, container, row, scrollable, svg, text, text_input, Space};
 use iced::{Alignment, Background, Border, Element, Length, Shadow, Theme};
+use throwbeam_core::{classify_direct_ip, validate_direct_ip_target};
 
 use crate::i18n::Locale;
 use crate::inspector::{
-    ellipsize_chars, pill_button_primary, pill_button_secondary, studio_root_style,
-    studio_scrollable_style, throwbeam_input_style, AP_RED, AP_SHEET_BORDER, AP_SHEET_GLASS,
-    AP_TEXT_PRIMARY, AP_TEXT_SECONDARY,
+    ellipsize_chars, mix_rgb, pill_button_primary, pill_button_secondary, studio_root_style,
+    studio_scrollable_style, throwbeam_input_style, AP_BLUE, AP_ORANGE, AP_PILL_BORDER,
+    AP_PILL_HOVER, AP_PILL_IDLE, AP_PILL_PRESSED, AP_RED, AP_SHEET_BORDER, AP_SHEET_GLASS,
+    AP_TEXT_PRIMARY, AP_TEXT_SECONDARY, AP_TROUGH_DARK,
 };
+
+const CHECKBOX_CHECK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14" fill="none">
+  <path d="M2.8 7.3L5.6 10.1L11.2 4.1" stroke="#FFFFFF" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"##;
+
+fn checkbox_check_handle() -> svg::Handle {
+    static H: OnceLock<svg::Handle> = OnceLock::new();
+    H.get_or_init(|| svg::Handle::from_memory(CHECKBOX_CHECK_SVG))
+        .clone()
+}
+
+/// Network-scope evaluation for the Direct-IP modal input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectIpInputPolicy {
+    /// Safe LAN/link-local/loopback IP literal or non-IP hostname (checked again after DNS lookup).
+    Allowed,
+    /// Cloud instance metadata address (`169.254.169.254`, `::ffff:169.254.169.254`, `fd00:ec2::254`).
+    BlockedCloudMetadata,
+    /// Unspecified (`0.0.0.0`, `::`), multicast, or broadcast (`255.255.255.255`) address.
+    BlockedInvalidScope,
+    /// Public / non-LAN routable IP requiring explicit user opt-in ("Allow non-LAN IP").
+    RequiresNonLanConfirmation,
+}
+
+/// Parses a literal IPv4/IPv6 address from user Direct-IP input (`IP`, `IP:PORT`, `[IPv6]`, `[IPv6]:PORT`).
+pub fn parse_direct_ip_literal(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return Some(sock.ip());
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if let Ok(v6) = inner.parse::<Ipv6Addr>() {
+            return Some(IpAddr::V6(v6));
+        }
+    }
+    None
+}
+
+/// Evaluates Direct-IP input against `throwbeam_core`'s `classify_direct_ip` and
+/// `validate_direct_ip_target` policies.
+pub fn evaluate_direct_ip_input(raw: &str) -> DirectIpInputPolicy {
+    let Some(ip) = parse_direct_ip_literal(raw) else {
+        return DirectIpInputPolicy::Allowed;
+    };
+    if validate_direct_ip_target(ip, false).is_ok() {
+        return DirectIpInputPolicy::Allowed;
+    }
+    if classify_direct_ip(ip).is_cloud_metadata() {
+        return DirectIpInputPolicy::BlockedCloudMetadata;
+    }
+    if validate_direct_ip_target(ip, true).is_err() {
+        return DirectIpInputPolicy::BlockedInvalidScope;
+    }
+    DirectIpInputPolicy::RequiresNonLanConfirmation
+}
+
+fn non_lan_toggle_row_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, border) = match status {
+        button::Status::Hovered => (AP_PILL_HOVER, mix_rgb(AP_PILL_BORDER, AP_ORANGE, 0.45)),
+        button::Status::Pressed => (AP_PILL_PRESSED, AP_PILL_BORDER),
+        button::Status::Active | button::Status::Disabled => {
+            (AP_TROUGH_DARK, mix_rgb(AP_PILL_BORDER, AP_ORANGE, 0.35))
+        }
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: AP_TEXT_PRIMARY,
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+fn checkbox_box_style(checked: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| {
+        let (bg, border_color) = if checked {
+            (AP_BLUE, AP_BLUE)
+        } else {
+            (AP_PILL_IDLE, AP_PILL_BORDER)
+        };
+        container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: border_color,
+                width: 1.5,
+                radius: 5.0.into(),
+            },
+            shadow: Shadow::default(),
+            ..Default::default()
+        }
+    }
+}
 
 fn modal_card_style(_theme: &Theme) -> container::Style {
     container::Style {
@@ -129,16 +236,33 @@ pub fn view_pin_modal<'a, Message: Clone + 'a>(
         .into()
 }
 
-/// View rendered for Direct-IP connection (`IP[:PORT]` unicast `GET /info` probe).
+/// View rendered for Direct-IP connection (`IP[:PORT]` unicast `GET /info` probe) with
+/// non-LAN / cloud-metadata SSRF guardrails.
+#[allow(clippy::too_many_arguments)]
 pub fn view_direct_ip_modal<'a, Message: Clone + 'a>(
     locale: Locale,
     ip_value: &'a str,
     busy: bool,
+    allow_non_lan: bool,
+    force_show_non_lan_toggle: bool,
     error_text: Option<&'a str>,
     on_input: impl Fn(String) -> Message + 'a,
+    on_toggle_allow_non_lan: impl Fn(bool) -> Message + 'a,
     on_submit: Message,
     on_cancel: Message,
 ) -> Element<'a, Message> {
+    let policy = evaluate_direct_ip_input(ip_value);
+    let is_hard_blocked = matches!(
+        policy,
+        DirectIpInputPolicy::BlockedCloudMetadata | DirectIpInputPolicy::BlockedInvalidScope
+    );
+    let needs_non_lan_confirm = !is_hard_blocked
+        && (policy == DirectIpInputPolicy::RequiresNonLanConfirmation || force_show_non_lan_toggle);
+    let can_submit = !busy
+        && !ip_value.trim().is_empty()
+        && !is_hard_blocked
+        && (!needs_non_lan_confirm || allow_non_lan);
+
     let mut col = column![
         text(locale.direct_ip_modal_title())
             .size(18)
@@ -158,7 +282,56 @@ pub fn view_direct_ip_modal<'a, Message: Clone + 'a>(
     .spacing(9)
     .max_width(440);
 
-    if let Some(err) = error_text {
+    if needs_non_lan_confirm {
+        let check_indicator: Element<'a, Message> = if allow_non_lan {
+            container(svg(checkbox_check_handle()).width(11).height(11))
+                .width(18)
+                .height(18)
+                .center_x(18)
+                .center_y(18)
+                .style(checkbox_box_style(true))
+                .into()
+        } else {
+            container(Space::new().width(11).height(11))
+                .width(18)
+                .height(18)
+                .style(checkbox_box_style(false))
+                .into()
+        };
+
+        let toggle_btn = button(
+            row![
+                check_indicator,
+                text(locale.direct_ip_allow_non_lan())
+                    .size(12)
+                    .color(AP_TEXT_PRIMARY)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(9)
+            .align_y(Alignment::Center),
+        )
+        .padding([7, 11])
+        .width(Length::Fill)
+        .style(non_lan_toggle_row_style)
+        .on_press_maybe((!busy).then(|| on_toggle_allow_non_lan(!allow_non_lan)));
+
+        col = col
+            .push(
+                text(locale.direct_ip_non_lan_warning())
+                    .size(12)
+                    .color(AP_ORANGE)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            )
+            .push(toggle_btn);
+    }
+
+    let policy_error: Option<&'a str> = match policy {
+        DirectIpInputPolicy::BlockedCloudMetadata => Some(locale.direct_ip_error_cloud_metadata()),
+        DirectIpInputPolicy::BlockedInvalidScope => Some(locale.direct_ip_error_invalid_scope()),
+        _ => None,
+    };
+
+    if let Some(err) = policy_error.or(error_text) {
         col = col.push(
             text(ellipsize_chars(err, 160))
                 .size(12)
@@ -167,7 +340,7 @@ pub fn view_direct_ip_modal<'a, Message: Clone + 'a>(
         );
     }
 
-    let submit_btn = if !busy && !ip_value.trim().is_empty() {
+    let submit_btn = if can_submit {
         button(
             text(locale.btn_connect())
                 .size(13)
@@ -264,6 +437,104 @@ mod tests {
         match style.background {
             Some(Background::Color(c)) => assert_eq!(c.a, 1.0),
             _ => panic!("modal card must use solid Background::Color"),
+        }
+        for checked in [false, true] {
+            let cb = checkbox_box_style(checked)(&theme);
+            assert_eq!(cb.shadow.color.a, 0.0);
+            assert_eq!(cb.border.color.a, 1.0);
+            match cb.background {
+                Some(Background::Color(c)) => assert_eq!(c.a, 1.0),
+                _ => panic!("checkbox box must use solid Background::Color"),
+            }
+        }
+        for status in [
+            button::Status::Active,
+            button::Status::Hovered,
+            button::Status::Pressed,
+            button::Status::Disabled,
+        ] {
+            let st = non_lan_toggle_row_style(&theme, status);
+            assert_eq!(st.shadow.color.a, 0.0);
+            assert_eq!(st.border.color.a, 1.0);
+            match st.background {
+                Some(Background::Color(c)) => assert_eq!(c.a, 1.0),
+                _ => panic!("non-LAN toggle row must use solid Background::Color"),
+            }
+        }
+        let svg_str = std::str::from_utf8(CHECKBOX_CHECK_SVG).expect("valid utf-8 svg");
+        assert!(svg_str.starts_with("<svg ") && svg_str.ends_with("</svg>"));
+    }
+
+    #[test]
+    fn test_direct_ip_input_policy_classifies_lan_metadata_invalid_and_public() {
+        // Safe LAN, link-local, loopback, and hostnames are allowed directly
+        for allowed in [
+            "192.168.1.50",
+            "192.168.1.50:7000",
+            "10.0.0.15",
+            "172.16.4.20:7000",
+            "127.0.0.1:7000",
+            "::1",
+            "[::1]:7000",
+            "169.254.10.20",
+            "fe80::1",
+            "living-room.local",
+            "",
+        ] {
+            assert_eq!(
+                evaluate_direct_ip_input(allowed),
+                DirectIpInputPolicy::Allowed,
+                "expected Allowed for '{allowed}'"
+            );
+        }
+
+        // Cloud metadata endpoints (IPv4, IPv4:port, IPv4-mapped IPv6, AWS IPv6) always blocked
+        for meta in [
+            "169.254.169.254",
+            "169.254.169.254:7000",
+            "::ffff:169.254.169.254",
+            "[::ffff:169.254.169.254]:7000",
+            "fd00:ec2::254",
+            "[fd00:ec2::254]:7000",
+        ] {
+            assert_eq!(
+                evaluate_direct_ip_input(meta),
+                DirectIpInputPolicy::BlockedCloudMetadata,
+                "expected BlockedCloudMetadata for '{meta}'"
+            );
+        }
+
+        // Unspecified, multicast, and broadcast always blocked
+        for invalid in [
+            "0.0.0.0",
+            "0.0.0.0:7000",
+            "::",
+            "[::]:7000",
+            "224.0.0.251",
+            "239.255.255.250:7000",
+            "ff02::1",
+            "255.255.255.255",
+        ] {
+            assert_eq!(
+                evaluate_direct_ip_input(invalid),
+                DirectIpInputPolicy::BlockedInvalidScope,
+                "expected BlockedInvalidScope for '{invalid}'"
+            );
+        }
+
+        // Public routable non-LAN IPs require explicit confirmation
+        for public in [
+            "8.8.8.8",
+            "1.1.1.1:7000",
+            "203.0.113.42",
+            "2001:4860:4860::8888",
+            "[2001:4860:4860::8888]:7000",
+        ] {
+            assert_eq!(
+                evaluate_direct_ip_input(public),
+                DirectIpInputPolicy::RequiresNonLanConfirmation,
+                "expected RequiresNonLanConfirmation for '{public}'"
+            );
         }
     }
 }

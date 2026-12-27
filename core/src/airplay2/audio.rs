@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::error::CoreError;
 use crate::traits::{AudioFormat, AudioFrame};
@@ -577,6 +578,9 @@ impl RetransmitRingBuffer {
 
     pub fn insert(&mut self, seq: u16, timestamp: u32, wire_data: Vec<u8>) {
         let idx = (seq as usize) % RTP_HISTORY_CAPACITY;
+        if let Some(old) = self.slots[idx].as_mut() {
+            old.wire_data.zeroize();
+        }
         self.slots[idx] = Some(StoredRtpPacket {
             seq,
             timestamp,
@@ -600,7 +604,10 @@ impl RetransmitRingBuffer {
             }
             None => Vec::new(),
         };
-        fill(&mut buf)?;
+        if let Err(err) = fill(&mut buf) {
+            buf.zeroize();
+            return Err(err);
+        }
         self.slots[idx] = Some(StoredRtpPacket {
             seq,
             timestamp,
@@ -642,6 +649,16 @@ impl RetransmitRingBuffer {
     }
 }
 
+impl Drop for RetransmitRingBuffer {
+    fn drop(&mut self) {
+        for slot in &mut self.slots {
+            if let Some(pkt) = slot.as_mut() {
+                pkt.wire_data.zeroize();
+            }
+        }
+    }
+}
+
 /// Real-time telemetry counters reported by [`AudioFramer`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AudioSenderStats {
@@ -674,6 +691,16 @@ pub struct AudioFramer {
     nack_wall_retransmits_in_window: u32,
     #[cfg(test)]
     fast_sim_skip_aead: bool,
+}
+
+impl Drop for AudioFramer {
+    fn drop(&mut self) {
+        for (_, buf) in &mut self.red_history {
+            buf.zeroize();
+        }
+        self.red_history.clear();
+        // `self.ring_buffer` and `self.aead` zeroize their buffers/key state on drop.
+    }
 }
 
 impl AudioFramer {
@@ -758,6 +785,9 @@ impl AudioFramer {
     /// arriving seconds late. Clears stale pre-gap RFC 2198 RED history.
     pub fn resync_rtp_timestamp(&mut self, new_rtp_ts: u32) {
         self.rtp_ts = new_rtp_ts;
+        for (_, buf) in &mut self.red_history {
+            buf.zeroize();
+        }
         self.red_history.clear();
     }
 
@@ -796,13 +826,17 @@ impl AudioFramer {
             RealtimeAudioFormat::Alac48kHz16BitStereo
             | RealtimeAudioFormat::Alac44kHz16BitStereo => {
                 let mut alac_buf = [0u8; ALAC_APPLE_VERBATIM_BYTES];
-                encode_alac_apple_verbatim_slice(pcm, self.apply_gain, &mut alac_buf)?;
-                self.frame_alac_payload(&alac_buf)
+                let res = encode_alac_apple_verbatim_slice(pcm, self.apply_gain, &mut alac_buf)
+                    .and_then(|()| self.frame_alac_payload(&alac_buf));
+                alac_buf.zeroize();
+                res
             }
             RealtimeAudioFormat::Pcm48kHz16BitStereo => {
                 let mut lpcm_buf = [0u8; RAW_PCM_FRAME_BYTES];
-                encode_lpcm_s16be_slice(pcm, self.apply_gain, &mut lpcm_buf)?;
-                self.frame_alac_payload(&lpcm_buf)
+                let res = encode_lpcm_s16be_slice(pcm, self.apply_gain, &mut lpcm_buf)
+                    .and_then(|()| self.frame_alac_payload(&lpcm_buf));
+                lpcm_buf.zeroize();
+                res
             }
         }
     }
@@ -1760,5 +1794,36 @@ mod tests {
             &resends_legacy[0][..4],
             &[0x80, RTP_PAYLOAD_TYPE_RESEND, 0x00, 0x05]
         );
+    }
+
+    #[test]
+    fn test_audio_framer_and_ring_buffer_zeroize_on_resync_and_drop() {
+        let key = [0x99u8; 32];
+        let mut framer =
+            AudioFramer::with_format(&key, false, RealtimeAudioFormat::Alac44kHz16BitStereo);
+        let payload = vec![0x5Au8; 64];
+        for _ in 0..4 {
+            framer
+                .frame_alac_payload(&payload)
+                .expect("frame red payload");
+        }
+        assert!(!framer.red_history.is_empty());
+        assert!(framer.ring_buffer().get(INITIAL_RTP_SEQ).is_some());
+
+        // `resync_rtp_timestamp` scrubs and empties the RED history buffer.
+        framer.resync_rtp_timestamp(999_000);
+        assert!(framer.red_history.is_empty());
+        assert_eq!(framer.current_rtp_timestamp(), 999_000);
+
+        // Overwriting every slot in the 512-packet ring evicts and scrubs old packets cleanly.
+        for _ in 0..(RTP_HISTORY_CAPACITY + 2) {
+            framer
+                .frame_alac_payload(&payload)
+                .expect("wrap ring buffer");
+        }
+        assert!(framer.ring_buffer().get(INITIAL_RTP_SEQ).is_none());
+
+        // Explicit drop exercises `Drop` zeroization on both `AudioFramer` and `RetransmitRingBuffer`.
+        drop(framer);
     }
 }

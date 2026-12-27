@@ -106,6 +106,12 @@ pub use airplay2::{
         AUDIO_SAMPLE_RATE, AUDIO_SAMPLE_RATE_48K, RAW_PCM_FRAME_BYTES,
     },
     can_fallback_to_ptp,
+    dmap::{
+        decode_dmap_listing, encode_dmap_listing, sanitize_dmap_string, validate_artwork_payload,
+        NowPlayingMetadata, PlaybackProgress, MAX_ARTWORK_BYTES, MAX_DMAP_CHILD_ATOMS,
+        MAX_DMAP_STRING_CHARS, MAX_DMAP_WIRE_BYTES, MIME_DMAP_TAGGED, MIME_IMAGE_JPEG,
+        MIME_IMAGE_PNG, MIME_TEXT_PARAMETERS,
+    },
     hap::{derive_hap_control_keys, derive_hap_event_keys, hkdf_sha512_32, HapCodec, HapStream},
     http::{HttpByteDecoder, HttpMessage},
     is_handshake_timeout_error,
@@ -125,7 +131,7 @@ pub use airplay2::{
         NTP_TIMING_RESP_PAYLOAD_TYPE, PTP_PAYLOAD_TYPE, PTP_PROBE_TIMEOUT_NS,
         PTP_SYNC_FIRST_SEQ_WORD, PTP_SYNC_PACKET_LEN, PTP_SYNC_SEQ_WORD, SENDER_BOOT_OFFSET_SECS,
     },
-    recommended_auth_strategy,
+    recommended_auth_strategy, recommended_auth_strategy_with_policy,
     rtsp::{
         clamp_airplay_volume_db, linear_volume_to_airplay_db, AudioSessionParams, RtspClient,
         RtspResponse, RtspSignalingMachine, RtspSignalingState, SansIoAudioParams,
@@ -134,10 +140,11 @@ pub use airplay2::{
         SLOW_TV_RTSP_HANDSHAKE_STEP_TIMEOUT_NS,
     },
     srp::{
-        is_credential_rejected_error, is_transient_pairing_rejected_error, CredentialVault,
-        DeviceCredential, PairSetupEvent, PairSetupMachine, PairSetupMachineOutcome,
-        PairSetupMachineState, PairSetupMode, SrpClient, PAIR_SETUP_BACKOFF_NS,
-        RFC5054_3072_PRIME_BYTES, TRANSIENT_PAIRING_PIN,
+        is_credential_rejected_error, is_identity_verification_mismatch_error,
+        is_transient_pairing_rejected_error, CredentialVault, DeviceCredential, PairSetupEvent,
+        PairSetupMachine, PairSetupMachineOutcome, PairSetupMachineState, PairSetupMode, SrpClient,
+        MAX_CREDENTIAL_VAULT_BYTES, PAIR_SETUP_BACKOFF_NS, RFC5054_3072_PRIME_BYTES,
+        TRANSIENT_PAIRING_PIN,
     },
     tlv8::{decode_tlv8, encode_tlv8, screen_capture_acl_opack, TlvItem},
     verify::{PairVerifyMachine, PairVerifyOutcome, PairVerifyState, VerifyResult},
@@ -160,11 +167,13 @@ pub use demo_sink::{
     DEMO_SINK_DEVICE_ID, DEMO_SINK_MODEL, DEMO_SINK_NAME, DEMO_SINK_REALTIME_AUDIO_FORMATS,
 };
 pub use discovery::{
-    build_get_info_request, build_mdns_ptr_query, discover_mdns_on_target, discover_receivers,
-    is_macos_model, parse_get_info_http_message, parse_get_info_response,
-    parse_mdns_response_packet, probe_direct_ip, retain_supported_receivers, AirPlayFeatures,
-    AirPlayStatusFlags, DiscoveredDevice, DiscoverySource, MdnsRecordCache, ReceiverKind,
-    DEFAULT_AIRPLAY_PORT, MDNS_MULTICAST_V4, MDNS_PORT,
+    build_get_info_request, build_mdns_ptr_query, classify_direct_ip, discover_mdns_on_target,
+    discover_receivers, is_macos_model, parse_get_info_http_message, parse_get_info_response,
+    parse_mdns_response_packet, probe_direct_ip, probe_direct_ip_with_policy,
+    retain_supported_receivers, sanitize_device_name, sanitize_untrusted_text,
+    validate_direct_ip_target, AirPlayFeatures, AirPlayStatusFlags, DirectIpScope,
+    DiscoveredDevice, DiscoverySource, MdnsRecordCache, ReceiverKind, DEFAULT_AIRPLAY_PORT,
+    MAX_SANITIZED_DEVICE_NAME_CHARS, MDNS_MULTICAST_V4, MDNS_PORT,
 };
 pub use error::CoreError;
 pub use hex::{decode_hex_exact, decode_hex_vec, encode_hex};
@@ -173,13 +182,14 @@ pub use ringbuf::{FramePoolRingBuffer, ZeroCopyFrameDescriptor, ZeroCopyRingBuff
 pub use runtime_tokio::{
     best_effort_teardown, configure_tokio_control_tcp, configure_tokio_video_qos_tcp,
     configure_tokio_voice_qos_udp, consume_notify_permit, discover_mdns_on_target_async,
-    discover_receivers_async, probe_direct_ip_async, ClientStepWake, HandshakeBudget,
-    TokioAirPlay2Client, SOCKET_SNDBUF_BYTES, VIDEO_TCP_NOTSENT_LOWAT_BYTES, WMM_TOS_VIDEO_AC_VI,
-    WMM_TOS_VOICE_AC_VO,
+    discover_receivers_async, probe_direct_ip_async, probe_direct_ip_async_with_policy,
+    ClientStepWake, HandshakeBudget, TokioAirPlay2Client, SOCKET_SNDBUF_BYTES,
+    VIDEO_TCP_NOTSENT_LOWAT_BYTES, WMM_TOS_VIDEO_AC_VI, WMM_TOS_VOICE_AC_VO,
 };
 pub use sans_io::{
     ChannelId, DeterministicRng, OsRng, ProtocolInput, ProtocolOutput, RngSource, SansIoProtocol,
-    SessionEvent, TimestampNs, TimingMode, TimingProtocolPreference, THROWBEAM_TIMING_PROTOCOL_ENV,
+    SessionAuthMode, SessionEvent, TimestampNs, TimingMode, TimingProtocolPreference,
+    THROWBEAM_TIMING_PROTOCOL_ENV,
 };
 pub use traits::{
     AudioFormat, AudioFrame, AudioIsolationTarget, AudioSource, CaptureTargetMode, CastSink,

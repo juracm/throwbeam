@@ -5,17 +5,20 @@
 //!
 //! Defines the [`H264VideoEncoder`] trait and factory ([`create_h264_encoder`]) selecting
 //! between [`vaapi`] (`libva-drm.so.2` hardware encoding with GPU VPP letterboxing),
-//! [`openh264`] (runtime-loaded BSD-licensed Cisco `libopenh264.so.8` fallback), optional
-//! `x264` (runtime-loaded `libx264.so.165`/`164`/`163` software fallback behind the
-//! `x264-dlopen` feature), and [`nvenc`] (compile-time boundary stub). Also provides
-//! aspect-preserving chroma-aligned letterboxing ([`compute_letterbox_rect`]) and
-//! SWAR-accelerated Annex-B to AVCC bitstream normalization ([`normalize_annex_b_to_avcc`]).
+//! [`nvenc`] (runtime-loaded `libcuda.so.1` + `libnvidia-encode.so.1` NVENC API 12.0+ hardware
+//! encoding, experimental), [`openh264`] (runtime-loaded BSD-licensed Cisco `libopenh264.so.8`
+//! fallback), and optional `x264` (runtime-loaded `libx264.so.165`/`164`/`163` software fallback
+//! behind the `x264-dlopen` feature). Also provides aspect-preserving chroma-aligned letterboxing
+//! ([`compute_letterbox_rect`]) and SWAR-accelerated Annex-B to AVCC bitstream normalization
+//! ([`normalize_annex_b_to_avcc`]).
 
 pub mod nvenc;
 pub mod openh264;
 pub mod vaapi;
 #[cfg(feature = "x264-dlopen")]
 pub mod x264;
+
+pub use nvenc::{probe_nvenc_availability, NvencEncoder, NvencProbeInfo};
 
 use std::os::fd::OwnedFd;
 
@@ -27,8 +30,9 @@ use crate::LinuxCodecBackend;
 /// User-selectable H.264 encoder preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderPreference {
-    /// Hardware-first: VA-API (`renderD128` `EncSliceLP`/`EncSlice`) -> Cisco `libopenh264.so.8`
-    /// -> runtime-loaded `libx264` (`x264-dlopen` feature).
+    /// Hardware-first: VA-API (`renderD128` `EncSliceLP`/`EncSlice`) -> NVIDIA NVENC
+    /// (`libcuda.so.1` + `libnvidia-encode.so.1`, API 12.0+, experimental) -> Cisco
+    /// `libopenh264.so.8` -> runtime-loaded `libx264` (`x264-dlopen` feature).
     Auto,
     /// Require VA-API (`libva-drm.so.2`).
     VaApi,
@@ -36,7 +40,8 @@ pub enum EncoderPreference {
     OpenH264,
     /// Force runtime-loaded `libx264` software fallback (`x264-dlopen` feature).
     X264,
-    /// Explicitly request the NVENC stub (returns `CoreError::Unsupported` on hosts without NVENC).
+    /// Require NVIDIA NVENC (`libcuda.so.1` + `libnvidia-encode.so.1`, API 12.0+; returns
+    /// `CoreError::Unsupported` on hosts without a compatible NVIDIA GPU/driver).
     Nvenc,
 }
 
@@ -591,8 +596,9 @@ pub fn normalize_annex_b_to_avcc(annex_b: &[u8]) -> Result<NormalizedAvccAu, Cor
     })
 }
 
-/// Unified H.264 encoder trait implemented by VA-API (`renderD128`), Cisco `libopenh264.so.8`,
-/// runtime-loaded `libx264` (`x264-dlopen` feature), and the NVENC no-op stub.
+/// Unified H.264 encoder trait implemented by VA-API (`renderD128`), NVIDIA NVENC
+/// (`libcuda.so.1` + `libnvidia-encode.so.1`, API 12.0+), Cisco `libopenh264.so.8`, and
+/// runtime-loaded `libx264` (`x264-dlopen` feature).
 pub trait H264VideoEncoder: Send {
     /// Returns the active Linux encoder backend.
     fn backend(&self) -> LinuxCodecBackend;
@@ -666,7 +672,7 @@ fn open_x264_encoder(_cfg: EncoderConfig) -> Result<Box<dyn H264VideoEncoder>, C
 }
 
 /// Creates the highest-priority available H.264 encoder on this Linux host
-/// (`Auto`: `VA-API` -> `Cisco OpenH264` -> runtime-loaded `libx264`).
+/// (`Auto`: `VA-API` -> `NVENC` -> `Cisco OpenH264` -> runtime-loaded `libx264`).
 pub fn create_h264_encoder(
     pref: EncoderPreference,
     cfg: EncoderConfig,
@@ -675,16 +681,19 @@ pub fn create_h264_encoder(
         EncoderPreference::VaApi => Ok(Box::new(vaapi::VaApiEncoder::open(cfg)?)),
         EncoderPreference::OpenH264 => Ok(Box::new(openh264::OpenH264Encoder::open(cfg)?)),
         EncoderPreference::X264 => open_x264_encoder(cfg),
-        EncoderPreference::Nvenc => Ok(Box::new(nvenc::NvencStubEncoder::open(cfg)?)),
+        EncoderPreference::Nvenc => Ok(Box::new(nvenc::NvencEncoder::open(cfg)?)),
         EncoderPreference::Auto => match vaapi::VaApiEncoder::open(cfg) {
             Ok(enc) => Ok(Box::new(enc)),
-            Err(va_err) => match openh264::OpenH264Encoder::open(cfg) {
+            Err(va_err) => match nvenc::NvencEncoder::open(cfg) {
                 Ok(enc) => Ok(Box::new(enc)),
-                Err(oh_err) => open_x264_encoder(cfg).map_err(|x264_err| {
-                    CoreError::Encode(format!(
-                        "no H.264 encoder available (VA-API failed: {va_err}; OpenH264 failed: {oh_err}; libx264 failed: {x264_err})"
-                    ))
-                }),
+                Err(nv_err) => match openh264::OpenH264Encoder::open(cfg) {
+                    Ok(enc) => Ok(Box::new(enc)),
+                    Err(oh_err) => open_x264_encoder(cfg).map_err(|x264_err| {
+                        CoreError::Encode(format!(
+                            "no H.264 encoder available (VA-API failed: {va_err}; NVENC failed: {nv_err}; OpenH264 failed: {oh_err}; libx264 failed: {x264_err})"
+                        ))
+                    }),
+                },
             },
         },
     }
@@ -985,6 +994,28 @@ mod tests {
     }
 
     #[test]
+    fn test_nvenc_preference_reports_unsupported_cleanly_when_absent() {
+        let cfg = EncoderConfig {
+            width: 320,
+            height: 192,
+            fps: 30,
+            bitrate_bps: 1_500_000,
+            gop_size: 30,
+        };
+        let probe = probe_nvenc_availability();
+        if !probe.available {
+            let err = match create_h264_encoder(EncoderPreference::Nvenc, cfg) {
+                Ok(_) => panic!("Nvenc preference must fail when NVENC is unavailable"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(err, CoreError::Unsupported(_)),
+                "expected CoreError::Unsupported, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_auto_encoder_fallback_selects_highest_available_backend() {
         let cfg = EncoderConfig {
             width: 320,
@@ -994,21 +1025,22 @@ mod tests {
             gop_size: 30,
         };
         let va = vaapi::probe_vaapi_diagnostics();
+        let nv = probe_nvenc_availability();
         let oh = openh264::probe_openh264_diagnostics();
         let x264 = probe_x264_diagnostics();
 
-        if !va.available && !oh.available && !x264.available {
+        if !va.available && !nv.available && !oh.available && !x264.available {
             return;
         }
 
         let mut enc = create_h264_encoder(EncoderPreference::Auto, cfg)
             .expect("Auto encoder must succeed when at least one backend is available");
 
-        if !va.available && !oh.available && x264.available {
+        if !va.available && !nv.available && !oh.available && x264.available {
             assert_eq!(
                 enc.backend(),
                 LinuxCodecBackend::X264Fallback,
-                "Auto must fall back to libx264 when VA-API and OpenH264 are unavailable"
+                "Auto must fall back to libx264 when VA-API, NVENC, and OpenH264 are unavailable"
             );
         }
 

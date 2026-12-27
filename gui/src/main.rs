@@ -20,10 +20,12 @@ mod inspector;
 mod render_audit;
 mod tray;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
+use std::fs::DirBuilder;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::IpAddr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -36,21 +38,27 @@ use iced::window;
 use iced::{Element, Size, Subscription, Task, Theme};
 use throwbeam_core::discovery::retain_supported_receivers;
 use throwbeam_core::{
-    discover_receivers_async, probe_direct_ip_async, CoreError, DiscoveredDevice, DiscoverySource,
-    StreamQualityPreset,
+    discover_receivers_async, probe_direct_ip_async_with_policy, sanitize_device_name, CoreError,
+    CredentialVault, DiscoveredDevice, DiscoverySource, StreamQualityPreset,
 };
 use throwbeam_linux::{
-    collect_doctor_report, discover_avahi_receivers, is_status_notifier_watcher_available,
-    read_autostart_state, set_autostart_enabled, AutostartState, THROWBEAM_VIRTUAL_SINK_NAME,
+    collect_doctor_report, discover_avahi_receivers, harden_process_runtime,
+    is_status_notifier_watcher_available, read_autostart_state, resolve_trusted_system_binary,
+    set_autostart_enabled, AutostartState, UserSettings, THROWBEAM_VIRTUAL_SINK_NAME,
 };
 use tokio::sync::mpsc;
 
-use crate::dialogs::{view_direct_ip_modal, view_pin_modal};
+use crate::dialogs::{
+    evaluate_direct_ip_input, view_direct_ip_modal, view_pin_modal, DirectIpInputPolicy,
+};
 use crate::engine::{
     CastEngineController, EngineEvent, InspectorSnapshot, SessionPhase, StartCastRequest,
+    StatusNotice,
 };
 use crate::i18n::Locale;
-use crate::inspector::{throwbeam_theme, view_inspector_with_discovery, InspectorViewProps};
+use crate::inspector::{
+    throwbeam_theme, view_inspector_with_discovery, InspectorViewProps, PairedReceiverEntry,
+};
 use crate::tray::{
     friendly_device_name, render_throwbeam_window_icon_rgba, spawn_tray_service, CaptureModeChoice,
     DiscoveryState, ThrowBeamTray, TrayCommand,
@@ -70,7 +78,10 @@ struct SingleInstanceGuard {
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.sock_path);
+        if std::fs::symlink_metadata(&self.sock_path).is_ok_and(|meta| meta.file_type().is_socket())
+        {
+            let _ = std::fs::remove_file(&self.sock_path);
+        }
     }
 }
 
@@ -90,16 +101,166 @@ enum SingleInstanceOutcome {
     Disabled,
 }
 
-fn single_instance_socket_path() -> Option<PathBuf> {
-    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+fn single_instance_socket_path_from(runtime_dir: Option<&OsStr>) -> Option<PathBuf> {
+    let runtime_dir = runtime_dir?;
     if runtime_dir.is_empty() || runtime_dir.to_str().is_some_and(|s| s.trim().is_empty()) {
         return None;
     }
-    Some(
-        PathBuf::from(runtime_dir)
-            .join("throwbeam")
-            .join("gui.sock"),
-    )
+    let dir_path = Path::new(runtime_dir);
+    if !dir_path.is_absolute() {
+        return None;
+    }
+    Some(dir_path.join("throwbeam").join("gui.sock"))
+}
+
+fn single_instance_socket_path() -> Option<PathBuf> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+    single_instance_socket_path_from(runtime_dir.as_deref())
+}
+
+fn resolve_startup_locale(
+    cli_override: Option<Locale>,
+    saved_language: Option<&str>,
+    env_locale: Locale,
+) -> Locale {
+    cli_override
+        .or_else(|| saved_language.and_then(Locale::from_tag))
+        .unwrap_or(env_locale)
+}
+
+fn load_paired_receivers_from_vault(
+    vault: &CredentialVault,
+) -> (Vec<PairedReceiverEntry>, HashSet<String>) {
+    let mut keys = HashSet::new();
+    let mut by_canonical: BTreeMap<String, PairedReceiverEntry> = BTreeMap::new();
+    for (raw_key, cred) in &vault.devices {
+        let key_norm = normalize_device_id(raw_key);
+        let id_norm = normalize_device_id(&cred.device_id);
+        if !key_norm.is_empty() {
+            keys.insert(key_norm.clone());
+        }
+        if !id_norm.is_empty() {
+            keys.insert(id_norm.clone());
+        }
+        let canonical = if !id_norm.is_empty() {
+            id_norm
+        } else {
+            key_norm.clone()
+        };
+        if canonical.is_empty() {
+            continue;
+        }
+        let clean_name = sanitize_device_name(&cred.device_name);
+        let display_name = if clean_name.is_empty() {
+            cred.device_id.clone()
+        } else {
+            clean_name
+        };
+        let is_alias_key = raw_key.contains(':') && !is_mac_id(raw_key);
+        by_canonical
+            .entry(canonical)
+            .and_modify(|entry| {
+                if entry.endpoint_alias.is_empty() && is_alias_key {
+                    entry.endpoint_alias = raw_key.clone();
+                }
+                if entry.display_name == entry.device_id && display_name != cred.device_id {
+                    entry.display_name = display_name.clone();
+                }
+            })
+            .or_insert_with(|| PairedReceiverEntry {
+                device_id: cred.device_id.clone(),
+                endpoint_alias: if is_alias_key {
+                    raw_key.clone()
+                } else {
+                    String::new()
+                },
+                display_name,
+            });
+    }
+    let mut entries: Vec<PairedReceiverEntry> = by_canonical.into_values().collect();
+    entries.sort_by(|a, b| {
+        a.display_name
+            .to_ascii_lowercase()
+            .cmp(&b.display_name.to_ascii_lowercase())
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+    (entries, keys)
+}
+
+fn load_default_paired_receivers() -> (Vec<PairedReceiverEntry>, HashSet<String>) {
+    let Ok(path) = CredentialVault::default_path_checked() else {
+        return (Vec::new(), HashSet::new());
+    };
+    let Ok(vault) = CredentialVault::load(&path) else {
+        return (Vec::new(), HashSet::new());
+    };
+    load_paired_receivers_from_vault(&vault)
+}
+
+type PairedReceiversState = (Vec<PairedReceiverEntry>, HashSet<String>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ForgetReceiverOutcome {
+    Removed { device_name: String },
+    NotFound,
+    Failed { device_name: String },
+}
+
+fn forget_receiver_at(
+    vault_path: &Path,
+    device_id: &str,
+    endpoint_alias: &str,
+) -> Result<(bool, Vec<PairedReceiverEntry>, HashSet<String>), CoreError> {
+    let mut vault = CredentialVault::load(vault_path)?;
+    let mut removed = vault.remove_device(device_id);
+    if !endpoint_alias.trim().is_empty() {
+        removed |= vault.remove_device(endpoint_alias);
+    }
+    if removed {
+        vault.save(vault_path)?;
+    }
+    let (entries, keys) = load_paired_receivers_from_vault(&vault);
+    Ok((removed, entries, keys))
+}
+
+fn run_forget_receiver_at(
+    vault_path_res: Result<PathBuf, CoreError>,
+    device_id: &str,
+    endpoint_alias: &str,
+    device_name: &str,
+) -> (ForgetReceiverOutcome, Option<PairedReceiversState>) {
+    match vault_path_res {
+        Ok(path) => match forget_receiver_at(&path, device_id, endpoint_alias) {
+            Ok((true, entries, keys)) => (
+                ForgetReceiverOutcome::Removed {
+                    device_name: device_name.to_string(),
+                },
+                Some((entries, keys)),
+            ),
+            Ok((false, entries, keys)) => (ForgetReceiverOutcome::NotFound, Some((entries, keys))),
+            Err(err) => {
+                eprintln!("[ThrowBeam] Failed to forget receiver '{device_id}': {err}");
+                let refreshed = CredentialVault::load(&path)
+                    .ok()
+                    .map(|v| load_paired_receivers_from_vault(&v));
+                (
+                    ForgetReceiverOutcome::Failed {
+                        device_name: device_name.to_string(),
+                    },
+                    refreshed,
+                )
+            }
+        },
+        Err(err) => {
+            eprintln!("[ThrowBeam] Cannot locate credential vault: {err}");
+            (
+                ForgetReceiverOutcome::Failed {
+                    device_name: device_name.to_string(),
+                },
+                None,
+            )
+        }
+    }
 }
 
 fn send_single_instance_command(
@@ -139,6 +300,24 @@ fn acquire_single_instance_at_with_locale(
     open_inspector: bool,
     locale_override: Option<Locale>,
 ) -> io::Result<SingleInstanceAcquire> {
+    // Create and enforce 0700 on parent `throwbeam/` directory BEFORE connecting or binding,
+    // refusing symlink parent directories.
+    if let Some(parent) = sock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(meta) = std::fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to use symlink parent directory for single-instance IPC socket",
+                ));
+            }
+        }
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    }
+
     match UnixStream::connect(sock_path) {
         Ok(stream) => {
             if send_single_instance_command(stream, open_inspector, locale_override)? {
@@ -149,24 +328,44 @@ fn acquire_single_instance_at_with_locale(
                 "existing ThrowBeam instance did not acknowledge activation",
             ));
         }
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            match std::fs::remove_file(sock_path) {
-                Ok(()) => {}
-                Err(rm_err) if rm_err.kind() == io::ErrorKind::NotFound => {}
-                Err(rm_err) => return Err(rm_err),
+        Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+            match std::fs::symlink_metadata(sock_path) {
+                Ok(meta) => {
+                    if !meta.file_type().is_socket() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "refusing to remove non-socket entry at single-instance IPC path",
+                        ));
+                    }
+                    match std::fs::remove_file(sock_path) {
+                        Ok(()) => {}
+                        Err(rm_err) if rm_err.kind() == io::ErrorKind::NotFound => {}
+                        Err(rm_err) => return Err(rm_err),
+                    }
+                }
+                Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {}
+                Err(meta_err) => return Err(meta_err),
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // Guard against dangling symlinks at sock_path (`connect` returns ENOENT on dangling symlinks).
+            match std::fs::symlink_metadata(sock_path) {
+                Ok(meta) if !meta.file_type().is_socket() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "refusing to bind over non-socket entry at single-instance IPC path",
+                    ));
+                }
+                Ok(_) => match std::fs::remove_file(sock_path) {
+                    Ok(()) => {}
+                    Err(rm_err) if rm_err.kind() == io::ErrorKind::NotFound => {}
+                    Err(rm_err) => return Err(rm_err),
+                },
+                Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {}
+                Err(meta_err) => return Err(meta_err),
             }
         }
         Err(err) => return Err(err),
-    }
-
-    if let Some(parent) = sock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
 
     let listener = match UnixListener::bind(sock_path) {
@@ -440,6 +639,20 @@ enum Message {
     ToggleDiagnostics,
     SetAutostart(bool),
     AutostartUpdated(Result<AutostartState, String>),
+    SetRequireVerifiedPairing(bool),
+    SetStopMirrorOnScreenLock(bool),
+    SetInhibitSleepWhileCasting(bool),
+    SetShareNowPlaying(bool),
+    ForgetReceiver {
+        device_id: String,
+        endpoint_alias: String,
+        device_name: String,
+    },
+    ReceiverForgetCompleted {
+        outcome: ForgetReceiverOutcome,
+        paired_state: Option<PairedReceiversState>,
+    },
+    PairedReceiversLoaded(Vec<PairedReceiverEntry>, HashSet<String>),
     VolumeChanged(f32),
     ToggleVolumeMute,
     MaxVolumeRequested,
@@ -449,13 +662,22 @@ enum Message {
     PinSubmitted,
     PinCancelled,
     DirectIpInputChanged(String),
+    DirectIpAllowNonLanToggled(bool),
     DirectIpSubmitted,
-    DirectIpProbeResult(Result<DiscoveredDevice, String>),
+    DirectIpProbeResult(Result<DiscoveredDevice, DirectIpProbeError>),
     DirectIpCancelled,
     CopyDoctorBundleRequested,
     DoctorBundleReady(String),
     QuitFinished,
     NoOp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DirectIpProbeError {
+    CloudMetadata,
+    InvalidScope,
+    NonLanConfirmationRequired,
+    Other(String),
 }
 
 /// Parses `LC_ALL=C wpctl get-volume <ID>` output (e.g. `"Volume: 0.72"` or
@@ -530,10 +752,12 @@ fn parse_pactl_mute(raw: &str) -> Option<bool> {
     }
 }
 
-/// Runs an audio control CLI (`wpctl` or `pactl`) with `LC_ALL=C` and a strict wall-clock timeout
-/// so a stalled audio daemon can never block background worker threads or leak subprocesses.
+/// Runs an audio control CLI (`wpctl` or `pactl`) resolved through trusted system binary paths
+/// with `LC_ALL=C` and a strict wall-clock timeout so a stalled audio daemon can never block
+/// background worker threads or leak subprocesses.
 fn run_audio_cli_sync_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
-    let mut child = Command::new(program)
+    let resolved = resolve_trusted_system_binary(program);
+    let mut child = Command::new(&resolved)
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
@@ -940,8 +1164,15 @@ struct ThrowBeamApp {
     tray_sync_seq: u64,
     tray_applied_seq: Arc<AtomicU64>,
     tray_update_lock: Arc<tokio::sync::Mutex<()>>,
+    settings: UserSettings,
+    settings_save_seq: u64,
+    settings_applied_seq: Arc<AtomicU64>,
+    settings_save_lock: Arc<tokio::sync::Mutex<()>>,
     engine: Arc<CastEngineController>,
+    active_device: Option<DiscoveredDevice>,
     discovered_devices: Vec<DiscoveredDevice>,
+    paired_receivers: Vec<PairedReceiverEntry>,
+    paired_device_keys: HashSet<String>,
     discovery_state: DiscoveryState,
     discovery_in_flight: bool,
     last_discovery_started: Option<Instant>,
@@ -966,6 +1197,8 @@ struct ThrowBeamApp {
     pin_error_missing_digits: bool,
     direct_ip_input: String,
     direct_ip_busy: bool,
+    direct_ip_allow_non_lan: bool,
+    direct_ip_requires_non_lan_confirm: bool,
     direct_ip_error: Option<String>,
     doctor_copy_status: Option<DoctorCopyState>,
     quitting: bool,
@@ -976,11 +1209,15 @@ struct ThrowBeamApp {
 }
 
 impl ThrowBeamApp {
+    #[allow(clippy::too_many_arguments)]
     fn boot_with_flags(
         open_inspector_on_boot: bool,
         start_in_background: bool,
         locale: Locale,
         initial_autostart_enabled: bool,
+        initial_settings: UserSettings,
+        initial_paired_receivers: Vec<PairedReceiverEntry>,
+        initial_paired_keys: HashSet<String>,
         ipc_listener: Option<UnixListener>,
     ) -> (Self, Task<Message>) {
         let (tray_cmd_tx, tray_cmd_rx) = mpsc::unbounded_channel();
@@ -991,6 +1228,9 @@ impl ThrowBeamApp {
         let (engine_ev_tx, engine_ev_rx) = mpsc::unbounded_channel();
         let engine = Arc::new(CastEngineController::new(engine_ev_tx));
         let boot_tray_tx = tray_cmd_tx.clone();
+        let initial_quality = initial_settings
+            .default_quality
+            .unwrap_or(StreamQualityPreset::Auto);
 
         let mut app = Self {
             locale,
@@ -1003,8 +1243,15 @@ impl ThrowBeamApp {
             tray_sync_seq: 0,
             tray_applied_seq: Arc::new(AtomicU64::new(0)),
             tray_update_lock: Arc::new(tokio::sync::Mutex::new(())),
+            settings: initial_settings,
+            settings_save_seq: 0,
+            settings_applied_seq: Arc::new(AtomicU64::new(0)),
+            settings_save_lock: Arc::new(tokio::sync::Mutex::new(())),
             engine,
+            active_device: None,
             discovered_devices: Vec::new(),
+            paired_receivers: initial_paired_receivers,
+            paired_device_keys: initial_paired_keys,
             discovery_state: DiscoveryState::Scanning,
             discovery_in_flight: false,
             last_discovery_started: None,
@@ -1012,7 +1259,7 @@ impl ThrowBeamApp {
             missed_discovery_sweeps: BTreeMap::new(),
             snapshot: InspectorSnapshot::default(),
             preferred_mode: CaptureModeChoice::PrimaryMonitor,
-            quality_preset: StreamQualityPreset::Auto,
+            quality_preset: initial_quality,
             diagnostics_expanded: false,
             autostart_enabled: initial_autostart_enabled,
             autostart_busy: false,
@@ -1029,6 +1276,8 @@ impl ThrowBeamApp {
             pin_error_missing_digits: false,
             direct_ip_input: String::new(),
             direct_ip_busy: false,
+            direct_ip_allow_non_lan: false,
+            direct_ip_requires_non_lan_confirm: false,
             direct_ip_error: None,
             doctor_copy_status: None,
             quitting: false,
@@ -1129,6 +1378,94 @@ impl ThrowBeamApp {
             Message::AutostartUpdated,
         );
         Task::batch([sync, task])
+    }
+
+    fn persist_settings_task(&mut self) -> Task<Message> {
+        if self.quitting {
+            return Task::none();
+        }
+        self.settings_save_seq = self.settings_save_seq.saturating_add(1);
+        let seq = self.settings_save_seq;
+        let applied_seq = Arc::clone(&self.settings_applied_seq);
+        let save_lock = Arc::clone(&self.settings_save_lock);
+        let settings = self.settings.clone();
+        Task::perform(
+            async move {
+                let _guard = save_lock.lock().await;
+                if seq < applied_seq.load(Ordering::Acquire) {
+                    return;
+                }
+                applied_seq.store(seq, Ordering::Release);
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(err) = settings.save_default() {
+                        eprintln!("[ThrowBeam] Failed to persist user settings: {err}");
+                    }
+                })
+                .await;
+            },
+            |()| Message::NoOp,
+        )
+    }
+
+    fn spawn_reload_paired_receivers_task() -> Task<Message> {
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(load_default_paired_receivers)
+                    .await
+                    .unwrap_or_default()
+            },
+            |(entries, keys)| Message::PairedReceiversLoaded(entries, keys),
+        )
+    }
+
+    fn start_forget_receiver(
+        &mut self,
+        device_id: String,
+        endpoint_alias: String,
+        device_name: String,
+    ) -> Task<Message> {
+        if self.quitting {
+            return Task::none();
+        }
+        let target_norm = normalize_device_id(&device_id);
+        let active_matches = self
+            .snapshot
+            .active_device_id
+            .as_deref()
+            .is_some_and(|aid| normalize_device_id(aid) == target_norm);
+        if active_matches && self.is_casting_active() {
+            self.engine.request_stop();
+        }
+        Task::perform(
+            async move {
+                let fallback_name = device_name.clone();
+                match tokio::task::spawn_blocking(move || {
+                    run_forget_receiver_at(
+                        CredentialVault::default_path_checked(),
+                        &device_id,
+                        &endpoint_alias,
+                        &device_name,
+                    )
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(join_err) => {
+                        eprintln!("[ThrowBeam] Forget receiver worker failed: {join_err}");
+                        (
+                            ForgetReceiverOutcome::Failed {
+                                device_name: fallback_name,
+                            },
+                            None,
+                        )
+                    }
+                }
+            },
+            |(outcome, paired_state)| Message::ReceiverForgetCompleted {
+                outcome,
+                paired_state,
+            },
+        )
     }
 
     fn has_inspector_window(&self) -> bool {
@@ -1282,13 +1619,22 @@ impl ThrowBeamApp {
         let active_mode = self.snapshot.active_mode;
         let autostart_enabled = self.autostart_enabled;
         let autostart_busy = self.autostart_busy;
+        let paired_device_keys = self.paired_device_keys.clone();
         let active_target_name = if is_casting {
             Some(self.snapshot.target_name.clone())
         } else {
             None
         };
         let status_line = match &self.snapshot.phase {
-            SessionPhase::Idle => locale.tray_status_ready().to_string(),
+            SessionPhase::Idle => match &self.snapshot.status_notice {
+                Some(StatusNotice::StoppedOnScreenLock) => {
+                    locale.status_stopped_screen_lock().to_string()
+                }
+                Some(StatusNotice::ReceiverForgotten { device_name }) => {
+                    locale.status_receiver_forgotten(device_name)
+                }
+                _ => locale.tray_status_ready().to_string(),
+            },
             SessionPhase::WaitingPortal => locale.tray_status_choose_display().to_string(),
             SessionPhase::Connecting => locale.tray_status_connecting(&self.snapshot.target_name),
             SessionPhase::WaitingPin { device_name } => {
@@ -1300,7 +1646,12 @@ impl ThrowBeamApp {
                 active_mode.active_badge_for(locale)
             ),
             SessionPhase::Stopping => locale.status_disconnecting().to_string(),
-            SessionPhase::Error(e) => locale.tray_status_error(e),
+            SessionPhase::Error(e) => match &self.snapshot.status_notice {
+                Some(StatusNotice::IdentityMismatch { device_name, .. }) => {
+                    locale.identity_mismatch_warning(device_name)
+                }
+                _ => locale.tray_status_error(e),
+            },
         };
 
         Task::perform(
@@ -1322,6 +1673,7 @@ impl ThrowBeamApp {
                         tray.status_line = status_line;
                         tray.autostart_enabled = autostart_enabled;
                         tray.autostart_busy = autostart_busy;
+                        tray.paired_device_keys = paired_device_keys;
                     })
                     .await;
             },
@@ -1363,6 +1715,30 @@ impl ThrowBeamApp {
         ])
     }
 
+    /// Resolves the currently active casting target using normalized device ID matching against
+    /// `discovered_devices` with fallback to the retained `self.active_device` snapshot so
+    /// temporary mDNS drops or MAC casing changes never break `AudioOnly <-> Video` handoffs.
+    fn resolve_active_device(&self) -> Option<DiscoveredDevice> {
+        if let Some(active_id) = self.snapshot.active_device_id.as_deref() {
+            let active_norm = normalize_device_id(active_id);
+            if let Some(dev) = self
+                .discovered_devices
+                .iter()
+                .find(|d| normalize_device_id(&d.id) == active_norm)
+            {
+                return Some(dev.clone());
+            }
+            if let Some(dev) = self
+                .active_device
+                .as_ref()
+                .filter(|d| normalize_device_id(&d.id) == active_norm)
+            {
+                return Some(dev.clone());
+            }
+        }
+        self.active_device.clone()
+    }
+
     /// Starts casting to `device` in `mode`, or hot-swaps capture mode seamlessly in-place if
     /// already streaming video to that exact `device`. Transitions between video and `AudioOnly`
     /// restart the RTSP session so `streamType = 110` setup matches the requested mode.
@@ -1377,9 +1753,15 @@ impl ThrowBeamApp {
             mode
         };
         self.preferred_mode = effective_mode;
+        self.active_device = Some(device.clone());
         self.engine.refresh_snapshot(&mut self.snapshot);
+        let device_norm = normalize_device_id(&device.id);
         let already_on_this_device = matches!(self.snapshot.phase, SessionPhase::Streaming)
-            && self.snapshot.active_device_id.as_deref() == Some(device.id.as_str());
+            && self
+                .snapshot
+                .active_device_id
+                .as_deref()
+                .is_some_and(|aid| normalize_device_id(aid) == device_norm);
 
         if already_on_this_device
             && self.snapshot.active_mode.is_audio_only() == effective_mode.is_audio_only()
@@ -1398,6 +1780,10 @@ impl ThrowBeamApp {
             device,
             capture_mode: effective_mode,
             quality_preset: self.quality_preset,
+            require_verified_pairing: self.settings.require_verified_pairing,
+            stop_mirror_on_screen_lock: self.settings.stop_mirror_on_screen_lock,
+            inhibit_sleep_while_casting: self.settings.inhibit_sleep_while_casting,
+            share_now_playing: self.settings.share_now_playing,
         };
         let start = Task::perform(
             async move {
@@ -1520,9 +1906,11 @@ impl ThrowBeamApp {
                     }
                     self.direct_ip_error = None;
                     self.direct_ip_busy = false;
+                    self.direct_ip_allow_non_lan = false;
+                    self.direct_ip_requires_non_lan_confirm = false;
                     let (id, open_task) = window::open(throwbeam_window_settings(
-                        Size::new(468.0, 284.0),
-                        Size::new(400.0, 260.0),
+                        Size::new(468.0, 336.0),
+                        Size::new(400.0, 290.0),
                     ));
                     self.windows.insert(id, WindowKind::DirectIpModal);
                     let attention = if xdg_token.is_some() {
@@ -1540,18 +1928,27 @@ impl ThrowBeamApp {
                 TrayCommand::SetLocale(locale) => {
                     if self.locale != locale {
                         self.locale = locale;
-                        return self.sync_tray_task();
+                        self.settings.language = Some(locale.code().to_string());
+                        let sync = self.sync_tray_task();
+                        let save = self.persist_settings_task();
+                        return Task::batch([sync, save]);
                     }
                     Task::none()
                 }
+                TrayCommand::ForgetReceiver {
+                    device_id,
+                    endpoint_alias,
+                    device_name,
+                } => self.start_forget_receiver(device_id, endpoint_alias, device_name),
                 TrayCommand::Quit => self.begin_graceful_quit(),
             },
             Message::SelectCaptureMode(mode) => {
                 self.engine.refresh_snapshot(&mut self.snapshot);
-                if matches!(self.snapshot.phase, SessionPhase::Streaming) {
-                    let active_dev = self.snapshot.active_device_id.as_deref().and_then(|id| {
-                        self.discovered_devices.iter().find(|d| d.id == id).cloned()
-                    });
+                if matches!(
+                    self.snapshot.phase,
+                    SessionPhase::Streaming | SessionPhase::Connecting
+                ) {
+                    let active_dev = self.resolve_active_device();
                     if active_dev
                         .as_ref()
                         .is_some_and(DiscoveredDevice::is_audio_only)
@@ -1563,6 +1960,7 @@ impl ThrowBeamApp {
                         if let Some(dev) = active_dev {
                             return self.cast_or_switch_mode(dev, mode);
                         }
+                        return Task::none();
                     }
                     self.preferred_mode = mode;
                     if !mode.is_audio_only() {
@@ -1576,13 +1974,14 @@ impl ThrowBeamApp {
             }
             Message::SelectQualityPreset(preset) => {
                 self.quality_preset = preset;
+                self.settings.default_quality = Some(preset);
                 self.engine.refresh_snapshot(&mut self.snapshot);
                 if matches!(self.snapshot.phase, SessionPhase::Streaming)
                     && !self.snapshot.audio_only
                 {
                     self.engine.set_quality_preset(preset);
                 }
-                Task::none()
+                self.persist_settings_task()
             }
             Message::ToggleDiagnostics => {
                 self.diagnostics_expanded = !self.diagnostics_expanded;
@@ -1601,6 +2000,69 @@ impl ThrowBeamApp {
                         self.autostart_error = Some(err);
                     }
                 }
+                self.sync_tray_task()
+            }
+            Message::SetRequireVerifiedPairing(enabled) => {
+                self.settings.require_verified_pairing = enabled;
+                self.persist_settings_task()
+            }
+            Message::SetStopMirrorOnScreenLock(enabled) => {
+                self.settings.stop_mirror_on_screen_lock = enabled;
+                self.engine.set_stop_mirror_on_screen_lock(enabled);
+                self.persist_settings_task()
+            }
+            Message::SetInhibitSleepWhileCasting(enabled) => {
+                self.settings.inhibit_sleep_while_casting = enabled;
+                self.engine.set_inhibit_sleep_while_casting(enabled);
+                self.persist_settings_task()
+            }
+            Message::SetShareNowPlaying(enabled) => {
+                self.settings.share_now_playing = enabled;
+                self.engine.set_share_now_playing(enabled);
+                self.persist_settings_task()
+            }
+            Message::ForgetReceiver {
+                device_id,
+                endpoint_alias,
+                device_name,
+            } => self.start_forget_receiver(device_id, endpoint_alias, device_name),
+            Message::ReceiverForgetCompleted {
+                outcome,
+                paired_state,
+            } => {
+                if let Some((paired_receivers, paired_keys)) = paired_state {
+                    self.paired_receivers = paired_receivers;
+                    self.paired_device_keys = paired_keys;
+                }
+                match outcome {
+                    ForgetReceiverOutcome::Removed { device_name } => {
+                        self.engine.clear_error_phase_with_notice(Some(
+                            StatusNotice::ReceiverForgotten { device_name },
+                        ));
+                        self.engine.refresh_snapshot(&mut self.snapshot);
+                    }
+                    ForgetReceiverOutcome::NotFound => {
+                        if matches!(
+                            self.snapshot.status_notice,
+                            Some(StatusNotice::ReceiverForgotten { .. })
+                        ) {
+                            self.engine.set_status_notice(None);
+                        }
+                        self.engine.refresh_snapshot(&mut self.snapshot);
+                    }
+                    ForgetReceiverOutcome::Failed { device_name } => {
+                        self.engine
+                            .set_status_notice(Some(StatusNotice::ForgetReceiverFailed {
+                                device_name,
+                            }));
+                        self.engine.refresh_snapshot(&mut self.snapshot);
+                    }
+                }
+                self.sync_tray_task()
+            }
+            Message::PairedReceiversLoaded(paired_receivers, paired_keys) => {
+                self.paired_receivers = paired_receivers;
+                self.paired_device_keys = paired_keys;
                 self.sync_tray_task()
             }
             Message::VolumeChanged(val) => {
@@ -1731,6 +2193,7 @@ impl ThrowBeamApp {
                     };
                     Task::batch([sync, vol])
                 }
+                EngineEvent::CredentialsChanged => Self::spawn_reload_paired_receivers_task(),
                 EngineEvent::CaptureModeChanged(mode) | EngineEvent::CaptureModeReverted(mode) => {
                     self.engine.refresh_snapshot(&mut self.snapshot);
                     self.snapshot.active_mode = mode;
@@ -1759,6 +2222,12 @@ impl ThrowBeamApp {
                 }
                 EngineEvent::Stopped => {
                     self.engine.refresh_snapshot(&mut self.snapshot);
+                    if matches!(
+                        self.snapshot.phase,
+                        SessionPhase::Idle | SessionPhase::Error(_)
+                    ) {
+                        self.active_device = None;
+                    }
                     let close_pin =
                         self.close_windows_matching(|k| matches!(k, WindowKind::PinModal { .. }));
                     let vol = if self.has_inspector_window() {
@@ -1836,6 +2305,13 @@ impl ThrowBeamApp {
             Message::DirectIpInputChanged(val) => {
                 self.direct_ip_input = val;
                 self.direct_ip_error = None;
+                self.direct_ip_allow_non_lan = false;
+                self.direct_ip_requires_non_lan_confirm = false;
+                Task::none()
+            }
+            Message::DirectIpAllowNonLanToggled(enabled) => {
+                self.direct_ip_allow_non_lan = enabled;
+                self.direct_ip_error = None;
                 Task::none()
             }
             Message::DirectIpSubmitted => {
@@ -1843,14 +2319,42 @@ impl ThrowBeamApp {
                 if addr.is_empty() || self.direct_ip_busy {
                     return Task::none();
                 }
+                match evaluate_direct_ip_input(&addr) {
+                    DirectIpInputPolicy::BlockedCloudMetadata => {
+                        self.direct_ip_error =
+                            Some(self.locale.direct_ip_error_cloud_metadata().to_string());
+                        return Task::none();
+                    }
+                    DirectIpInputPolicy::BlockedInvalidScope => {
+                        self.direct_ip_error =
+                            Some(self.locale.direct_ip_error_invalid_scope().to_string());
+                        return Task::none();
+                    }
+                    DirectIpInputPolicy::RequiresNonLanConfirmation
+                        if !self.direct_ip_allow_non_lan =>
+                    {
+                        self.direct_ip_error = Some(
+                            self.locale
+                                .direct_ip_error_non_lan_confirm_required()
+                                .to_string(),
+                        );
+                        return Task::none();
+                    }
+                    DirectIpInputPolicy::Allowed
+                    | DirectIpInputPolicy::RequiresNonLanConfirmation => {}
+                }
                 self.direct_ip_busy = true;
                 self.direct_ip_error = None;
-                let locale = self.locale;
+                let allow_non_lan = self.direct_ip_allow_non_lan;
                 Task::perform(
                     async move {
-                        probe_direct_ip_async(&addr, Duration::from_secs(3))
-                            .await
-                            .map_err(|e| locale.direct_ip_probe_failed(&e.to_string()))
+                        probe_direct_ip_async_with_policy(
+                            &addr,
+                            Duration::from_secs(3),
+                            allow_non_lan,
+                        )
+                        .await
+                        .map_err(|e| classify_direct_ip_probe_error(&e))
                     },
                     Message::DirectIpProbeResult,
                 )
@@ -1874,6 +2378,8 @@ impl ThrowBeamApp {
                             return Task::none();
                         }
                         self.direct_ip_error = None;
+                        self.direct_ip_allow_non_lan = false;
+                        self.direct_ip_requires_non_lan_confirm = false;
                         self.missed_discovery_sweeps
                             .remove(&normalize_device_id(&dev.id));
                         upsert_device(&mut self.discovered_devices, dev.clone());
@@ -1891,8 +2397,33 @@ impl ThrowBeamApp {
                         let sync = self.sync_tray_task();
                         Task::batch([close, cast, sync])
                     }
-                    Err(e) => {
-                        self.direct_ip_error = Some(e);
+                    Err(probe_err) => {
+                        match probe_err {
+                            DirectIpProbeError::CloudMetadata => {
+                                self.direct_ip_requires_non_lan_confirm = false;
+                                self.direct_ip_allow_non_lan = false;
+                                self.direct_ip_error =
+                                    Some(self.locale.direct_ip_error_cloud_metadata().to_string());
+                            }
+                            DirectIpProbeError::InvalidScope => {
+                                self.direct_ip_requires_non_lan_confirm = false;
+                                self.direct_ip_allow_non_lan = false;
+                                self.direct_ip_error =
+                                    Some(self.locale.direct_ip_error_invalid_scope().to_string());
+                            }
+                            DirectIpProbeError::NonLanConfirmationRequired => {
+                                self.direct_ip_requires_non_lan_confirm = true;
+                                self.direct_ip_error = Some(
+                                    self.locale
+                                        .direct_ip_error_non_lan_confirm_required()
+                                        .to_string(),
+                                );
+                            }
+                            DirectIpProbeError::Other(msg) => {
+                                self.direct_ip_error =
+                                    Some(self.locale.direct_ip_probe_failed(&msg));
+                            }
+                        }
                         Task::none()
                     }
                 }
@@ -1969,6 +2500,7 @@ impl ThrowBeamApp {
                         snapshot: &self.snapshot,
                         tray_available: self.tray_available,
                         discovered_devices: &self.discovered_devices,
+                        paired_receivers: &self.paired_receivers,
                         preferred_mode: self.preferred_mode,
                         quality_preset: self.quality_preset,
                         volume_level: self.volume_level,
@@ -1978,6 +2510,10 @@ impl ThrowBeamApp {
                         autostart_enabled: self.autostart_enabled,
                         autostart_busy: self.autostart_busy,
                         autostart_error: self.autostart_error.as_deref(),
+                        require_verified_pairing: self.settings.require_verified_pairing,
+                        stop_mirror_on_screen_lock: self.settings.stop_mirror_on_screen_lock,
+                        inhibit_sleep_while_casting: self.settings.inhibit_sleep_while_casting,
+                        share_now_playing: self.settings.share_now_playing,
                         on_select_mode: Message::SelectCaptureMode,
                         on_select_quality: Message::SelectQualityPreset,
                         on_cast_mode: |device, mode| {
@@ -1991,6 +2527,17 @@ impl ThrowBeamApp {
                         on_max_volume: Message::MaxVolumeRequested,
                         on_toggle_diagnostics: Message::ToggleDiagnostics,
                         on_toggle_autostart: Message::SetAutostart,
+                        on_toggle_require_verified_pairing: Message::SetRequireVerifiedPairing,
+                        on_toggle_stop_mirror_on_lock: Message::SetStopMirrorOnScreenLock,
+                        on_toggle_inhibit_sleep: Message::SetInhibitSleepWhileCasting,
+                        on_toggle_share_now_playing: Message::SetShareNowPlaying,
+                        on_forget_receiver: |device_id, endpoint_alias, device_name| {
+                            Message::ForgetReceiver {
+                                device_id,
+                                endpoint_alias,
+                                device_name,
+                            }
+                        },
                         on_stop: Message::Tray(TrayCommand::StopCasting),
                         on_refresh_discovery: Message::Tray(TrayCommand::RefreshDiscovery),
                         on_open_direct_ip: Message::Tray(TrayCommand::OpenDirectIp {
@@ -2016,8 +2563,11 @@ impl ThrowBeamApp {
                 locale,
                 &self.direct_ip_input,
                 self.direct_ip_busy,
+                self.direct_ip_allow_non_lan,
+                self.direct_ip_requires_non_lan_confirm,
                 self.direct_ip_error.as_deref(),
                 Message::DirectIpInputChanged,
+                Message::DirectIpAllowNonLanToggled,
                 Message::DirectIpSubmitted,
                 Message::DirectIpCancelled,
             ),
@@ -2133,7 +2683,23 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }))
 }
 
+fn classify_direct_ip_probe_error(err: &CoreError) -> DirectIpProbeError {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("cloud metadata") {
+        DirectIpProbeError::CloudMetadata
+    } else if lower.contains("unspecified, multicast, or broadcast") {
+        DirectIpProbeError::InvalidScope
+    } else if lower.contains("allow_non_lan") || lower.contains("non-lan/public") {
+        DirectIpProbeError::NonLanConfirmationRequired
+    } else {
+        DirectIpProbeError::Other(msg)
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    let _ = harden_process_runtime();
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cli = match parse_cli_args(&args) {
         Ok(CliAction::Help) => {
@@ -2155,7 +2721,12 @@ fn main() -> anyhow::Result<()> {
         }
     };
 
-    let initial_locale = cli.locale_override.unwrap_or_else(Locale::detect_from_env);
+    let user_settings = UserSettings::load_default_or_default();
+    let initial_locale = resolve_startup_locale(
+        cli.locale_override,
+        user_settings.language.as_deref(),
+        Locale::detect_from_env(),
+    );
     let open_existing_controls = single_instance_should_open_controls(&cli);
 
     let (ipc_listener, single_instance_guard) =
@@ -2173,10 +2744,16 @@ fn main() -> anyhow::Result<()> {
         };
 
     let initial_autostart_enabled = read_autostart_state().enabled;
+    let (initial_paired_receivers, initial_paired_keys) = load_default_paired_receivers();
     let open_inspector = cli.open_inspector;
     let start_in_background = cli.start_in_background;
     let ipc_listener_slot = Arc::new(Mutex::new(ipc_listener));
     let boot_listener_slot = Arc::clone(&ipc_listener_slot);
+    let boot_settings_slot = Arc::new(Mutex::new(Some(user_settings)));
+    let boot_paired_slot = Arc::new(Mutex::new(Some((
+        initial_paired_receivers,
+        initial_paired_keys,
+    ))));
 
     let run_result = iced::daemon(
         move || {
@@ -2184,11 +2761,24 @@ fn main() -> anyhow::Result<()> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
+            let settings = boot_settings_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_default();
+            let (paired_receivers, paired_keys) = boot_paired_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_default();
             ThrowBeamApp::boot_with_flags(
                 open_inspector,
                 start_in_background,
                 initial_locale,
                 initial_autostart_enabled,
+                settings,
+                paired_receivers,
+                paired_keys,
                 listener,
             )
         },
@@ -2251,8 +2841,15 @@ mod tests {
             tray_sync_seq: 0,
             tray_applied_seq: Arc::new(AtomicU64::new(0)),
             tray_update_lock: Arc::new(tokio::sync::Mutex::new(())),
+            settings: UserSettings::default(),
+            settings_save_seq: 0,
+            settings_applied_seq: Arc::new(AtomicU64::new(0)),
+            settings_save_lock: Arc::new(tokio::sync::Mutex::new(())),
             engine: Arc::new(CastEngineController::new(eng_tx)),
+            active_device: None,
             discovered_devices: Vec::new(),
+            paired_receivers: Vec::new(),
+            paired_device_keys: HashSet::new(),
             discovery_state: DiscoveryState::Ready,
             discovery_in_flight: false,
             last_discovery_started: None,
@@ -2277,6 +2874,8 @@ mod tests {
             pin_error_missing_digits: false,
             direct_ip_input: String::new(),
             direct_ip_busy: false,
+            direct_ip_allow_non_lan: false,
+            direct_ip_requires_non_lan_confirm: false,
             direct_ip_error: None,
             doctor_copy_status: None,
             quitting: false,
@@ -3693,5 +4292,482 @@ mod tests {
         assert!((app.volume_level - 0.55).abs() < 1e-5);
         assert!(app.volume_apply_in_flight.is_none());
         assert!(app.pending_volume_action.is_none());
+    }
+
+    #[test]
+    fn test_single_instance_rejects_non_absolute_runtime_dir_and_non_socket_entries() {
+        use std::os::unix::fs::symlink;
+
+        // 1. Non-absolute / empty / missing XDG_RUNTIME_DIR must be rejected
+        assert_eq!(single_instance_socket_path_from(None), None);
+        assert_eq!(single_instance_socket_path_from(Some(OsStr::new(""))), None);
+        assert_eq!(
+            single_instance_socket_path_from(Some(OsStr::new("   "))),
+            None
+        );
+        assert_eq!(
+            single_instance_socket_path_from(Some(OsStr::new("relative/run"))),
+            None
+        );
+        assert_eq!(
+            single_instance_socket_path_from(Some(OsStr::new("./run/user/1000"))),
+            None
+        );
+        assert_eq!(
+            single_instance_socket_path_from(Some(OsStr::new("/run/user/1000"))),
+            Some(PathBuf::from("/run/user/1000/throwbeam/gui.sock"))
+        );
+
+        // 2. Regular file at gui.sock must NOT be unlinked on ConnectionRefused
+        let temp_reg = TempIpcDir::new("non_socket_file");
+        std::fs::create_dir_all(&temp_reg.0).expect("create test dir");
+        std::fs::set_permissions(&temp_reg.0, std::fs::Permissions::from_mode(0o755))
+            .expect("set permissive initial mode");
+        let reg_path = temp_reg.sock_path();
+        std::fs::write(&reg_path, b"do not delete me").expect("write sentinel file");
+
+        let err = acquire_single_instance_at(&reg_path, false)
+            .err()
+            .expect("must refuse to unlink regular file at gui.sock");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            reg_path.exists(),
+            "regular file at gui.sock must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read(&reg_path).expect("read sentinel"),
+            b"do not delete me"
+        );
+        // Parent directory mode was tightened to 0700 prior to bind/connect
+        assert_eq!(
+            std::fs::metadata(&temp_reg.0)
+                .expect("parent dir meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        // 3. Symlink (existing target AND dangling target) at gui.sock must be refused and preserved
+        let temp_sym = TempIpcDir::new("non_socket_symlink");
+        std::fs::create_dir_all(&temp_sym.0).expect("create symlink test dir");
+        let target_file = temp_sym.0.join("victim.txt");
+        std::fs::write(&target_file, b"keep").expect("write target");
+        let sym_path = temp_sym.sock_path();
+        symlink(&target_file, &sym_path).expect("create symlink at gui.sock");
+
+        let err_sym = acquire_single_instance_at(&sym_path, false)
+            .err()
+            .expect("must refuse symlink at gui.sock");
+        assert_eq!(err_sym.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            std::fs::symlink_metadata(&sym_path)
+                .expect("symlink remains")
+                .file_type()
+                .is_symlink(),
+            "symlink at gui.sock must not be unlinked"
+        );
+        assert!(target_file.exists());
+
+        // Dangling symlink at gui.sock
+        std::fs::remove_file(&target_file).expect("make symlink dangling");
+        let err_dangling = acquire_single_instance_at(&sym_path, false)
+            .err()
+            .expect("must refuse dangling symlink at gui.sock");
+        assert_eq!(err_dangling.kind(), io::ErrorKind::InvalidInput);
+        assert!(std::fs::symlink_metadata(&sym_path)
+            .expect("dangling symlink remains")
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
+    fn test_startup_locale_settings_toggles_and_forget_receiver_vault_cleanup() {
+        // 1. CLI --lang beats saved settings, which beats env locale
+        assert_eq!(
+            resolve_startup_locale(Some(Locale::De), Some("es"), Locale::Fr),
+            Locale::De
+        );
+        assert_eq!(
+            resolve_startup_locale(None, Some("es"), Locale::Fr),
+            Locale::Es
+        );
+        assert_eq!(resolve_startup_locale(None, None, Locale::Fr), Locale::Fr);
+
+        // 2. Settings toggles update UserSettings in ThrowBeamApp cleanly
+        let mut app = sample_test_app();
+        assert!(!app.settings.require_verified_pairing);
+        assert!(app.settings.stop_mirror_on_screen_lock);
+        assert!(app.settings.inhibit_sleep_while_casting);
+        assert!(app.settings.share_now_playing);
+
+        let _ = app.update(Message::SetRequireVerifiedPairing(true));
+        let _ = app.update(Message::SetStopMirrorOnScreenLock(false));
+        let _ = app.update(Message::SetInhibitSleepWhileCasting(false));
+        let _ = app.update(Message::SetShareNowPlaying(false));
+        let _ = app.update(Message::SelectQualityPreset(StreamQualityPreset::FullHd30));
+        let _ = app.update(Message::Tray(TrayCommand::SetLocale(Locale::Ja)));
+
+        assert!(app.settings.require_verified_pairing);
+        assert!(!app.settings.stop_mirror_on_screen_lock);
+        assert!(!app.settings.inhibit_sleep_while_casting);
+        assert!(!app.settings.share_now_playing);
+        assert_eq!(
+            app.settings.default_quality,
+            Some(StreamQualityPreset::FullHd30)
+        );
+        assert_eq!(app.settings.language.as_deref(), Some("ja"));
+
+        // 3. Forget Receiver removes both canonical ID and endpoint alias atomically at 0600
+        let temp_dir = TempIpcDir::new("vault_forget");
+        std::fs::create_dir_all(&temp_dir.0).expect("create vault dir");
+        let vault_path = temp_dir.0.join("credentials.json");
+        let mut vault = CredentialVault::default();
+        vault.put(
+            throwbeam_core::DeviceCredential {
+                device_id: "AA:BB:CC:DD:EE:01".to_string(),
+                device_name: "Living Room".to_string(),
+                client_uuid: "client-1".to_string(),
+                client_ltsk_hex: "aa".repeat(32),
+                client_ltpk_hex: "bb".repeat(32),
+                device_ltpk_hex: "cc".repeat(32),
+                paired_at_unix: 1_700_000_000,
+            },
+            Some("192.168.1.50:7000"),
+        );
+        vault.save(&vault_path).expect("save initial vault");
+
+        let (entries_before, keys_before) = load_paired_receivers_from_vault(&vault);
+        assert_eq!(entries_before.len(), 1);
+        assert_eq!(entries_before[0].display_name, "Living Room");
+        assert!(keys_before.contains("AA:BB:CC:DD:EE:01"));
+        assert!(keys_before.contains("192.168.1.50:7000"));
+
+        let (removed, entries_after, keys_after) =
+            forget_receiver_at(&vault_path, "AA:BB:CC:DD:EE:01", "192.168.1.50:7000")
+                .expect("forget receiver");
+        assert!(removed);
+        assert!(entries_after.is_empty());
+        assert!(keys_after.is_empty());
+
+        let reloaded = CredentialVault::load(&vault_path).expect("reload vault");
+        assert!(reloaded.is_empty());
+        let mode = std::fs::symlink_metadata(&vault_path)
+            .expect("vault metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn test_forget_receiver_error_and_not_found_never_emit_forgotten_notice() {
+        let mut app = sample_test_app();
+        let initial_entry = PairedReceiverEntry {
+            device_id: "AA:BB:CC:DD:EE:01".to_string(),
+            endpoint_alias: "192.168.1.50:7000".to_string(),
+            display_name: "Living Room".to_string(),
+        };
+        app.paired_receivers = vec![initial_entry.clone()];
+        app.paired_device_keys
+            .insert("AA:BB:CC:DD:EE:01".to_string());
+
+        // 1. Vault path lookup failure -> ForgetReceiverOutcome::Failed, preserves paired list,
+        //    sets ForgetReceiverFailed (NEVER green ReceiverForgotten)
+        let (outcome_path_err, state_path_err) = run_forget_receiver_at(
+            Err(CoreError::InvalidArgument(
+                "refusing symlink vault dir".to_string(),
+            )),
+            "AA:BB:CC:DD:EE:01",
+            "192.168.1.50:7000",
+            "Living Room",
+        );
+        assert_eq!(
+            outcome_path_err,
+            ForgetReceiverOutcome::Failed {
+                device_name: "Living Room".to_string(),
+            }
+        );
+        assert!(state_path_err.is_none());
+
+        app.engine
+            .set_phase_for_test(SessionPhase::Error("identity mismatch".to_string()));
+        app.engine.refresh_snapshot(&mut app.snapshot);
+        let _ = app.update(Message::ReceiverForgetCompleted {
+            outcome: outcome_path_err,
+            paired_state: state_path_err,
+        });
+        assert_eq!(
+            app.snapshot.status_notice,
+            Some(StatusNotice::ForgetReceiverFailed {
+                device_name: "Living Room".to_string(),
+            })
+        );
+        assert!(matches!(app.snapshot.phase, SessionPhase::Error(_)));
+        assert_eq!(app.paired_receivers, vec![initial_entry.clone()]);
+
+        // 2. Unwritable/invalid vault path (directory instead of file) -> Failed, never green notice
+        let temp_dir = TempIpcDir::new("vault_forget_err");
+        std::fs::create_dir_all(&temp_dir.0).expect("create temp dir");
+        let (outcome_io_err, state_io_err) = run_forget_receiver_at(
+            Ok(temp_dir.0.clone()),
+            "AA:BB:CC:DD:EE:01",
+            "192.168.1.50:7000",
+            "Living Room",
+        );
+        assert_eq!(
+            outcome_io_err,
+            ForgetReceiverOutcome::Failed {
+                device_name: "Living Room".to_string(),
+            }
+        );
+        assert!(state_io_err.is_none());
+
+        let _ = app.update(Message::ReceiverForgetCompleted {
+            outcome: outcome_io_err,
+            paired_state: state_io_err,
+        });
+        assert_eq!(
+            app.snapshot.status_notice,
+            Some(StatusNotice::ForgetReceiverFailed {
+                device_name: "Living Room".to_string(),
+            })
+        );
+        assert_eq!(app.paired_receivers, vec![initial_entry]);
+
+        // 3. Vault exists but target receiver is absent (Ok(false)) -> NotFound, never green notice
+        let empty_vault_path = temp_dir.0.join("empty_vault.json");
+        CredentialVault::default()
+            .save(&empty_vault_path)
+            .expect("save empty vault");
+        let (outcome_missing, state_missing) = run_forget_receiver_at(
+            Ok(empty_vault_path),
+            "FF:EE:DD:CC:BB:AA",
+            "192.168.1.99:7000",
+            "Guest TV",
+        );
+        assert_eq!(outcome_missing, ForgetReceiverOutcome::NotFound);
+        assert_eq!(state_missing, Some((Vec::new(), HashSet::new())));
+
+        app.engine.set_status_notice(None);
+        app.engine.refresh_snapshot(&mut app.snapshot);
+        let _ = app.update(Message::ReceiverForgetCompleted {
+            outcome: outcome_missing,
+            paired_state: state_missing,
+        });
+        assert!(
+            !matches!(
+                app.snapshot.status_notice,
+                Some(StatusNotice::ReceiverForgotten { .. })
+            ),
+            "Ok(false) must never emit green ReceiverForgotten notice"
+        );
+        assert!(app.paired_receivers.is_empty());
+    }
+
+    #[test]
+    fn test_direct_ip_modal_blocks_metadata_invalid_scope_and_requires_non_lan_confirmation() {
+        let mut app = sample_test_app();
+
+        // 1. Cloud metadata IP (169.254.169.254) rejected outright without starting probe
+        let _ = app.update(Message::DirectIpInputChanged("169.254.169.254".to_string()));
+        let _ = app.update(Message::DirectIpSubmitted);
+        assert!(!app.direct_ip_busy);
+        assert_eq!(
+            app.direct_ip_error.as_deref(),
+            Some(Locale::En.direct_ip_error_cloud_metadata())
+        );
+
+        // 2. Unspecified / multicast / broadcast rejected outright
+        for blocked in ["0.0.0.0", "224.0.0.251", "255.255.255.255"] {
+            let _ = app.update(Message::DirectIpInputChanged(blocked.to_string()));
+            let _ = app.update(Message::DirectIpSubmitted);
+            assert!(!app.direct_ip_busy, "{blocked} must not start probe");
+            assert_eq!(
+                app.direct_ip_error.as_deref(),
+                Some(Locale::En.direct_ip_error_invalid_scope())
+            );
+        }
+
+        // 3. Public non-LAN IP blocked until Allow non-LAN IP toggle is explicitly enabled
+        let _ = app.update(Message::DirectIpInputChanged("8.8.8.8".to_string()));
+        let _ = app.update(Message::DirectIpSubmitted);
+        assert!(!app.direct_ip_busy);
+        assert_eq!(
+            app.direct_ip_error.as_deref(),
+            Some(Locale::En.direct_ip_error_non_lan_confirm_required())
+        );
+
+        let _ = app.update(Message::DirectIpAllowNonLanToggled(true));
+        assert!(app.direct_ip_allow_non_lan);
+        assert!(app.direct_ip_error.is_none());
+
+        // Editing the IP resets allow_non_lan back to false so opt-in never carries over
+        let _ = app.update(Message::DirectIpInputChanged("1.1.1.1".to_string()));
+        assert!(!app.direct_ip_allow_non_lan);
+
+        // Re-enabling allow_non_lan allows submission (sets direct_ip_busy = true)
+        let _ = app.update(Message::DirectIpAllowNonLanToggled(true));
+        let _ = app.update(Message::DirectIpSubmitted);
+        assert!(app.direct_ip_busy);
+        assert!(app.direct_ip_error.is_none());
+    }
+
+    #[test]
+    fn test_select_capture_mode_normalized_id_retained_active_device_and_connecting_handoff() {
+        // 1. Streaming AudioOnly -> Mirror with different MAC casing & compact hex in discovered_devices
+        let mut app = sample_test_app();
+        let atv_compact = sample_device(
+            "aabbccddee01",
+            "Living Room",
+            55,
+            DiscoverySource::MdnsMulticast,
+        );
+        app.discovered_devices = vec![atv_compact.clone()];
+        app.preferred_mode = CaptureModeChoice::AudioOnly;
+        app.engine.set_session_meta_for_test(
+            SessionPhase::Streaming,
+            Some("AA:BB:CC:DD:EE:01".to_string()),
+            CaptureModeChoice::AudioOnly,
+        );
+        app.engine.refresh_snapshot(&mut app.snapshot);
+
+        assert_eq!(
+            app.resolve_active_device().map(|d| d.id),
+            Some("aabbccddee01".to_string()),
+            "resolve_active_device must match normalized MAC casing/format"
+        );
+        let _ = app.update(Message::SelectCaptureMode(
+            CaptureModeChoice::PrimaryMonitor,
+        ));
+        assert_eq!(app.preferred_mode, CaptureModeChoice::PrimaryMonitor);
+        assert_eq!(
+            app.active_device.as_ref().map(|d| d.id.as_str()),
+            Some("aabbccddee01"),
+            "AudioOnly -> PrimaryMonitor via normalized ID must invoke cast_or_switch_mode and retain active_device"
+        );
+
+        // 2. Temporary mDNS eviction (discovered_devices empty): retained active_device fallback works!
+        let mut app_fb = sample_test_app();
+        let atv = sample_device(
+            "AA:BB:CC:DD:EE:02",
+            "Bedroom TV",
+            56,
+            DiscoverySource::MdnsMulticast,
+        );
+        let _ = app_fb.cast_or_switch_mode(atv.clone(), CaptureModeChoice::AudioOnly);
+        assert_eq!(
+            app_fb.active_device.as_ref().map(|d| d.id.as_str()),
+            Some("AA:BB:CC:DD:EE:02")
+        );
+        app_fb.discovered_devices.clear();
+        app_fb.engine.set_session_meta_for_test(
+            SessionPhase::Streaming,
+            Some("aa:bb:cc:dd:ee:02".to_string()),
+            CaptureModeChoice::AudioOnly,
+        );
+        let _ = app_fb.update(Message::SelectCaptureMode(
+            CaptureModeChoice::PrimaryMonitor,
+        ));
+        assert_eq!(
+            app_fb.preferred_mode,
+            CaptureModeChoice::PrimaryMonitor,
+            "retained active_device fallback must allow AudioOnly -> Mirror even when discovered_devices is empty"
+        );
+        assert_eq!(
+            app_fb.active_device.as_ref().map(|d| d.id.as_str()),
+            Some("AA:BB:CC:DD:EE:02")
+        );
+
+        // 3. SelectCaptureMode during SessionPhase::Connecting also hands off cleanly!
+        app_fb.preferred_mode = CaptureModeChoice::AudioOnly;
+        app_fb.engine.set_session_meta_for_test(
+            SessionPhase::Connecting,
+            Some("AA:BB:CC:DD:EE:02".to_string()),
+            CaptureModeChoice::AudioOnly,
+        );
+        let _ = app_fb.update(Message::SelectCaptureMode(
+            CaptureModeChoice::Virtual1080p60,
+        ));
+        assert_eq!(
+            app_fb.preferred_mode,
+            CaptureModeChoice::Virtual1080p60,
+            "SelectCaptureMode during Connecting must hand off AudioOnly -> Extend cleanly"
+        );
+        assert_eq!(
+            app_fb.active_device.as_ref().map(|d| d.id.as_str()),
+            Some("AA:BB:CC:DD:EE:02")
+        );
+
+        // 4. Audio-only receiver guard is preserved during both Streaming and Connecting even when
+        //    only retained active_device is available (discovered_devices empty).
+        let mut speaker = sample_device(
+            "AA:BB:CC:DD:EE:40",
+            "Kitchen Speaker",
+            60,
+            DiscoverySource::MdnsMulticast,
+        );
+        speaker.model = "AudioAccessory5,1".to_string();
+        speaker.features = AirPlayFeatures(
+            AirPlayFeatures::AUDIO
+                | AirPlayFeatures::AUDIO_ALAC
+                | AirPlayFeatures::SUPPORTS_COREUTILS_PAIRING,
+        );
+        assert!(speaker.is_audio_only());
+
+        let mut app_spk = sample_test_app();
+        let _ = app_spk.cast_or_switch_mode(speaker.clone(), CaptureModeChoice::AudioOnly);
+        app_spk.discovered_devices.clear();
+        for phase in [SessionPhase::Streaming, SessionPhase::Connecting] {
+            app_spk.preferred_mode = CaptureModeChoice::AudioOnly;
+            app_spk.engine.set_session_meta_for_test(
+                phase,
+                Some(speaker.id.clone()),
+                CaptureModeChoice::AudioOnly,
+            );
+            let _ = app_spk.update(Message::SelectCaptureMode(
+                CaptureModeChoice::PrimaryMonitor,
+            ));
+            assert_eq!(
+                app_spk.preferred_mode,
+                CaptureModeChoice::AudioOnly,
+                "audio-only receiver must block switching to Mirror during Streaming and Connecting"
+            );
+        }
+
+        // 5. EngineEvent::Stopped clears active_device ONLY when phase is Idle or Error(_)
+        app_fb.engine.set_session_meta_for_test(
+            SessionPhase::Connecting,
+            Some(atv.id.clone()),
+            CaptureModeChoice::PrimaryMonitor,
+        );
+        let _ = app_fb.update(Message::Engine(EngineEvent::Stopped));
+        assert!(
+            app_fb.active_device.is_some(),
+            "Stopped while phase is Connecting must NOT clear active_device"
+        );
+
+        app_fb.engine.set_session_meta_for_test(
+            SessionPhase::Idle,
+            None,
+            CaptureModeChoice::PrimaryMonitor,
+        );
+        let _ = app_fb.update(Message::Engine(EngineEvent::Stopped));
+        assert!(
+            app_fb.active_device.is_none(),
+            "Stopped with Idle phase must clear active_device"
+        );
+
+        app_fb.active_device = Some(atv.clone());
+        app_fb.engine.set_session_meta_for_test(
+            SessionPhase::Error("disconnected".to_string()),
+            None,
+            CaptureModeChoice::PrimaryMonitor,
+        );
+        let _ = app_fb.update(Message::Engine(EngineEvent::Stopped));
+        assert!(
+            app_fb.active_device.is_none(),
+            "Stopped with Error phase must clear active_device"
+        );
     }
 }

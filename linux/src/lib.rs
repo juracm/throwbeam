@@ -29,6 +29,10 @@
 //!   video vsync PTS and audio elapsed timelines without cross-clamping.
 //! - [`avahi`]: Fast-path `org.freedesktop.Avahi` D-Bus mDNS receiver discovery.
 //! - [`doctor`]: Privacy-redacted [`DoctorReport`] diagnostics and deterministic PII scrubbing.
+//! - [`hardening`]: Process dumpability/core-dump suppression and trusted system binary lookup.
+//! - [`settings`]: Atomic `0600` persistent user preferences (`settings.json`).
+//! - [`session_guard`]: `org.freedesktop.portal.Inhibit` sleep inhibition and lock-screen privacy monitor.
+//! - [`mpris`]: MPRIS2 "Now Playing" watcher and zero-SSRF local cover-art PNG sanitizer.
 //!
 //! # Safety Policy
 //!
@@ -48,10 +52,14 @@ pub mod avahi;
 pub mod clock;
 pub mod doctor;
 pub mod encoder;
+pub mod hardening;
+pub mod mpris;
 pub mod pipeline;
 pub mod portal;
 pub mod pw_audio;
 pub mod pw_video;
+pub mod session_guard;
+pub mod settings;
 
 use std::path::Path;
 
@@ -73,18 +81,32 @@ pub use doctor::{
     classify_timing_diagnostics, collect_doctor_report, evaluate_adaptive_bitrate_readiness,
     evaluate_audio_only_readiness, evaluate_speaker_discovery_readiness, is_avahi_dbus_available,
     is_status_notifier_watcher_available, parse_pactl_monitor_sources_count,
-    probe_audio_only_diagnostics, probe_mdns_udp_5353_bindable, probe_timing_diagnostics,
-    scrub_sensitive_text, scrub_sensitive_text_with_context, AdaptiveBitrateDiagnostics,
-    AudioOnlyDiagnostics, DoctorReport, EncoderAbrReadiness, EnvHealthDiagnostics,
-    PipeWireDiagnostics, SpeakerDiscoveryDiagnostics, StatePresenceDiagnostics, TimingDiagnostics,
-    UdpPortProbeStatus, WifiDiagnostics, MDNS_UDP_PORT, PTP_EVENT_UDP_PORT, PTP_GENERAL_UDP_PORT,
+    probe_audio_only_diagnostics, probe_mdns_udp_5353_bindable, probe_security_posture,
+    probe_security_posture_at, probe_timing_diagnostics, scrub_sensitive_text,
+    scrub_sensitive_text_with_context, AdaptiveBitrateDiagnostics, AudioOnlyDiagnostics,
+    DoctorReport, EncoderAbrReadiness, EnvHealthDiagnostics, PipeWireDiagnostics,
+    SecurityPostureDiagnostics, SpeakerDiscoveryDiagnostics, StatePresenceDiagnostics,
+    TimingDiagnostics, UdpPortProbeStatus, WifiDiagnostics, MDNS_UDP_PORT, PTP_EVENT_UDP_PORT,
+    PTP_GENERAL_UDP_PORT,
 };
+pub use encoder::nvenc::{probe_nvenc_availability, NvencEncoder, NvencProbeInfo};
 pub use encoder::openh264::{probe_openh264_diagnostics, OpenH264Diagnostics};
 pub use encoder::vaapi::{probe_vaapi_diagnostics, VaApiDiagnostics};
 pub use encoder::{
     compute_letterbox_rect, create_h264_encoder, normalize_annex_b_to_avcc, probe_x264_diagnostics,
     CapturedVideoFrame, DmaBufPlane, EncodedAccessUnit, EncoderConfig, EncoderPreference,
     H264VideoEncoder, LetterboxRect, NormalizedAvccAu, VideoInputBuffer, X264Diagnostics,
+};
+pub use hardening::{
+    harden_process_runtime, is_coredump_override_set, probe_process_hardening_status,
+    resolve_trusted_system_binary, ProcessHardeningReport, THROWBEAM_ALLOW_COREDUMP_ENV,
+};
+pub use mpris::{
+    parse_safe_local_art_url, probe_mpris_diagnostics, sanitize_artwork_bytes,
+    sanitize_artwork_from_art_url, sanitize_artwork_from_local_path, sanitize_mpris_text,
+    MprisDiagnostics, MprisWatcher, NowPlayingUpdate, MAX_ARTWORK_DECODE_DIM,
+    MAX_ARTWORK_DECODE_PIXELS, MAX_ARTWORK_ENCODED_PNG_BYTES, MAX_ARTWORK_OUTPUT_DIM,
+    MAX_ARTWORK_RAW_BYTES, MAX_MPRIS_TEXT_CHARS, MPRIS_BUS_PREFIX, MPRIS_DEBOUNCE_WINDOW,
 };
 pub use pipeline::{
     resolve_encoder_config, resolve_standalone_audio_config, EngineTelemetry,
@@ -93,7 +115,7 @@ pub use pipeline::{
 };
 pub use portal::{
     default_restore_token_path, open_screencast_session, PortalRestoreTokenStore,
-    PortalStreamHandle,
+    PortalStreamHandle, MAX_RESTORE_TOKEN_BYTES,
 };
 pub use pw_audio::{
     capture_node_latency_for_rate, convert_f32le_to_s16le_into, deduplicate_audio_targets,
@@ -106,6 +128,14 @@ pub use pw_audio::{
 };
 pub use pw_video::{
     dup_fd_cloexec, BlitCompletionSignal, CapturedVideoEnvelope, PipeWireVideoCapture,
+};
+pub use session_guard::{
+    probe_inhibit_portal_diagnostics, InhibitPortalDiagnostics, ScreenLockEvent, ScreenLockMonitor,
+    SessionInhibitGuard, DEFAULT_INHIBIT_REASON,
+};
+pub use settings::{
+    default_settings_path, UserSettings, UserSettingsStore, MAX_SETTINGS_FILE_BYTES,
+    SETTINGS_FILENAME,
 };
 
 /// Real-time wireless link quality and signal strength parsed from `/proc/net/wireless`.
@@ -245,15 +275,8 @@ pub fn probe_linux_h264_backends() -> Vec<LinuxCodecBackend> {
             break;
         }
     }
-    for nv_path in [
-        "/usr/lib/x86_64-linux-gnu/libnvidia-encode.so.1",
-        "/usr/lib/aarch64-linux-gnu/libnvidia-encode.so.1",
-        "/usr/lib64/libnvidia-encode.so.1",
-    ] {
-        if Path::new(nv_path).exists() {
-            backends.push(LinuxCodecBackend::NvencHardware);
-            break;
-        }
+    if probe_nvenc_availability().available {
+        backends.push(LinuxCodecBackend::NvencHardware);
     }
     backends.push(LinuxCodecBackend::CiscoOpenH264Fallback);
     if probe_x264_diagnostics().available {

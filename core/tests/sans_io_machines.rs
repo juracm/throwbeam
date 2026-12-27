@@ -47,9 +47,10 @@ use throwbeam_core::airplay2::rtsp::{
     RtspSignalingMachine, RtspSignalingState, FEEDBACK_INTERVAL_NS,
 };
 use throwbeam_core::airplay2::srp::{
-    biguint_to_pad384, srp_generator_g, srp_modulus_n, srp_multiplier_k, DeviceCredential,
-    PairSetupEvent, PairSetupMachine, PairSetupMachineOutcome, PairSetupMachineState,
-    PairSetupMode, PAIR_SETUP_BACKOFF_NS, SRP_USERNAME, TRANSIENT_PAIRING_PIN,
+    srp_generator_g, srp_monty_params, srp_multiplier_k, u3072_from_be_bytes, u3072_to_pad384,
+    DeviceCredential, PairSetupEvent, PairSetupMachine, PairSetupMachineOutcome,
+    PairSetupMachineState, PairSetupMode, PAIR_SETUP_BACKOFF_NS, SRP_USERNAME,
+    TRANSIENT_PAIRING_PIN,
 };
 use throwbeam_core::airplay2::tlv8::{
     decode_tlv8, encode_tlv8, screen_capture_acl_opack, TlvItem, PAIRING_FLAG_TRANSIENT, TLV_ACL,
@@ -67,8 +68,9 @@ use throwbeam_core::traits::{AudioFormat, AudioFrame};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use crypto_bigint::modular::FixedMontyForm;
+use crypto_bigint::U3072;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use num_bigint::BigUint;
 use sha2::{Digest, Sha512};
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -121,26 +123,26 @@ fn build_rtsp_bplist_200(
 }
 
 struct MockSrpServer {
-    v: BigUint,
-    b: BigUint,
+    v: FixedMontyForm<{ U3072::LIMBS }>,
+    b: U3072,
     pad_b: [u8; 384],
     salt: [u8; 16],
 }
 
 impl MockSrpServer {
     fn new(pin: &str, salt: [u8; 16], b_secret: [u8; 32]) -> Self {
-        let n = srp_modulus_n();
-        let g = srp_generator_g();
-        let k = srp_multiplier_k();
+        let params = srp_monty_params();
+        let g = FixedMontyForm::new(&srp_generator_g(), params);
+        let k = FixedMontyForm::new(&srp_multiplier_k(), params);
         let ip_hash = Sha512::digest(format!("{SRP_USERNAME}:{pin}").as_bytes());
         let mut hx = Sha512::new();
         hx.update(salt);
         hx.update(ip_hash);
-        let x = BigUint::from_bytes_be(&hx.finalize());
-        let v = g.modpow(&x, &n);
-        let b = BigUint::from_bytes_be(&b_secret);
-        let server_b = ((&k * &v) + g.modpow(&b, &n)) % &n;
-        let pad_b = biguint_to_pad384(&server_b);
+        let x = u3072_from_be_bytes(&hx.finalize()).expect("x");
+        let v = g.pow_bounded_exp(&x, 512);
+        let b = u3072_from_be_bytes(&b_secret).expect("b");
+        let server_b = ((k * v) + g.pow_bounded_exp(&b, 256)).retrieve();
+        let pad_b = u3072_to_pad384(&server_b);
         Self { v, b, pad_b, salt }
     }
 
@@ -164,14 +166,16 @@ impl MockSrpServer {
         assert_eq!(pad_a.len(), 384);
         assert_eq!(client_m1.len(), 64);
 
-        let n = srp_modulus_n();
+        let params = srp_monty_params();
         let mut hu = Sha512::new();
         hu.update(pad_a);
         hu.update(self.pad_b);
-        let u = BigUint::from_bytes_be(&hu.finalize());
-        let client_a = BigUint::from_bytes_be(pad_a);
-        let s_srv = ((client_a * self.v.modpow(&u, &n)) % &n).modpow(&self.b, &n);
-        let k_digest = Sha512::digest(biguint_to_pad384(&s_srv));
+        let u = u3072_from_be_bytes(&hu.finalize()).expect("u");
+        let client_a = FixedMontyForm::new(&u3072_from_be_bytes(pad_a).expect("pad_a"), params);
+        let s_srv = (client_a * self.v.pow_bounded_exp(&u, 512))
+            .pow_bounded_exp(&self.b, 256)
+            .retrieve();
+        let k_digest = Sha512::digest(u3072_to_pad384(&s_srv));
         let mut srv_k = [0u8; 64];
         srv_k.copy_from_slice(&k_digest);
 
@@ -4041,6 +4045,16 @@ fn test_phase1_ntp_timing_port_hole_punch_and_safe_0xd3_ignore_in_airplay2_sessi
         .expect("v4");
 
     let mut srv_ctrl = MockHapEndpoint::new_control_server(&shared_secret);
+
+    // Pair-Verify V4 completion emits AuthModeEstablished(VerifiedEd25519) before RTSP OPTIONS.
+    assert_eq!(
+        session.poll_output(),
+        Some(ProtocolOutput::Event(
+            throwbeam_core::SessionEvent::AuthModeEstablished(
+                throwbeam_core::SessionAuthMode::VerifiedEd25519
+            )
+        ))
+    );
 
     // OPTIONS -> 200 OK -> BindUdp(TimingUdp) -> Phase 1 NTP SETUP
     let Some(ProtocolOutput::SendTcp { bytes: opt_ct, .. }) = session.poll_output() else {

@@ -1,13 +1,14 @@
 // Copyright (c) 2026 juracm
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::Arc;
 
 use ksni::menu::{CheckmarkItem, Disposition, StandardItem, SubMenu};
 use ksni::{Icon, MenuItem, Status, ToolTip, Tray, TrayMethods};
-use throwbeam_core::{CaptureTargetMode, DiscoveredDevice};
+use throwbeam_core::{sanitize_device_name, CaptureTargetMode, DiscoveredDevice};
 use tokio::sync::mpsc;
 
 use crate::i18n::Locale;
@@ -38,7 +39,8 @@ fn strip_case_insensitive_suffix<'a>(s: &'a str, suffix: &str) -> Option<&'a str
 }
 
 fn clean_mdns_or_display_label(raw: &str, model_hint: &str) -> String {
-    let mut s = raw.trim().trim_end_matches('.');
+    let sanitized = sanitize_device_name(raw);
+    let mut s = sanitized.trim().trim_end_matches('.');
     let bare = s.trim_start_matches('.');
     if bare.eq_ignore_ascii_case("_airplay._tcp.local")
         || bare.eq_ignore_ascii_case("_raop._tcp.local")
@@ -176,6 +178,11 @@ pub enum TrayCommand {
     },
     SetAutostart(bool),
     SetLocale(Locale),
+    ForgetReceiver {
+        device_id: String,
+        endpoint_alias: String,
+        device_name: String,
+    },
     Quit,
 }
 
@@ -264,6 +271,7 @@ pub struct ThrowBeamTray {
     pub status_line: String,
     pub autostart_enabled: bool,
     pub autostart_busy: bool,
+    pub paired_device_keys: HashSet<String>,
     pub cmd_tx: mpsc::UnboundedSender<TrayCommand>,
     idle_icons: Arc<Vec<Icon>>,
     active_icons: Arc<Vec<Icon>>,
@@ -283,6 +291,7 @@ impl ThrowBeamTray {
             status_line: locale.tray_status_ready().to_string(),
             autostart_enabled: false,
             autostart_busy: false,
+            paired_device_keys: HashSet::new(),
             cmd_tx,
             idle_icons: Arc::new(vec![
                 render_tray_icon_sized(48, false),
@@ -300,6 +309,15 @@ impl ThrowBeamTray {
             ]),
             menu_icons: Arc::new(TrayMenuIcons::generate()),
         }
+    }
+    pub fn is_device_paired(&self, dev: &DiscoveredDevice) -> bool {
+        if self.paired_device_keys.is_empty() {
+            return false;
+        }
+        let id_upper = dev.id.trim().to_ascii_uppercase();
+        let endpoint_upper = format!("{}:{}", dev.ip, dev.port).to_ascii_uppercase();
+        self.paired_device_keys.contains(&id_upper)
+            || self.paired_device_keys.contains(&endpoint_upper)
     }
 }
 
@@ -401,8 +419,9 @@ impl Tray for ThrowBeamTray {
                     &CaptureModeChoice::ALL
                 };
 
+                let is_paired = self.is_device_paired(dev);
                 let mut sub_items: Vec<MenuItem<Self>> =
-                    Vec::with_capacity(available_modes.len() + 2);
+                    Vec::with_capacity(available_modes.len() + 3);
                 for &mode in available_modes {
                     let is_this_mode_active = is_connected_here && self.active_mode == mode;
                     let item_label = match (mode, is_this_mode_active) {
@@ -429,8 +448,11 @@ impl Tray for ThrowBeamTray {
                     );
                 }
 
-                if is_connected_here {
+                if is_connected_here || is_paired {
                     sub_items.push(MenuItem::Separator);
+                }
+
+                if is_connected_here {
                     sub_items.push(
                         StandardItem {
                             label: self.locale.tray_disconnect().to_string(),
@@ -438,6 +460,28 @@ impl Tray for ThrowBeamTray {
                             disposition: Disposition::Warning,
                             activate: Box::new(|tray: &mut Self| {
                                 let _ = tray.cmd_tx.send(TrayCommand::StopCasting);
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                }
+
+                if is_paired {
+                    let forget_id = dev.id.clone();
+                    let forget_alias = format!("{}:{}", dev.ip, dev.port);
+                    let forget_name = name.clone();
+                    sub_items.push(
+                        StandardItem {
+                            label: self.locale.forget_receiver().to_string(),
+                            icon_data: self.menu_icons.stop_coral.clone(),
+                            disposition: Disposition::Warning,
+                            activate: Box::new(move |tray: &mut Self| {
+                                let _ = tray.cmd_tx.send(TrayCommand::ForgetReceiver {
+                                    device_id: forget_id.clone(),
+                                    endpoint_alias: forget_alias.clone(),
+                                    device_name: forget_name.clone(),
+                                });
                             }),
                             ..Default::default()
                         }
@@ -2470,6 +2514,96 @@ mod tests {
                     MenuItem::Checkmark(c) if c.label == loc.start_at_login() && c.checked
                 )),
                 "localized Start at Login checkmark missing for {loc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_tray_forget_receiver_only_for_paired_devices_and_emits_command() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut tray = ThrowBeamTray::new(tx, Locale::En);
+        let paired_tv = sample_device(
+            "AA:BB:CC:DD:EE:01",
+            "Living Room",
+            "Living-Room.local",
+            "AppleTV14,1",
+        );
+        let unpaired_tv = sample_device(
+            "AA:BB:CC:DD:EE:02",
+            "Guest Room",
+            "Guest-Room.local",
+            "AppleTV11,1",
+        );
+        tray.discovered_devices = vec![paired_tv.clone(), unpaired_tv];
+        tray.paired_device_keys
+            .insert(paired_tv.id.to_ascii_uppercase());
+
+        let mut menu = tray.menu();
+        let guest_sub = menu
+            .iter()
+            .find_map(|item| match item {
+                MenuItem::SubMenu(sub) if sub.label == "Guest Room" => Some(sub),
+                _ => None,
+            })
+            .expect("Guest Room submenu");
+        assert!(
+            !guest_sub.submenu.iter().any(|item| matches!(
+                item,
+                MenuItem::Standard(s) if s.label == "Forget Receiver"
+            )),
+            "unpaired receiver must not expose Forget Receiver"
+        );
+
+        let living_sub = menu
+            .iter_mut()
+            .find_map(|item| match item {
+                MenuItem::SubMenu(sub) if sub.label == "Living Room" => Some(sub),
+                _ => None,
+            })
+            .expect("Living Room submenu");
+        let forget_item = living_sub
+            .submenu
+            .iter_mut()
+            .find_map(|item| match item {
+                MenuItem::Standard(s) if s.label == "Forget Receiver" => Some(s),
+                _ => None,
+            })
+            .expect("paired receiver must expose Forget Receiver");
+        (forget_item.activate)(&mut tray);
+
+        match rx.try_recv().expect("ForgetReceiver emitted") {
+            TrayCommand::ForgetReceiver {
+                device_id,
+                endpoint_alias,
+                device_name,
+            } => {
+                assert_eq!(device_id, paired_tv.id);
+                assert_eq!(
+                    endpoint_alias,
+                    format!("{}:{}", paired_tv.ip, paired_tv.port)
+                );
+                assert_eq!(device_name, "Living Room");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Verify Forget Receiver is localized and AirPlay/Apple-free across all 8 locales
+        for &loc in Locale::all() {
+            tray.locale = loc;
+            let loc_menu = tray.menu();
+            let sub = loc_menu
+                .iter()
+                .find_map(|item| match item {
+                    MenuItem::SubMenu(s) if s.label == "Living Room" => Some(s),
+                    _ => None,
+                })
+                .expect("Living Room submenu");
+            assert!(
+                sub.submenu.iter().any(|item| matches!(
+                    item,
+                    MenuItem::Standard(s) if s.label == loc.forget_receiver()
+                )),
+                "localized Forget Receiver missing for {loc:?}"
             );
         }
     }
